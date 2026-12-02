@@ -1,0 +1,9 @@
+{
+  "task_success_rate": 1.0,
+  "step_success_rate": 1.0,
+  "recovery_rate": 1.0,
+  "false_success_rate": 0.0,
+  "avg_time_s": 0.0235,
+  "ai_calls_per_task": 0.0,
+  "user_interruption_count": 0
+}

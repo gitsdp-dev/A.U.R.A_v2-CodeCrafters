@@ -143,15 +143,25 @@ class PluginRegistry:
         return out
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=256)
+def _accepted_plugin_kwargs(run_fn) -> tuple[bool, bool]:
+    sig = inspect.signature(run_fn)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    return (has_var_kw or "player" in sig.parameters,
+            has_var_kw or "session_memory" in sig.parameters)
+
+
 def _call_run(run_fn, parameters, player, session_memory):
     """Invoke run() passing only the kwargs it actually declares (or all of them
     if it has **kwargs), so a minimal `def run(parameters):` plugin still works."""
-    sig = inspect.signature(run_fn)
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    wants_player, wants_mem = _accepted_plugin_kwargs(run_fn)
     kwargs = {}
-    if has_var_kw or "player" in sig.parameters:
+    if wants_player:
         kwargs["player"] = player
-    if has_var_kw or "session_memory" in sig.parameters:
+    if wants_mem:
         kwargs["session_memory"] = session_memory
     return run_fn(parameters, **kwargs)
 

@@ -35,6 +35,7 @@ WHAT BELONGS HERE AND WHAT DOES NOT
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -79,15 +80,25 @@ def _log(msg: str) -> None:
             pass
 
 
-def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
-    """Park an irreversible action behind the on-screen gate.
+def request(
+    key: str,
+    title: str,
+    detail: str,
+    run: Callable[[], str],
+    *,
+    show_hud: bool = True,
+    speak: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Park an irreversible action behind the confirmation gate.
 
-    Returns the sentence the tool should hand back to the model — phrased as an
-    instruction so the assistant asks the user out loud in their own language,
-    rather than reading an English string verbatim."""
+    When ``show_hud=False`` (e.g. background screen control while another window
+    is in front), the HUD banner is NOT raised so it never flashes or disrupts
+    screen vision; instead, permission is requested via voice and resolved by
+    ``try_resolve_voice(...)``.
+    """
     global _pending
 
-    if _show_cb is None:
+    if show_hud and _show_cb is None:
         # No interface bound (headless, or a very early call). Refuse rather
         # than silently performing something irreversible.
         return (f"I cannot confirm '{title}' right now because the interface is "
@@ -97,14 +108,26 @@ def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
         _pending = _Pending(key=key, title=title, detail=detail,
                             run=run, at=time.monotonic())
 
-    try:
-        _show_cb(title, detail)
-    except Exception as e:
-        with _lock:
-            _pending = None
-        return f"Could not ask for confirmation: {e}. Nothing was done."
+    if show_hud and _show_cb is not None:
+        try:
+            _show_cb(title, detail)
+        except Exception as e:
+            with _lock:
+                _pending = None
+            return f"Could not ask for confirmation: {e}. Nothing was done."
+    elif speak is not None:
+        try:
+            speak(f"Permission required: {title}. Say yes to confirm or no to cancel.")
+        except Exception:
+            pass
 
-    _log(f"SYS: Awaiting confirmation — {title}")
+    _log(f"SYS: Awaiting voice confirmation — {title}" if not show_hud else f"SYS: Awaiting confirmation — {title}")
+    if not show_hud:
+        return (
+            f"[CONFIRMATION_PENDING] Permission required for: {title}. "
+            f"Ask the user out loud in ONE short sentence to say yes to confirm "
+            f"or no to cancel. Do not flash the HUD and do not claim it is done."
+        )
     return (
         f"[CONFIRMATION_PENDING] I have put a confirmation on screen for: {title}. "
         f"Say ONE short sentence in the user's own language telling them you need "
@@ -159,3 +182,40 @@ def pending_title() -> str:
         if time.monotonic() - _pending.at > TIMEOUT_SECONDS:
             return ""
         return _pending.title
+
+
+_VOICE_APPROVE_RE = re.compile(
+    r"\b(?:yes|yeah|yep|yup|confirm|approved?|go ahead|do it|ok|okay|sure|proceed|allow)\b",
+    re.IGNORECASE,
+)
+_VOICE_DENY_RE = re.compile(
+    r"\b(?:no|nope|cancel|stop|deny|denied|don't|do not|abort|never\s*mind|reject)\b",
+    re.IGNORECASE,
+)
+
+
+def has_pending() -> bool:
+    """Return True if an unexpired confirmation is awaiting user response."""
+    return bool(pending_title())
+
+
+def try_resolve_voice(transcript: str) -> Optional[str]:
+    """Resolve a pending confirmation from spoken/typed user input.
+
+    Returns ``'approved'``, ``'denied'``, or ``None`` if no pending confirmation
+    exists or the transcript does not clearly approve or deny.
+    """
+    if not has_pending():
+        return None
+    text = " ".join(str(transcript or "").split()).strip()
+    if not text:
+        return None
+    denied = bool(_VOICE_DENY_RE.search(text))
+    approved = bool(_VOICE_APPROVE_RE.search(text))
+    if denied and not approved:
+        resolve(False)
+        return "denied"
+    if approved and not denied:
+        resolve(True)
+        return "approved"
+    return None

@@ -226,19 +226,24 @@ class WakeWordListener:
 
         frames: queue.Queue[bytes] = queue.Queue(maxsize=24)
         stream_rate = 16000
+        try:
+            from aura_features import get_feature_registry
+            _clap_registry = get_feature_registry()
+        except Exception:
+            _clap_registry = None
 
         def audio_callback(indata, _frames, _time_info, status):
             if status:
                 _LOG.warning("Wake-word microphone status: %s", status)
             data = bytes(indata)
             # [AURA-FEATURE: clap-detection]
-            try:
-                from aura_features import get_feature_registry
-                _clap = get_feature_registry().clap_detector
-                if _clap is not None:
-                    _clap.process_pcm_frame(data, stream_rate)
-            except Exception:
-                pass
+            if _clap_registry is not None:
+                try:
+                    _clap = _clap_registry.clap_detector
+                    if _clap is not None:
+                        _clap.process_pcm_frame(data, stream_rate)
+                except Exception:
+                    pass
             try:
                 frames.put_nowait(data)
             except queue.Full:
@@ -314,20 +319,18 @@ class WakeWordListener:
                         else:  # adapt to the room's ambient level
                             noise_floor = 0.95 * noise_floor + 0.05 * rms
                         audio = _resample_for_vosk(samples, stream_rate)
-                        if recognizer.AcceptWaveform(audio):
-                            text = json.loads(recognizer.Result()).get("text", "")
-                        else:
-                            text = json.loads(
-                                recognizer.PartialResult()
-                            ).get("partial", "")
-                        if (
-                            _contains_wake_phrase(text)
-                            and now <= speech_seen_until
-                            and now - self._last_trigger >= 2.5
-                        ):
-                            self._last_trigger = now
-                            detected = True
-                            break
+                        accepted = recognizer.AcceptWaveform(audio)
+                        if now <= speech_seen_until and now - self._last_trigger >= 2.5:
+                            if accepted:
+                                text = json.loads(recognizer.Result()).get("text", "")
+                            else:
+                                text = json.loads(
+                                    recognizer.PartialResult()
+                                ).get("partial", "")
+                            if _contains_wake_phrase(text):
+                                self._last_trigger = now
+                                detected = True
+                                break
             except Exception as exc:  # noqa: BLE001 - capture PortAudio and recognizer failures
                 if self._stop.is_set():
                     break

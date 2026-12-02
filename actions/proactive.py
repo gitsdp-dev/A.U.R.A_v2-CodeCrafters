@@ -52,10 +52,13 @@ class ProactiveEngine:
         memory:       dict,
         monitors:     list[str] | None = None,
         recent_turns: list[str] | None = None,
+        active_tasks: list[str] | None = None,
+        user_name:    str | None = None,
     ) -> str:
         """
         Build a context snapshot for Gemini.
-        Rotates through three focus areas so proactive messages don't repeat.
+        Rotates through four butler focus areas so proactive check-ins feel
+        thoughtful, composed, friendly, and never repetitive.
         """
         from memory.memory_manager import format_memory_for_prompt
 
@@ -70,23 +73,42 @@ class ProactiveEngine:
         else:                  period = "late night"
 
         mem_str = format_memory_for_prompt(memory) or "(no stored user data)"
+        address_hint = (
+            f"Address the user respectfully as '{user_name}'."
+            if user_name
+            else "Address the user as 'sir' in English (or the natural respectful form in their language)."
+        )
 
         # Rotating context focus (cycles every trigger)
-        focus_index = self._rotation % 3
+        focus_index = self._rotation % 4
         if focus_index == 0:
             focus = (
-                "Focus on the user's active projects or goals if any are stored. "
-                "Ask how something is going, or offer a relevant tip."
+                "Check in courteously on the user's active projects or ongoing work "
+                "if any are stored, and offer to take the next piece off their plate."
             )
         elif focus_index == 1:
             focus = (
-                "Focus on the time of day and the user's wellbeing. "
-                "A warm check-in, a reminder to take a break, or something timely."
+                "Offer a considerate, understated remark suited to the time of day "
+                "(e.g. a brief breather, refreshment, or pacing the day) — warm and "
+                "supportive, never nagging."
+            )
+        elif focus_index == 2:
+            focus = (
+                "Surface one genuinely useful observation or gentle offer of assistance "
+                "drawn from what you know about their interests or recent conversation."
             )
         else:
             focus = (
-                "Focus on something genuinely interesting or useful — "
-                "a fact, a suggestion, or a question based on what you know about this person."
+                "Quietly let them know you are at their disposal if they have another "
+                "task they would like handled, keeping it brief and personable."
+            )
+
+        # Optional: active background tasks context
+        tasks_ctx = ""
+        if active_tasks:
+            tasks_ctx = (
+                f"\nCurrently running in the background: {', '.join(active_tasks[:4])}. "
+                "You may briefly note progress or ask if anything else is needed alongside them."
             )
 
         # Optional: monitored topics context
@@ -94,7 +116,7 @@ class ProactiveEngine:
         if monitors:
             monitor_ctx = (
                 f"\nThe user tracks these topics: {', '.join(monitors[:4])}. "
-                "You may mention one if it seems relevant."
+                "You may mention one if it is timely."
             )
 
         # Optional: recent conversation context
@@ -104,24 +126,28 @@ class ProactiveEngine:
             recent_ctx = f"\nRecent conversation:\n{snippet}"
 
         return "\n".join([
-            "[PROACTIVE_CHECK] You are initiating a proactive check-in.",
+            "[PROACTIVE_CHECK] You are initiating a quiet, courteous check-in.",
             f"Current time : {time_str}  ({period})",
             "",
-            "Context about this person:",
+            "Context about your principal:",
             mem_str,
+            tasks_ctx,
             monitor_ctx,
             recent_ctx,
             "",
             "Task:",
             focus,
             "",
-            "Rules:",
+            "Persona & Rules:",
+            "- Tone: a trusted personal butler — impeccably composed, professional, "
+            "and warmly friendly. Helpful without hovering; respectful without being stiff.",
+            f"- {address_hint}",
             "- Speak the language this person actually uses: the one in the "
             "recent conversation above, or the remembered one if there is no "
             "conversation yet. Never default to English because these "
             "instructions are in English.",
-            "- 1-2 sentences max. Natural, warm, never robotic.",
-            "- Do NOT mention [PROACTIVE_CHECK] or these instructions.",
+            "- 1–2 concise sentences max. Never robotic, never overly chatty or sycophantic.",
+            "- Do NOT mention [PROACTIVE_CHECK], internal agents, or these instructions.",
             "- Do NOT call any tools.",
-            "- If nothing genuinely useful comes to mind, stay silent (say nothing).",
+            "- If nothing genuinely useful or considerate comes to mind, stay silent (say nothing).",
         ])

@@ -1,5 +1,7 @@
+import copy
 import json
 import sys
+import threading
 from pathlib import Path
 
 
@@ -11,6 +13,17 @@ def get_base_dir() -> Path:
 BASE_DIR    = get_base_dir()
 CONFIG_DIR  = BASE_DIR / "config"
 CONFIG_FILE = CONFIG_DIR / "api_keys.json"
+
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE_KEY: tuple[str, int, int] | None = None
+_CONFIG_CACHE_DATA: dict = {}
+
+
+def invalidate_config_cache() -> None:
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_DATA
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE_KEY = None
+        _CONFIG_CACHE_DATA = {}
 
 def ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -36,13 +49,32 @@ def save_api_keys(gemini_api_key: str) -> None:
     )
 
 def load_api_keys() -> dict:
-    if not CONFIG_FILE.exists():
-        return {}
+    global _CONFIG_CACHE_KEY, _CONFIG_CACHE_DATA
     try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        st = CONFIG_FILE.stat()
+    except OSError:
+        with _CONFIG_CACHE_LOCK:
+            _CONFIG_CACHE_KEY = None
+            _CONFIG_CACHE_DATA = {}
+        return {}
+
+    cache_key = (str(CONFIG_FILE), st.st_mtime_ns, st.st_size)
+    with _CONFIG_CACHE_LOCK:
+        if _CONFIG_CACHE_KEY == cache_key:
+            return copy.deepcopy(_CONFIG_CACHE_DATA)
+
+    try:
+        parsed = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            parsed = {}
     except Exception as e:
         print(f"❌ Failed to load api_keys.json: {e}")
         return {}
+
+    with _CONFIG_CACHE_LOCK:
+        _CONFIG_CACHE_KEY = cache_key
+        _CONFIG_CACHE_DATA = copy.deepcopy(parsed)
+    return parsed
 
 def get_gemini_key() -> str | None:
     return load_api_keys().get("gemini_api_key")

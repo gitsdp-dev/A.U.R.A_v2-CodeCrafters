@@ -1310,6 +1310,8 @@ def _nvml_gpu_windows() -> float:
 # ── Vendor-agnostic GPU usage (covers Intel/AMD iGPUs, not just NVIDIA) ──────
 _wmi_conn: object = None   # cached WMI COM connection (root/cimv2)
 _gpu_engine_ok: object = None   # None=untested, True=works, False=unavailable
+_wmi_temp_conn: object = None   # cached WMI COM connection (root/wmi)
+_temp_wmi_ok: object = None     # None=untested, True=works, False=unavailable
 
 
 def _gpu_usage_windows_generic() -> float:
@@ -1374,6 +1376,12 @@ class _SysMetrics:
         t.start()
 
     def _loop(self):
+        if _OS == "Windows":
+            try:
+                import pythoncom  # type: ignore
+                pythoncom.CoInitialize()
+            except Exception:
+                pass
         while self._running:
             try:
                 self._update()
@@ -1462,14 +1470,20 @@ class _SysMetrics:
 
         # Windows: wmi module (pure Python COM, zero subprocess)
         if _OS == "Windows":
+            global _wmi_temp_conn, _temp_wmi_ok
+            if _temp_wmi_ok is False:
+                return -1.0
             try:
                 import wmi  # type: ignore
-                w = wmi.WMI(namespace="root/wmi")
-                tz = w.MSAcpi_ThermalZoneTemperature()
+                if _wmi_temp_conn is None:
+                    _wmi_temp_conn = wmi.WMI(namespace="root/wmi")
+                tz = _wmi_temp_conn.MSAcpi_ThermalZoneTemperature()
                 if tz:
+                    _temp_wmi_ok = True
                     return (tz[0].CurrentTemperature / 10.0) - 273.15
+                _temp_wmi_ok = False
             except Exception:
-                pass
+                _temp_wmi_ok = False
 
         return -1.0   # N/A — zero subprocess on all platforms
 
@@ -1512,7 +1526,9 @@ class HudCanvas(QWidget):
         self._blink_tick = 0
         self._particles: list[list[float]] = []
         self._face_px: QPixmap | None = None
-        self._load_face(face_path)
+        self._bg_cache: QPixmap | None = None
+        self._bg_cache_key: tuple | None = None
+        self._name_font = QFont("Courier New", 11, QFont.Weight.Bold)
 
         # ── central ball: procedural golden data-sphere state ────────────────
         self._orb_spin = 0.0
@@ -1527,15 +1543,23 @@ class HudCanvas(QWidget):
             }
             for _ in range(22)
         ]
-        self._orb_dots = [
-            {
-                "theta": random.uniform(0, 360),
-                "phi":   random.uniform(-84, 84),
-                "tw":    random.uniform(0, 1),
-                "spd":   random.uniform(0.5, 1.5),
-            }
-            for _ in range(64)
-        ]
+        self._orb_dots = []
+        for _ in range(64):
+            theta = random.uniform(0, 360)
+            phi = random.uniform(-84, 84)
+            tw = random.uniform(0, 1)
+            spd = random.uniform(0.5, 1.5)
+            phi_rad = math.radians(phi)
+            self._orb_dots.append({
+                "theta": theta,
+                "phi": phi,
+                "tw": tw,
+                "spd": spd,
+                "theta_rad": math.radians(theta),
+                "cos_phi": math.cos(phi_rad),
+                "sin_phi": math.sin(phi_rad),
+                "tw_phase": tw * 6.28,
+            })
 
         # Live audio reactivity: _live_amp is written from the audio threads
         # (0.0–1.0), _amp_disp is the smoothed value the paint code reads.
@@ -1544,6 +1568,21 @@ class HudCanvas(QWidget):
         # (frames, start_time, hop) posted by the playback thread — see
         # push_visemes(). None means "no schedule; use the plain level".
         self._visemes = None
+
+        # ── standard-view armor + interactive Arc Reactor state ──────────────
+        self.setMouseTracking(True)
+        self._armor_src_arr = None
+        self._armor_px: QPixmap | None = None
+        self._armor_px_key: tuple | None = None
+        self._arc_spin = 0.0
+        self._arc_hover = 0.0
+        self._arc_hover_target = False
+        self._arc_surge = 0.0
+        self._arc_shockwaves: list[float] = []
+        self._arc_cursor_dx = 0.0
+        self._arc_cursor_dy = 0.0
+        self._arc_geom: tuple[float, float, float] | None = None
+        self._arc_arcs: list[tuple[float, float, float]] = []
 
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
@@ -1666,6 +1705,42 @@ class HudCanvas(QWidget):
         orb_spd += self._amp_disp * 2.4     # audio makes the ball spin a touch faster
         self._orb_spin = (self._orb_spin + orb_spd) % 360
 
+        # Interactive Arc Reactor dynamics
+        hover_tgt = 1.0 if self._arc_hover_target else 0.0
+        self._arc_hover += (hover_tgt - self._arc_hover) * 0.22
+        if not self._arc_hover_target:
+            self._arc_cursor_dx *= 0.85
+            self._arc_cursor_dy *= 0.85
+        self._arc_surge *= 0.88
+        if self._arc_surge < 0.005:
+            self._arc_surge = 0.0
+        self._arc_shockwaves = [s + 0.045 for s in self._arc_shockwaves if s + 0.045 < 1.0]
+
+        if self.muted:
+            arc_spd = 0.16
+        elif self.speaking:
+            arc_spd = 3.8
+        else:
+            arc_spd = 0.72
+        arc_spd += self._amp_disp * 4.5 + self._arc_hover * 2.4 + self._arc_surge * 7.5
+        self._arc_spin = (self._arc_spin + arc_spd) % 360
+
+        # Live plasma micro-arcs when reactor is energized
+        energy = 0.0 if self.muted else (
+            (0.45 if self.speaking else 0.08) + self._amp_disp * 0.9
+            + self._arc_hover * 0.55 + self._arc_surge * 0.9
+        )
+        if energy > 0.15 and random.random() < min(0.75, energy):
+            a0 = random.uniform(0, 360)
+            span = random.uniform(22, 68)
+            r_frac = random.uniform(0.30, 0.78)
+            self._arc_arcs.append((a0, span, r_frac))
+        if len(self._arc_arcs) > 5:
+            self._arc_arcs = self._arc_arcs[-5:]
+        elif energy <= 0.15 or random.random() < 0.35:
+            if self._arc_arcs:
+                self._arc_arcs.pop(0)
+
         speeds = [1.3, -0.9, 2.0] if self.speaking else [0.55, -0.35, 0.9]
         for i, spd in enumerate(speeds):
             self._rings[i] = (self._rings[i] + spd) % 360
@@ -1717,20 +1792,14 @@ class HudCanvas(QWidget):
         ball_col = C.MUTED_C if muted else C.PRI
 
         # core glow — warm amber/gold radiating outward (red-tinted if muted)
-        core_rgb = (255, 60, 70) if muted else (255, 150, 40)
-        for i in range(9, 0, -1):
-            r2  = orb_r * i / 9
-            frc = i / 9
-            a   = max(0, min(255, int(halo * 1.05 * frc)))
-            rr, gg, bb = core_rgb
-            p.setBrush(QBrush(QColor(
-                min(255, int(rr * frc + 30)),
-                int(gg * frc),
-                int(bb * frc),
-                a,
-            )))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawEllipse(QRectF(cx - r2, cy - r2, r2 * 2, r2 * 2))
+        rr, gg, bb = (255, 60, 70) if muted else (255, 150, 40)
+        grad = QRadialGradient(cx, cy, max(1.0, orb_r))
+        grad.setColorAt(0.0, QColor(min(255, int(rr * 0.12 + 30)), int(gg * 0.12), int(bb * 0.12), int(halo * 0.2)))
+        grad.setColorAt(0.55, QColor(min(255, int(rr * 0.6 + 30)), int(gg * 0.6), int(bb * 0.6), max(0, min(255, int(halo * 0.65)))))
+        grad.setColorAt(1.0, QColor(min(255, int(rr + 30)), gg, bb, 0))
+        p.setBrush(QBrush(grad))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(cx - orb_r, cy - orb_r, orb_r * 2, orb_r * 2))
 
         # tangled orbital wireframe trails — independently spinning ellipses
         # at varying tilts, giving the illusion of a 3-D globe of light-trails
@@ -1749,37 +1818,361 @@ class HudCanvas(QWidget):
 
         # scattered shimmering light particles across the sphere's surface
         spin_rad = math.radians(self._orb_spin * 0.6)
+        tick_phase = self._tick * 0.06
+        p.setPen(Qt.PenStyle.NoPen)
         for d in self._orb_dots:
-            theta = math.radians(d["theta"]) + spin_rad
-            phi   = math.radians(d["phi"])
-            x = orb_r * math.cos(phi) * math.sin(theta)
-            y = orb_r * math.sin(phi)
-            z = math.cos(phi) * math.cos(theta)   # -1 (back) .. 1 (front)
+            theta = d["theta_rad"] + spin_rad
+            sin_t = math.sin(theta)
+            cos_t = math.cos(theta)
+            z = d["cos_phi"] * cos_t   # -1 (back) .. 1 (front)
             if z < -0.15:
                 continue   # backface cull — keep the sphere illusion
+            x = orb_r * d["cos_phi"] * sin_t
+            y = orb_r * d["sin_phi"]
             depth  = 0.35 + 0.65 * ((z + 1) / 2)
-            tw     = 0.55 + 0.45 * math.sin(self._tick * 0.06 * d["spd"] + d["tw"] * 6.28)
+            tw     = 0.55 + 0.45 * math.sin(tick_phase * d["spd"] + d["tw_phase"])
             a      = max(0, min(255, int(halo * 1.4 * depth * tw)))
             size   = 1.1 + 1.3 * depth
             dot_col = C.MUTED_C if muted else (C.WHITE if depth > 0.82 else C.ACC2)
-            p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(qcol(dot_col, a)))
             p.drawEllipse(QPointF(cx + x, cy + y), size, size)
+
+    def _hit_arc_reactor(self, pos) -> tuple[bool, float, float]:
+        """Return (is_hit, norm_dx, norm_dy) relative to the Arc Reactor center."""
+        geom = self._arc_geom
+        if not geom:
+            return False, 0.0, 0.0
+        acx, acy, ar = geom
+        dx = pos.x() - acx
+        dy = pos.y() - acy
+        hit_r = max(18.0, ar * 1.55)
+        dist = math.hypot(dx, dy)
+        if dist <= hit_r:
+            nx = max(-1.0, min(1.0, dx / hit_r))
+            ny = max(-1.0, min(1.0, dy / hit_r))
+            return True, nx, ny
+        return False, 0.0, 0.0
+
+    def mouseMoveEvent(self, e):
+        hit, nx, ny = self._hit_arc_reactor(e.position())
+        self._arc_hover_target = hit
+        if hit:
+            self._arc_cursor_dx = nx
+            self._arc_cursor_dy = ny
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.unsetCursor()
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e):
+        self._arc_hover_target = False
+        self.unsetCursor()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            hit, nx, ny = self._hit_arc_reactor(e.position())
+            if hit and self._arc_geom:
+                acx, acy, ar = self._arc_geom
+                self._arc_surge = 1.0
+                self._arc_cursor_dx = nx
+                self._arc_cursor_dy = ny
+                self._arc_shockwaves.append(0.0)
+                for i in range(14):
+                    ang = (2 * math.pi * i / 14.0) + random.uniform(-0.15, 0.15)
+                    spd = random.uniform(1.6, 3.8)
+                    self._particles.append([
+                        acx + math.cos(ang) * ar * 0.45,
+                        acy + math.sin(ang) * ar * 0.45,
+                        math.cos(ang) * spd,
+                        math.sin(ang) * spd,
+                        1.0,
+                    ])
+                self.update()
+        super().mousePressEvent(e)
+
+    def _ensure_armor_pixmap(self) -> QPixmap | None:
+        """Load and theme-tint the standard-view armor wireframe, keying out black."""
+        key = (C.PRI, C.ACC, C.WHITE, self.muted)
+        if self._armor_px is not None and self._armor_px_key == key:
+            return self._armor_px
+
+        armor_path = CONFIG_DIR / "hud_armor.jpg"
+        if not armor_path.exists():
+            return None
+
+        try:
+            import numpy as np
+            from PIL import Image
+            from PyQt6.QtGui import QImage
+
+            if self._armor_src_arr is None:
+                im = Image.open(armor_path).convert("RGB")
+                # Tight crop around the armor wireframe (294 x 262)
+                im = im.crop((112, 4, 406, 266))
+                self._armor_src_arr = np.asarray(im, dtype=np.float32) / 255.0
+
+            src = self._armor_src_arr
+            h, w, _ = src.shape
+            r_c, g_c, b_c = src[:, :, 0], src[:, :, 1], src[:, :, 2]
+            val = np.maximum(np.maximum(r_c, g_c), b_c)
+
+            # Smooth alpha ramp so pure black becomes transparent and HUD grid shows through
+            alpha = np.clip((val - 0.04) / 0.16, 0.0, 1.0)
+
+            pri_q = QColor(C.MUTED_C if self.muted else C.PRI)
+            acc_q = QColor(C.MUTED_C if self.muted else C.ACC)
+            wht_q = QColor(C.WHITE)
+
+            pr, pg, pb = pri_q.redF(), pri_q.greenF(), pri_q.blueF()
+            ar, ag, ab = acc_q.redF(), acc_q.greenF(), acc_q.blueF()
+            wr, wg, wb = wht_q.redF(), wht_q.greenF(), wht_q.blueF()
+
+            if self.muted:
+                # Alert state: entire armor shifts to red
+                warm_w = np.zeros_like(val)
+            else:
+                # Preserve two-tone collar/accent contrast while matching the chosen theme
+                warm_w = np.clip((r_c - b_c - 0.08) * 3.0, 0.0, 1.0)
+
+            base_r = pr * (1.0 - warm_w) + ar * warm_w
+            base_g = pg * (1.0 - warm_w) + ag * warm_w
+            base_b = pb * (1.0 - warm_w) + ab * warm_w
+
+            # Brightest highlights blend toward white core
+            hi_w = np.clip((val - 0.78) / 0.22, 0.0, 1.0) * 0.65
+            if self.muted:
+                hi_w *= 0.45
+            out_r = (base_r * (1.0 - hi_w) + wr * hi_w) * val
+            out_g = (base_g * (1.0 - hi_w) + wg * hi_w) * val
+            out_b = (base_b * (1.0 - hi_w) + wb * hi_w) * val
+
+            rgba = np.empty((h, w, 4), dtype=np.uint8)
+            rgba[:, :, 0] = np.clip(out_r * 255.0, 0, 255).astype(np.uint8)
+            rgba[:, :, 1] = np.clip(out_g * 255.0, 0, 255).astype(np.uint8)
+            rgba[:, :, 2] = np.clip(out_b * 255.0, 0, 255).astype(np.uint8)
+            rgba[:, :, 3] = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+
+            qimg = QImage(rgba.data, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+            px = QPixmap.fromImage(qimg)
+            self._armor_px = px
+            self._armor_px_key = key
+            return px
+        except Exception:
+            px = QPixmap(str(armor_path))
+            if not px.isNull():
+                self._armor_px = px
+                self._armor_px_key = key
+                return px
+            return None
+
+    def _draw_arc_reactor(self, p: QPainter, acx: float, acy: float, ar: float):
+        """Render a physical, animated, interactive Arc Reactor over the chest socket."""
+        amp = self._amp_disp
+        hover = self._arc_hover
+        surge = self._arc_surge
+        muted = self.muted
+
+        energy = (0.22 if muted else 0.52) + (0.28 if self.speaking else 0.0) + amp * 0.65 + hover * 0.35 + surge * 0.75
+        energy = min(1.8, energy)
+        breath = 0.92 + 0.08 * math.sin(self._tick * (0.05 if muted else 0.11))
+
+        core_hex = C.MUTED_C if muted else C.PRI
+        core_col = QColor(core_hex)
+        hot_col = QColor("#ffd6de" if muted else C.WHITE)
+        acc_col = QColor(C.MUTED_C if muted else C.ACC2)
+
+        # 1. Outer volumetric plasma bloom
+        bloom_r = ar * (1.85 + amp * 0.35 + hover * 0.25 + surge * 0.55) * breath
+        bloom = QRadialGradient(acx, acy, max(1.0, bloom_r))
+        bloom.setColorAt(0.0, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(150 * energy))))
+        bloom.setColorAt(0.45, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(65 * energy))))
+        bloom.setColorAt(1.0, QColor(core_col.red(), core_col.green(), core_col.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(bloom))
+        p.drawEllipse(QPointF(acx, acy), bloom_r, bloom_r)
+
+        # 2. Recessed machined titanium bezel
+        bezel_grad = QRadialGradient(acx - ar * 0.2, acy - ar * 0.2, ar * 1.1)
+        bezel_grad.setColorAt(0.0, QColor(28, 34, 42, 235))
+        bezel_grad.setColorAt(0.7, QColor(10, 14, 20, 245))
+        bezel_grad.setColorAt(1.0, QColor(4, 6, 10, 250))
+        p.setBrush(QBrush(bezel_grad))
+        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(110 + 90 * hover))), 1.3))
+        p.drawEllipse(QPointF(acx, acy), ar * 1.02, ar * 1.02)
+
+        # 3. 12 Electromagnetic palladium/copper coil blocks around the torus
+        n_coils = 12
+        r_in = ar * 0.57
+        r_out = ar * 0.93
+        coil_gap_glow = min(255, int((90 + 110 * min(1.0, energy)) * breath))
+        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), coil_gap_glow), 1.4))
+        p.drawEllipse(QPointF(acx, acy), (r_in + r_out) * 0.5, (r_in + r_out) * 0.5)
+
+        for i in range(n_coils):
+            ang_c = math.radians(i * (360.0 / n_coils) + self._arc_spin * 0.12)
+            half_span = math.radians(10.5)
+            p1 = QPointF(acx + r_in * math.cos(ang_c - half_span), acy + r_in * math.sin(ang_c - half_span))
+            p2 = QPointF(acx + r_out * math.cos(ang_c - half_span * 0.88), acy + r_out * math.sin(ang_c - half_span * 0.88))
+            p3 = QPointF(acx + r_out * math.cos(ang_c + half_span * 0.88), acy + r_out * math.sin(ang_c + half_span * 0.88))
+            p4 = QPointF(acx + r_in * math.cos(ang_c + half_span), acy + r_in * math.sin(ang_c + half_span))
+            poly = QPainterPath()
+            poly.moveTo(p1); poly.lineTo(p2); poly.lineTo(p3); poly.lineTo(p4); poly.closeSubpath()
+
+            # Metallic coil fill with warm copper/steel specular + plasma edge glow
+            p.setBrush(QBrush(QColor(18, 22, 28, 235)))
+            p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(130 * energy))), 0.9))
+            p.drawPath(poly)
+
+            # Inner glowing coil winding line
+            rm = (r_in + r_out) * 0.5
+            p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(115 * energy))), 1.1))
+            p.drawLine(
+                QPointF(acx + rm * math.cos(ang_c - half_span * 0.55), acy + rm * math.sin(ang_c - half_span * 0.55)),
+                QPointF(acx + rm * math.cos(ang_c + half_span * 0.55), acy + rm * math.sin(ang_c + half_span * 0.55)),
+            )
+
+        # 4. Counter-rotating outer calibration tick ring
+        cal_r1 = ar * 1.04
+        cal_r2 = ar * 1.11
+        cal_off = -self._arc_spin * 0.55
+        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(90 + 100 * hover))), 1.0))
+        for deg in range(0, 360, 15):
+            rad = math.radians(deg + cal_off)
+            r_outer = cal_r2 if deg % 45 == 0 else cal_r1 + (cal_r2 - cal_r1) * 0.55
+            p.drawLine(
+                QPointF(acx + cal_r1 * math.cos(rad), acy + cal_r1 * math.sin(rad)),
+                QPointF(acx + r_outer * math.cos(rad), acy + r_outer * math.sin(rad)),
+            )
+
+        # 5. Volumetric plasma core (subtly tracks cursor when hovered)
+        drift = ar * 0.12 * hover
+        pcx = acx + self._arc_cursor_dx * drift
+        pcy = acy + self._arc_cursor_dy * drift
+        core_r = ar * (0.54 + amp * 0.08 + surge * 0.12) * breath
+        plasma = QRadialGradient(pcx, pcy, max(1.0, core_r))
+        plasma.setColorAt(0.0, QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(235 * min(1.1, energy + 0.35)))))
+        plasma.setColorAt(0.38, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(215 * min(1.1, energy + 0.2)))))
+        plasma.setColorAt(0.78, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(95 * energy))))
+        plasma.setColorAt(1.0, QColor(core_col.red(), core_col.green(), core_col.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(plasma))
+        p.drawEllipse(QPointF(pcx, pcy), core_r, core_r)
+
+        # 6. Rotating 6-blade inner turbine / aperture ring
+        turb_r = ar * 0.49
+        turb_rect = QRectF(acx - turb_r, acy - turb_r, turb_r * 2, turb_r * 2)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(165 * min(1.2, energy)))), 1.8))
+        for k in range(6):
+            ang = (self._arc_spin + k * 60.0) % 360.0
+            p.drawArc(turb_rect, int(ang * 16), int(34 * 16))
+
+        # 7. Inner Mark-style triangular core frame
+        tri_r = ar * 0.27
+        tri_rot = -self._arc_spin * 0.25
+        tri_path = QPainterPath()
+        for k in range(3):
+            rad = math.radians(tri_rot + k * 120.0 - 90.0)
+            pt = QPointF(pcx + tri_r * math.cos(rad), pcy + tri_r * math.sin(rad))
+            if k == 0:
+                tri_path.moveTo(pt)
+            else:
+                tri_path.lineTo(pt)
+        tri_path.closeSubpath()
+        p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(185 * min(1.2, energy)))), 1.4))
+        p.setBrush(QBrush(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(45 * energy)))))
+        p.drawPath(tri_path)
+
+        # 8. Live electric plasma micro-arcs
+        if not muted and self._arc_arcs:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for a0, span, r_frac in self._arc_arcs:
+                rr = ar * r_frac
+                arc_rect = QRectF(pcx - rr, pcy - rr, rr * 2, rr * 2)
+                p.setPen(QPen(QColor(acc_col.red(), acc_col.green(), acc_col.blue(), min(255, int(170 * min(1.3, energy)))), 1.2))
+                p.drawArc(arc_rect, int((a0 + self._arc_spin * 1.4) * 16), int(span * 16))
+
+        # 9. Hover targeting brackets & click shockwaves
+        if hover > 0.03:
+            br = ar * (1.28 + (1.0 - hover) * 0.14)
+            p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), int(200 * hover)), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            b_rect = QRectF(acx - br, acy - br, br * 2, br * 2)
+            for q_ang in (32, 122, 212, 302):
+                p.drawArc(b_rect, int(q_ang * 16), int(26 * 16))
+
+        for sw in self._arc_shockwaves:
+            sw_r = ar * (0.6 + sw * 2.8)
+            sw_a = max(0, min(255, int(230 * (1.0 - sw))))
+            p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), sw_a), 2.2 * (1.0 - sw * 0.6)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(acx, acy), sw_r, sw_r)
+
+    def _draw_standard_armor(self, p: QPainter, cx: float, cy: float, fw: float) -> float:
+        """Draw the theme-matched Iron Man wireframe and live Arc Reactor. Returns bottom Y."""
+        amp = self._amp_disp
+        armor_h = fw * 0.66 * (1.0 + amp * 0.018)
+        armor_w = armor_h * (294.0 / 262.0)
+        left = cx - armor_w * 0.5
+        top = cy - armor_h * 0.52
+
+        px = self._ensure_armor_pixmap()
+        if px is not None and not px.isNull():
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawPixmap(QRectF(left, top, armor_w, armor_h), px, QRectF(px.rect()))
+            p.restore()
+        else:
+            self._draw_orb(p, cx, cy, fw)
+            return cy + fw * 0.30
+
+        arc_cx = left + armor_w * 0.4955
+        arc_cy = top + armor_h * 0.8286
+        arc_r = armor_h * 0.128
+        self._arc_geom = (arc_cx, arc_cy, arc_r)
+        self._draw_arc_reactor(p, arc_cx, arc_cy, arc_r)
+        return top + armor_h
+
+    def _ensure_bg_cache(self, W: int, H: int) -> QPixmap:
+        key = (W, H, C.BG, C.PRI, C.PRI_GHO)
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+        pm = QPixmap(max(1, W), max(1, H))
+        pm.fill(qcol(C.BG))
+        bp = QPainter(pm)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # grid dots
+        bp.setPen(QPen(qcol(C.PRI_GHO), 1))
+        for x in range(0, W, 48):
+            for y in range(0, H, 48):
+                bp.drawPoint(x, y)
+        # tick marks
+        cx, cy = W / 2, H / 2
+        fw = min(W, H)
+        t_out, t_in = fw * 0.497, fw * 0.474
+        bp.setPen(QPen(qcol(C.PRI, 140), 1))
+        for deg in range(0, 360, 10):
+            rad = math.radians(deg)
+            inn = t_in if deg % 30 == 0 else t_in + 6
+            bp.drawLine(
+                QPointF(cx + t_out * math.cos(rad), cy - t_out * math.sin(rad)),
+                QPointF(cx + inn  * math.cos(rad), cy - inn  * math.sin(rad)),
+            )
+        bp.end()
+        self._bg_cache = pm
+        self._bg_cache_key = key
+        return pm
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(self.rect(), qcol(C.BG))
 
         W, H = self.width(), self.height()
+        p.drawPixmap(0, 0, self._ensure_bg_cache(W, H))
+
         cx, cy = W / 2, H / 2
         fw = min(W, H)
-
-        # grid dots
-        p.setPen(QPen(qcol(C.PRI_GHO), 1))
-        for x in range(0, W, 48):
-            for y in range(0, H, 48):
-                p.drawPoint(x, y)
 
         r_face = fw * 0.31
 
@@ -1822,41 +2215,32 @@ class HudCanvas(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         srect = QRectF(cx - sr, cy - sr, sr * 2, sr * 2)
         p.drawArc(srect, int(self._scan * 16), int(ex * 16))
-        p.setPen(QPen(qcol(C.ACC, sa // 2), 1.5))
+        p.setPen(QPen(qcol(C.MUTED_C if self.muted else C.ACC, sa // 2), 1.5))
         p.drawArc(srect, int(self._scan2 * 16), int(ex * 16))
-
-        # tick marks
-        t_out, t_in = fw * 0.497, fw * 0.474
-        p.setPen(QPen(qcol(C.PRI, 140), 1))
-        for deg in range(0, 360, 10):
-            rad = math.radians(deg)
-            inn = t_in if deg % 30 == 0 else t_in + 6
-            p.drawLine(
-                QPointF(cx + t_out * math.cos(rad), cy - t_out * math.sin(rad)),
-                QPointF(cx + inn  * math.cos(rad), cy - inn  * math.sin(rad)),
-            )
 
         # crosshair
         ch_r, gap_h = fw * 0.51, fw * 0.16
-        p.setPen(QPen(qcol(C.PRI, int(self._halo * 0.5)), 1))
+        p.setPen(QPen(qcol(C.MUTED_C if self.muted else C.PRI, int(self._halo * 0.5)), 1))
         p.drawLine(QPointF(cx - ch_r, cy), QPointF(cx - gap_h, cy))
         p.drawLine(QPointF(cx + gap_h, cy), QPointF(cx + ch_r, cy))
         p.drawLine(QPointF(cx, cy - ch_r), QPointF(cx, cy - gap_h))
         p.drawLine(QPointF(cx, cy + gap_h), QPointF(cx, cy + ch_r))
 
-        # central interactive ball — procedural golden data-sphere
-        self._draw_orb(p, cx, cy, fw)
+        # standard view: theme-matched armor wireframe + live interactive Arc Reactor
+        armor_bottom = self._draw_standard_armor(p, cx, cy, fw)
 
         # particles
+        p_col = C.MUTED_C if self.muted else C.PRI
         for pt in self._particles:
             a = max(0, min(255, int(pt[4] * 255)))
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QBrush(qcol(C.PRI, a)))
+            p.setBrush(QBrush(qcol(p_col, a)))
             p.drawEllipse(QPointF(pt[0], pt[1]), 2.5, 2.5)
 
         p.setPen(QPen(col, 1))
-        p.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
-        p.drawText(QRectF(0, cy, W, 26), Qt.AlignmentFlag.AlignCenter, self._assistant_name)
+        p.setFont(self._name_font)
+        name_y = min(H - 26.0, armor_bottom + 6.0) if armor_bottom > 0 else cy
+        p.drawText(QRectF(0, name_y, W, 26), Qt.AlignmentFlag.AlignCenter, self._assistant_name)
 
 class HudButton(QPushButton):
     """Chamfered outline button in the HUD style. Draws its own frame and
@@ -1964,7 +2348,10 @@ class StatsBox(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def set_values(self, cpu: str, ram: str, gpu: str, net: str):
-        self._vals = {"CPU": cpu, "RAM": ram, "GPU": gpu, "NET": net}
+        new_vals = {"CPU": cpu, "RAM": ram, "GPU": gpu, "NET": net}
+        if new_vals == self._vals:
+            return
+        self._vals = new_vals
         self.update()
 
     def paintEvent(self, _):
@@ -6971,12 +7358,13 @@ class NotificationListPanel(QFrame):
     close_requested = pyqtSignal()
 
     def __init__(self, center: NotificationCenter, on_toggle, on_maximize,
-                 on_clear=None, parent=None):
+                 on_clear=None, on_tasks=None, parent=None):
         super().__init__(parent)
         self.center = center
         self.on_toggle = on_toggle
         self.on_maximize = on_maximize
         self.on_clear = on_clear
+        self.on_tasks = on_tasks
         self._rows: dict[str, _NotificationRow] = {}
         self.setObjectName("NotificationListPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -7005,11 +7393,13 @@ class NotificationListPanel(QFrame):
         self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         layout.addWidget(self.scroll, stretch=1)
         buttons = QHBoxLayout()
+        tasks_btn = QPushButton("TASKS")
+        tasks_btn.clicked.connect(lambda: self.on_tasks() if callable(self.on_tasks) else None)
         clear = QPushButton("CLEAR ALL")
         clear.clicked.connect(self._clear)
         close = QPushButton("CLOSE PANEL")
         close.clicked.connect(self._close)
-        for button in (clear, close):
+        for button in (tasks_btn, clear, close):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             button.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; "
                                  f"border: 1px solid {C.BORDER}; padding: 5px;")
@@ -7057,6 +7447,99 @@ class NotificationListPanel(QFrame):
     def _close(self) -> None:
         self.hide()
         self.close_requested.emit()
+
+
+# [AURA-FEATURE: parallel-orchestration]
+class OrchestrationMonitorWidget(QFrame):
+    """Live HUD task monitor for parallel orchestration."""
+
+    _STATUS_LABELS = {
+        "running": ("Running", C.PRI),
+        "completed": ("Completed", "#5ce6a0"),
+        "waiting": ("Waiting", C.TEXT_DIM),
+        "pending": ("Waiting", C.TEXT_DIM),
+        "failed": ("Failed", "#ff6b6b"),
+        "cancelled": ("Cancelled", C.TEXT_DIM),
+        "skipped": ("Skipped", C.TEXT_DIM),
+    }
+
+    def __init__(self, on_cancel=None, parent=None):
+        super().__init__(parent)
+        self._on_cancel = on_cancel
+        self.setObjectName("OrchestrationMonitorWidget")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            QFrame#OrchestrationMonitorWidget {{
+                background: {C.DARK}; border: 1px solid {C.BORDER_B}; border-radius: 7px;
+            }}
+        """)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 10)
+        header = QHBoxLayout()
+        title = QLabel("TASK MONITOR")
+        title.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        header.addWidget(title)
+        header.addStretch()
+        self._counts = QLabel("ACTIVE: 0 | QUEUED: 0")
+        self._counts.setFont(QFont("Courier New", 8))
+        self._counts.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        header.addWidget(self._counts)
+        layout.addLayout(header)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        layout.addWidget(self._scroll, stretch=1)
+
+        btns = QHBoxLayout()
+        self._cancel_btn = QPushButton("CANCEL")
+        self._cancel_btn.clicked.connect(
+            lambda: self._on_cancel() if callable(self._on_cancel) else None
+        )
+        close_btn = QPushButton("CLOSE")
+        close_btn.clicked.connect(self.hide)
+        for btn in (self._cancel_btn, close_btn):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setStyleSheet(
+                f"color: {C.TEXT_DIM}; background: transparent; border: 1px solid {C.BORDER}; padding: 5px;"
+            )
+            btns.addWidget(btn)
+        layout.addLayout(btns)
+        self.update_snapshot({"active_workers": 0, "queued_tasks": 0, "tasks": []})
+
+    def set_cancel_callback(self, cb) -> None:
+        self._on_cancel = cb
+
+    def update_snapshot(self, snapshot: dict) -> None:
+        active = int(snapshot.get("active_workers", 0))
+        queued = int(snapshot.get("queued_tasks", 0))
+        self._counts.setText(f"ACTIVE: {active} | QUEUED: {queued}")
+        old = self._scroll.takeWidget()
+        if old is not None:
+            old.deleteLater()
+        content = QWidget()
+        content.setStyleSheet("background: transparent;")
+        vbox = QVBoxLayout(content)
+        vbox.setContentsMargins(2, 2, 2, 2)
+        vbox.setSpacing(4)
+        tasks = snapshot.get("tasks") or []
+        if not tasks:
+            empty = QLabel("No active tasks.")
+            empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            vbox.addWidget(empty)
+        else:
+            for t in tasks:
+                raw_st = str(t.get("status", "waiting")).lower()
+                label, color = self._STATUS_LABELS.get(raw_st, ("Waiting", C.TEXT_DIM))
+                desc = str(t.get("description") or t.get("tool") or "")
+                row = QLabel(f"[{label}] {desc[:48]}")
+                row.setFont(QFont("Courier New", 8))
+                row.setStyleSheet(f"color: {color}; background: transparent;")
+                vbox.addWidget(row)
+        vbox.addStretch()
+        self._scroll.setWidget(content)
 
 
 @_motion_overlay
@@ -11339,7 +11822,15 @@ class _NeuralOrb(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
 
     def hole_region(self):
         """Footprint of what the orb really paints (disc + tick ring + status
@@ -11360,8 +11851,9 @@ class _NeuralOrb(QWidget):
         """Status line ("● ONLINE"), drawn by the map layer so it sits on top of the
         balls with no box behind it."""
         state = self._state()
+        col = C.GREEN if state == "ONLINE" else (C.MUTED_C if state == "MUTED" else C.PRI)
         p.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        p.setPen(qcol(C.GREEN if state == "ONLINE" else C.PRI, 210))
+        p.setPen(qcol(col, 210))
         p.drawText(QRectF(origin.x(), origin.y() + 148, self.width(), 16),
                    Qt.AlignmentFlag.AlignCenter, f"● {state}")
 
@@ -11382,27 +11874,30 @@ class _NeuralOrb(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         cx, cy = self.width() / 2.0, 74.0
         r = min(62.0, max(42.0, self.width() * 0.39))
-        p.setPen(QPen(qcol(C.PRI, 32), 1))
-        p.setBrush(qcol("#061117", 220))
+        muted = self.hud.muted
+        ring_col = C.MUTED_C if muted else "#38bdf8"
+        p.setPen(QPen(qcol(C.MUTED_C if muted else C.PRI, 32), 1))
+        p.setBrush(qcol("#1a060b" if muted else "#061117", 220))
         p.drawEllipse(QPointF(cx, cy), r + 10, r + 10)
         p.save()
         p.translate(cx, cy)
         p.rotate(self._angle)
-        p.setPen(QPen(qcol("#38bdf8", 150), 2))
+        p.setPen(QPen(qcol(ring_col, 150), 2))
         p.drawArc(QRectF(-r - 7, -r - 7, (r + 7) * 2, (r + 7) * 2), 20 * 16, 110 * 16)
         p.restore()
-        p.setPen(QPen(qcol("#38bdf8", 135), 1))
+        p.setPen(QPen(qcol(ring_col, 135), 1))
         for deg in range(0, 360, 10):
             rad = math.radians(deg)
             p.drawLine(QPointF(cx + (r + 8) * math.cos(rad), cy + (r + 8) * math.sin(rad)),
                        QPointF(cx + (r + 13) * math.cos(rad), cy + (r + 13) * math.sin(rad)))
         self.hud._draw_orb(p, cx, cy, r * 2.0)
         p.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        p.setPen(qcol(C.WHITE, 220))
+        p.setPen(qcol(C.MUTED_C if muted else C.WHITE, 220))
         p.drawText(QRectF(0, cy - 5, self.width(), 18), Qt.AlignmentFlag.AlignCenter, self.name)
         if not self._status_external:
             state = self._state()
-            p.setPen(qcol(C.GREEN if state == "ONLINE" else C.PRI, 210))
+            st_col = C.GREEN if state == "ONLINE" else (C.MUTED_C if state == "MUTED" else C.PRI)
+            p.setPen(qcol(st_col, 210))
             p.drawText(QRectF(0, 148, self.width(), 16), Qt.AlignmentFlag.AlignCenter, f"● {state}")
 
 
@@ -13262,6 +13757,7 @@ class MainWindow(QMainWindow):
     _notification_sig = pyqtSignal(object)
     _notification_unavailable_sig = pyqtSignal(str)
     _notification_reading_sig = pyqtSignal(str)
+    _orch_monitor_sig = pyqtSignal(object)  # [AURA-FEATURE: parallel-orchestration]
     # [AURA-FEATURE: advanced-vision]
     _vision_indicator_sig = pyqtSignal(str, bool)
     _vision_result_sig = pyqtSignal(str, str, str)
@@ -13662,9 +14158,13 @@ class MainWindow(QMainWindow):
             self._toggle_notifications,
             self._notification_toasts.maximize,
             self._clear_notifications,
+            self.show_orchestration_monitor,
             self.centralWidget(),
         )
         self._notification_panel.hide()
+        self._orch_monitor = OrchestrationMonitorWidget(parent=self.centralWidget())
+        self._orch_monitor.hide()
+        self._orch_monitor_sig.connect(self._orch_monitor.update_snapshot)
         self._notification_panel.close_requested.connect(self._notification_panel_closed)
         self._notification_warning_shown = False
         self._notification_sig.connect(self._on_notification)
@@ -14362,6 +14862,21 @@ class MainWindow(QMainWindow):
             y = max(0, cw.height() - height - 8)
         panel.setGeometry(x, y, width, height)
 
+    # [AURA-FEATURE: parallel-orchestration]
+    def show_orchestration_monitor(self) -> None:
+        """Open the live parallel task monitor panel on the HUD."""
+        panel = getattr(self, "_orch_monitor", None)
+        cw = self.centralWidget()
+        if panel is None or cw is None:
+            return
+        width = min(440, max(340, cw.width() - 24))
+        height = min(360, max(240, cw.height() - 24))
+        x = max(12, cw.width() - width - 16)
+        y = 64
+        panel.setGeometry(x, y, width, height)
+        panel.show()
+        panel.raise_()
+
     def show_notifications_panel(self, read_aloud: bool = False) -> None:
         """Show stored notification history and optionally begin local readout."""
         if not get_notifications_config()["notifications_enabled"]:
@@ -14540,24 +15055,46 @@ class MainWindow(QMainWindow):
         else:
             b._position_compact()
 
+    def _set_idle_timers_paused(self, paused: bool) -> None:
+        if paused:
+            if hasattr(self, "hud") and hasattr(self.hud, "_tmr"):
+                self.hud._tmr.stop()
+            if hasattr(self, "_clock_tmr"):
+                self._clock_tmr.stop()
+            if hasattr(self, "_metric_tmr"):
+                self._metric_tmr.stop()
+            if getattr(self, "_earth_cover_timer", None) is not None:
+                self._earth_cover_timer.stop()
+        else:
+            if hasattr(self, "hud") and hasattr(self.hud, "_tmr"):
+                if not self.hud._tmr.isActive():
+                    self.hud._tmr.start()
+            if hasattr(self, "_clock_tmr") and not self._clock_tmr.isActive():
+                self._clock_tmr.start(1000)
+                self._tick_clock()
+            if hasattr(self, "_metric_tmr") and not self._metric_tmr.isActive():
+                self._metric_tmr.start(2000)
+                self._update_metrics()
+            if getattr(self, "_earth_cover_timer", None) is not None and not self._earth_cover_timer.isActive():
+                self._earth_cover_timer.start()
+
     def showEvent(self, e):
         super().showEvent(e)
-        if hasattr(self, "hud") and hasattr(self.hud, "_tmr"):
-            if not self.hud._tmr.isActive():
-                self.hud._tmr.start()
+        self._set_idle_timers_paused(False)
         self._background_shown_sig.emit()
 
     def changeEvent(self, e):
         super().changeEvent(e)
         if e.type() == QEvent.Type.WindowStateChange:
-            if not self.isMinimized() and self.isVisible():
-                if hasattr(self, "hud") and hasattr(self.hud, "_tmr"):
-                    if not self.hud._tmr.isActive():
-                        self.hud._tmr.start()
+            minimized = self.isMinimized()
+            if not minimized and self.isVisible():
+                self._set_idle_timers_paused(False)
+            elif minimized:
+                self._set_idle_timers_paused(True)
             mini = getattr(self, "_mini_orb", None)
             if mini is not None:
                 # Windows' own minimise button -> orb appears; restore -> it goes.
-                if self.isMinimized():
+                if minimized:
                     mini.show_mini()
                     news_video = getattr(self, "_news_video_panel", None)
                     if news_video is not None:
@@ -14588,7 +15125,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             self._close_news_video()
             self._close_fx_graph(force=True)
-            self.hud._tmr.stop()
+            self._set_idle_timers_paused(True)
             self._background_hidden_sig.emit()
             self.hide()
             return
@@ -15727,7 +16264,9 @@ class MainWindow(QMainWindow):
 
     def _tick_clock(self):
         self._clock_lbl.setText(time.strftime("%H:%M:%S"))
-        self._date_lbl.setText(time.strftime("%a %d %b %Y"))
+        date_str = time.strftime("%a %d %b %Y")
+        if self._date_lbl.text() != date_str:
+            self._date_lbl.setText(date_str)
 
     def _build_left_panel(self) -> QWidget:
         w = QWidget()
@@ -18186,6 +18725,9 @@ class MainWindow(QMainWindow):
         else:
             self._apply_state("LISTENING")
             self._log.append_log("SYS: Microphone active." + (f" {note}" if note else ""))
+        self.hud.update()
+        if hasattr(self, "_neural_view") and hasattr(self._neural_view, "_orb"):
+            self._neural_view._orb.update()
 
     def _style_mute_btn(self):
         self._mute_btn.set_alert(self._muted)
@@ -18639,6 +19181,16 @@ class AuraUI:
     def mark_notification_read(self, notification_id: str) -> None:
         """Mark an item read through the Qt signal bridge."""
         self._win.mark_notification_read(notification_id)
+
+    # [AURA-FEATURE: parallel-orchestration]
+    def update_orchestration_monitor(self, snapshot: dict) -> None:
+        """Thread-safe: update the live parallel task monitor widget."""
+        self._win._orch_monitor_sig.emit(dict(snapshot))
+
+    def set_orchestration_cancel(self, cb) -> None:
+        """Bind the cancel button of the live task monitor."""
+        if hasattr(self._win, "_orch_monitor"):
+            self._win._orch_monitor.set_cancel_callback(cb)
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)

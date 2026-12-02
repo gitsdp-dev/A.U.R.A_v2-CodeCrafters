@@ -12,6 +12,7 @@ mid-write leaves the previous version rather than half of a new one.
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import secrets
@@ -76,12 +77,12 @@ class TaskStore:
             self._tasks[task["id"]] = task
             write_json(self._path(task["id"]), task)
             self._prune()
-            return json.loads(json.dumps(task))
+            return copy.deepcopy(task)
 
     def get(self, tid: str) -> dict | None:
         with self._lock:
             t = self._tasks.get(str(tid or ""))
-            return json.loads(json.dumps(t)) if t else None
+            return copy.deepcopy(t) if t else None
 
     def mutate(self, tid: str, fn) -> dict | None:
         """Change a task under the lock and write it. `fn(task)` edits in place."""
@@ -93,14 +94,14 @@ class TaskStore:
             if len(t.get("events") or []) > _MAX_EVENTS:
                 t["events"] = t["events"][-_MAX_EVENTS:]
             write_json(self._path(tid), t)
-            return json.loads(json.dumps(t))
+            return copy.deepcopy(t)
 
     def update(self, tid: str, **fields) -> dict | None:
         return self.mutate(tid, lambda t: t.update(fields))
 
     def all(self) -> list[dict]:
         with self._lock:
-            return sorted((json.loads(json.dumps(t)) for t in self._tasks.values()),
+            return sorted((copy.deepcopy(t) for t in self._tasks.values()),
                           key=lambda t: t.get("created", 0))
 
     # ── checkpoints ──────────────────────────────────────────────────────────

@@ -48,14 +48,18 @@ _DEFAULTS = {
 
 def get_llm_provider() -> str:
     """Returns 'ollama' or 'openai' (covers LM Studio, LocalAI, Jan, etc.)."""
-    local = _load_config().get("local_llm", {})
+    cfg = _load_config()
+    local = cfg.get("local_llm", {})
     raw = (local.get("provider") if isinstance(local, dict) else None)
-    raw = (raw or _load_config().get("llm_provider", "ollama")).strip().lower()
+    raw = (raw or cfg.get("llm_provider", "ollama")).strip().lower()
     return "openai" if raw in ("openai", "lmstudio", "localai", "jan", "llamacpp") else "ollama"
 
 
 def _load_config() -> dict:
     try:
+        from memory.config_manager import CONFIG_FILE as _CM_CFG, load_api_keys
+        if CONFIG_PATH == _CM_CFG:
+            return load_api_keys()
         return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except Exception:
         return {}

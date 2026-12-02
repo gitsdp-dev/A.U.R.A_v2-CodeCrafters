@@ -32,6 +32,7 @@ import re
 import sys
 import traceback
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -109,16 +110,20 @@ class ActionRegistry:
             return f"Tool '{name}' failed: {e}"
 
 
+@lru_cache(maxsize=256)
+def _accepted_ctx_keys(fn: Callable) -> tuple[str, ...]:
+    sig = inspect.signature(fn)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if has_var_kw:
+        return _CTX_KEYS
+    return tuple(k for k in _CTX_KEYS if k in sig.parameters)
+
+
 def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
     """Invoke the handler passing only the context kwargs it actually declares
     (or all of them if it has **kwargs), so each action's existing signature
     works unchanged."""
-    sig = inspect.signature(fn)
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    kwargs = {}
-    for key in _CTX_KEYS:
-        if has_var_kw or key in sig.parameters:
-            kwargs[key] = ctx.get(key)
+    kwargs = {key: ctx.get(key) for key in _accepted_ctx_keys(fn)}
     return fn(parameters=parameters, **kwargs)
 
 

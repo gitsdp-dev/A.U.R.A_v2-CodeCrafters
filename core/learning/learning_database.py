@@ -409,12 +409,19 @@ class LearningDatabase:
 
     def execute_read(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
         """Execute a read-only query using a short-lived connection."""
+        conn = None
         try:
-            with self._get_connection() as conn:
-                return fn(conn)
+            conn = self._get_connection()
+            return fn(conn)
         except Exception as exc:
             LOGGER.error("Database read error: %s", exc)
             return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         """Stop writer thread and checkpoint WAL."""

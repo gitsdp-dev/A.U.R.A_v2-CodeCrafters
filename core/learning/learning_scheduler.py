@@ -73,13 +73,7 @@ class LearningScheduler:
     def _worker_loop(self) -> None:
         """Background thread loop with idle checks."""
         while not self._stop_event.is_set():
-            # Wait in small slices to respond promptly to stop/pause
-            elapsed = 0.0
-            while elapsed < self._interval and not self._stop_event.is_set():
-                time.sleep(1.0)
-                elapsed += 1.0
-
-            if self._stop_event.is_set():
+            if self._stop_event.wait(self._interval):
                 break
 
             # If paused due to active user interaction, wait until resumed

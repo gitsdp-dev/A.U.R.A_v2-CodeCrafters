@@ -104,6 +104,7 @@ from core.viseme               import VisemeStream
 from core.agent.registry       import AgentToolRegistry
 from screen_agent.config import settings_section as screen_agent_settings_section
 from screen_agent.fastpath import is_screen_agent_request
+from core.screen_intelligence.screen_settings import settings_section as screen_intelligence_settings_section
 # [AURA-FEATURE: presence-awareness]
 from aura_features import get_feature_registry
 from aura_presence import match_presence_intent
@@ -990,10 +991,40 @@ class AuraLive:
             context={"player": self.ui, "speak": self.speak,
                      "response": None, "session_memory": None},
         )
+        # [AURA-FEATURE: parallel-orchestration]
+        self._orchestrator = None
+        try:
+            from core.orchestration import Orchestrator, ToolRegistry
+            from core.notifications.bus import notify as _orch_notify
+
+            _orch_reg = ToolRegistry()
+            _orch_reg.register_from_action_registry(
+                self._action_registry,
+                ctx_factory=lambda: {"player": self.ui, "speak": self.speak,
+                                     "response": None, "session_memory": None},
+            )
+            _orch_reg.register_from_plugin_registry(
+                self._plugin_registry, player=self.ui, session_memory=None
+            )
+            self._orchestrator = Orchestrator(
+                _orch_reg,
+                notify_status=lambda title, body: _orch_notify(
+                    "A.U.R.A.", title, body, priority=35
+                ),
+                on_monitor_update=lambda snap: (
+                    self.ui.update_orchestration_monitor(snap)
+                    if hasattr(self.ui, "update_orchestration_monitor") else None
+                ),
+            )
+            if hasattr(self.ui, "set_orchestration_cancel"):
+                self.ui.set_orchestration_cancel(self._orchestrator.cancel_active)
+        except Exception as _orch_exc:
+            print(f"[Orchestration] Disabled due to init error: {_orch_exc}")
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = lambda: (
             self._plugin_registry.settings_schemas()
             + [screen_agent_settings_section()]
+            + [screen_intelligence_settings_section()]
             + [self._cad_hooks.part_cache_settings_section()]
         )
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
@@ -1430,6 +1461,28 @@ class AuraLive:
         except Exception as exc:
             self.ui.write_log(f"SYS: Welcome greeting unavailable: {exc}")
 
+    # [AURA-FEATURE: parallel-orchestration]
+    async def _on_background_orchestration_done(self, outcome) -> None:
+        """Deliver verified background orchestration results in a butler register."""
+        if not getattr(outcome, "handled", False) or not getattr(outcome, "reply", ""):
+            return
+        agg = getattr(outcome, "aggregated", None)
+        if agg is not None and not agg.success:
+            header = "A brief update, sir — some background items could not be completed:"
+        else:
+            header = "Begging your pardon, sir — your background tasks are complete:"
+        msg = f"{header}\n{outcome.reply}"
+        self.ui.write_log(f"{self._asst_name}: {msg}")
+        self.ui.show_background_reply(msg[:400])
+        with self._speaking_lock:
+            speaking = self._is_speaking
+        if not speaking and getattr(self, "_local_mode_active", False):
+            spoken = f"{header} {outcome.reply.splitlines()[0][:180]}"
+            try:
+                await self._local_speak_sentence(spoken[:320])
+            except Exception:
+                pass
+
     async def _local_tool_execute(self, name: str, args: dict) -> str:
         """Send local-model tool calls through the same confirmation/undo path."""
         from types import SimpleNamespace
@@ -1718,6 +1771,16 @@ class AuraLive:
         if self._local_brain is None:
             self.ui.write_log("SYS: Local brain is not ready.")
             return
+        try:
+            from core.confirm import try_resolve_voice as _try_resolve_voice_confirm
+            _voice_confirm = _try_resolve_voice_confirm(text)
+            if _voice_confirm is not None:
+                msg = "Confirmed." if _voice_confirm == "approved" else "Cancelled."
+                self.ui.write_log(f"SYS: Voice confirmation {_voice_confirm}.")
+                await self._local_speak_sentence(msg)
+                return
+        except Exception:
+            pass
         notification_intent = match_notification_intent(text)
         if notification_intent and (
             notification_intent not in {"stop", "skip"}
@@ -1780,21 +1843,37 @@ class AuraLive:
             try:
                 timeout = background_settings["response_timeout_seconds"]
                 reply = ""
-                for attempt in range(2):
+                # [AURA-FEATURE: parallel-orchestration]
+                if getattr(self, "_orchestrator", None) is not None and self._orchestrator.should_handle(text):
                     try:
-                        reply = await asyncio.wait_for(
-                            self._local_brain.ask(text), timeout=timeout
+                        _launch = await asyncio.wait_for(
+                            self._orchestrator.start_background(
+                                text,
+                                on_complete=self._on_background_orchestration_done,
+                            ),
+                            timeout=timeout,
                         )
-                        break
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        self.ui.write_log(
-                            f"SYS: Local AI request attempt {attempt + 1}/2 failed: {exc}"
-                        )
-                        if attempt == 1:
+                        if _launch.started and _launch.acknowledgement:
+                            reply = _launch.acknowledgement
+                            await self._local_speak_sentence(reply[:320])
+                    except Exception:
+                        reply = ""
+                if not reply:
+                    for attempt in range(2):
+                        try:
+                            reply = await asyncio.wait_for(
+                                self._local_brain.ask(text), timeout=timeout
+                            )
+                            break
+                        except asyncio.CancelledError:
                             raise
-                        await asyncio.sleep(0.5)
+                        except Exception as exc:
+                            self.ui.write_log(
+                                f"SYS: Local AI request attempt {attempt + 1}/2 failed: {exc}"
+                            )
+                            if attempt == 1:
+                                raise
+                            await asyncio.sleep(0.5)
                 if reply:
                     self.ui.write_log(f"{self._asst_name}: {reply}")
                     self.ui.show_background_reply(reply)
@@ -3911,6 +3990,13 @@ class AuraLive:
                                     self.ui.handle_notification_command(
                                         notification_intent
                                     )
+                                try:
+                                    from core.confirm import try_resolve_voice as _try_resolve_voice_confirm
+                                    _voice_confirm = _try_resolve_voice_confirm(full_in)
+                                    if _voice_confirm is not None:
+                                        self.ui.write_log(f"SYS: Voice confirmation {_voice_confirm}.")
+                                except Exception:
+                                    pass
                                 confirmation_intent = match_system_control_intent(full_in)
                                 if (
                                     confirmation_intent
@@ -4474,10 +4560,20 @@ class AuraLive:
                 memory       = await asyncio.to_thread(load_memory)
                 monitors     = await asyncio.to_thread(list_monitors)
                 recent_turns = self._session_log[-8:] if self._session_log else []
+                active_tasks = None
+                if getattr(self, "_orchestrator", None) is not None:
+                    snap = self._orchestrator.get_monitor_snapshot()
+                    active_tasks = [
+                        t["description"]
+                        for t in snap.get("tasks", [])
+                        if t.get("status") in ("running", "waiting", "pending")
+                    ] or None
                 prompt = self._proactive.build_prompt(
                     memory       = memory,
                     monitors     = monitors or None,
                     recent_turns = recent_turns or None,
+                    active_tasks = active_tasks,
+                    user_name    = get_user_name() or None,
                 )
                 await self.session.send_client_content(
                     turns={"role": "user", "parts": [{"text": prompt}]},

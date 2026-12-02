@@ -76,5 +76,6 @@ class AgentScheduler:
                         60, int(job.get("interval_seconds", 60))
                     )
                     due.append(str(job.get("id", "")))
-            self._save(jobs)
+            if due:
+                self._save(jobs)
         return due
