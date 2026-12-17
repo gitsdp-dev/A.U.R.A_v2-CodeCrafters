@@ -20,6 +20,14 @@ from .orchestration_settings import (
 )
 from .orchestrator import BackgroundLaunchResult, Orchestrator, OrchestratorOutcome
 from .parallel_executor import ParallelExecutor
+from .permission_gate import (
+    ApprovalHandler,
+    DecisionCategory,
+    PermissionGate,
+    PermissionGrant,
+    PermissionRequest,
+    classify_task_category,
+)
 from .resource_manager import ResourceManager
 from .result_aggregator import AggregatedResult, ResultAggregator
 from .task_locks import LockRequest, LockTimeoutError, TaskLockManager
@@ -50,10 +58,15 @@ __all__ = [
     "LLMProvider",
     "LockRequest",
     "LockTimeoutError",
+    "ApprovalHandler",
+    "DecisionCategory",
     "OrchestratedTool",
     "Orchestrator",
     "OrchestratorOutcome",
     "ParallelExecutor",
+    "PermissionGate",
+    "PermissionGrant",
+    "PermissionRequest",
     "Plan",
     "PlanStatus",
     "PlanValidationError",
@@ -69,6 +82,7 @@ __all__ = [
     "ToolRegistry",
     "VerificationEngine",
     "build_aura_provider",
+    "classify_task_category",
     "get_logger",
     "is_multi_task_candidate",
     "is_orchestration_enabled",

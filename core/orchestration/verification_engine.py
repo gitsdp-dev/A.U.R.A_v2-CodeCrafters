@@ -1,6 +1,7 @@
 """Independent verification engine for orchestrated task outcomes."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -50,6 +51,29 @@ class VerificationEngine:
         method = (meta.verification_method if meta else "none") or "none"
         output_text = str(result.output or "").strip()
 
+        # Catch tools that return structured failure JSON or an error string
+        if output_text.startswith("{"):
+            try:
+                parsed = json.loads(output_text)
+                if isinstance(parsed, dict):
+                    st = str(parsed.get("status") or "").strip().lower()
+                    if parsed.get("success") is False or parsed.get("ok") is False or st in {"failed", "error", "denied", "unverified"}:
+                        err_msg = str(parsed.get("error") or parsed.get("summary") or parsed.get("what") or output_text[:140])
+                        result.success = False
+                        result.verified = False
+                        result.confidence = 0.1
+                        result.errors.append(f"Verification detected structured failure: {err_msg[:140]}")
+                        result.verification_notes = "Structured tool output indicates failure."
+                        return result
+            except json.JSONDecodeError:
+                pass
+
+        if "[CONFIRMATION_PENDING]" in output_text:
+            result.verified = False
+            result.confidence = 0.5
+            result.verification_notes = "Awaiting user confirmation before execution."
+            return result
+
         # Catch tools that return an error string while not raising an exception
         if (
             output_text
@@ -85,6 +109,9 @@ class VerificationEngine:
             evidence.extend(ev)
         elif method == "research_evidence":
             ok, notes, ev = self._verify_research(result)
+            evidence.extend(ev)
+        elif method == "screen_state":
+            ok, notes, ev = self._verify_screen_state(result)
             evidence.extend(ev)
         else:
             if output_text:
@@ -250,3 +277,27 @@ class VerificationEngine:
         urls = _URL_RE.findall(text)
         evidence = urls[:5] if urls else [f"chars={len(text)}"]
         return True, f"Research evidence present ({len(urls)} URLs).", evidence
+
+    @staticmethod
+    def _verify_screen_state(result: TaskResult) -> tuple[bool, str, list[str]]:
+        out = result.output
+        if isinstance(out, dict):
+            if out.get("ok") is False or out.get("success") is False:
+                return False, str(out.get("error") or "Screen state verification failed."), []
+            return True, "Screen state structured verification passed.", [str(k) for k in ("source", "element_id", "status") if out.get(k)]
+        text = str(out or "").strip()
+        if not text:
+            return False, "Screen action returned empty state.", []
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    status = str(parsed.get("status") or "").lower()
+                    if status in {"failed", "unverified", "ask"}:
+                        return False, str(parsed.get("message") or parsed.get("reason") or f"Screen status={status}"), []
+                    return True, f"Screen state verified ({status or 'ok'}).", [status or "ok"]
+            except json.JSONDecodeError:
+                pass
+        if _ERROR_TEXT_RE.search(text[:120]) and text.lower().startswith(("failed", "error", "could not", "unable")):
+            return False, text[:140], []
+        return True, "Screen state output verified.", [f"chars={len(text)}"]

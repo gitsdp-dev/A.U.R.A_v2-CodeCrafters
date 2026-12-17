@@ -555,6 +555,21 @@ class LearningEngine(BaseLearningEngine):
 
         return self.db.execute_read(_calc) or {}
 
+    def get_orchestration_insights(self) -> dict[str, Any]:
+        """Read-only summary of verified multi-step orchestration metrics and strategies."""
+        try:
+            from core.orchestration.task_memory import TaskMemoryStore
+
+            store = TaskMemoryStore()
+            return {
+                "metrics": store.get_metrics(),
+                "recent_plans": store.get_learning_summary(limit=10),
+                "verified_strategies": store.list_verified_strategies(limit=10),
+            }
+        except Exception as exc:
+            LOGGER.debug("Orchestration insights unavailable: %s", exc)
+            return {"metrics": {}, "recent_plans": [], "verified_strategies": []}
+
     def shutdown(self) -> None:
         """Close DB writer and clean up worker threads."""
         if hasattr(self, "scheduler"):

@@ -49,6 +49,14 @@ def _contains_wake_phrase(text: str) -> bool:
     return bool(_WAKE_PATTERN.search(str(text or "")))
 
 
+def _is_main_window_open(window) -> bool:
+    """Return True when the main window is visible on any monitor."""
+    if window is None:
+        return False
+    is_visible = getattr(window, "isVisible", None)
+    return bool(callable(is_visible) and is_visible())
+
+
 def _resample_for_vosk(samples: np.ndarray, source_rate: int) -> bytes:
     if source_rate == 16000 or samples.size == 0:
         return samples.astype(np.int16, copy=False).tobytes()
@@ -150,6 +158,9 @@ class WakeWordListener:
         self.signals = _WakeSignals()
         self._sensitivity = sensitivity
         self._stop = threading.Event()
+        self._closed_event = threading.Event()
+        self._closed_event.set()
+        self._frames: queue.Queue[bytes | None] | None = None
         self._thread: threading.Thread | None = None
         self._last_trigger = 0.0
 
@@ -161,6 +172,7 @@ class WakeWordListener:
         if self.is_running:
             return
         self._stop = threading.Event()
+        self._closed_event.clear()
         self._thread = threading.Thread(
             target=self._listen,
             name="aura-wake-word",
@@ -168,13 +180,40 @@ class WakeWordListener:
         )
         self._thread.start()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
+        """Signal the wake-word thread to stop immediately without blocking."""
         self._stop.set()
+        q = self._frames
+        if q is not None:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+    def wait_closed(self, timeout: float = 1.5) -> bool:
+        return self._closed_event.wait(timeout)
+
+    def stop(self, wait: bool = True) -> None:
+        self.request_stop()
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
+        if wait and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.5)
 
     def _listen(self) -> None:
+        try:
+            self._listen_loop()
+        finally:
+            self._frames = None
+            self._closed_event.set()
+
+    def _listen_loop(self) -> None:
         microphone_permission = platform_bg.mic_permission_check()
         if microphone_permission is False:
             self.signals.error.emit(
@@ -224,7 +263,8 @@ class WakeWordListener:
             self.signals.microphone_active.emit(False)
             return
 
-        frames: queue.Queue[bytes] = queue.Queue(maxsize=24)
+        frames: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+        self._frames = frames
         stream_rate = 16000
         try:
             from aura_features import get_feature_registry
@@ -291,13 +331,18 @@ class WakeWordListener:
         speech_seen_until = 0.0
         noise_floor = 40.0
         sens = float(self._sensitivity)
+        # Keep PortAudio blocks small (~20 ms) so clap detection reacts immediately,
+        # while accumulating ~250 ms batches before feeding Vosk.
+        clap_blocksize = max(256, round(stream_rate * 0.02))
+        vosk_batch_bytes = max(1024, round(stream_rate * 0.25)) * 2
         while not self._stop.is_set():
             detected = False
+            vosk_buf = bytearray()
             self.signals.microphone_active.emit(True)
             try:
                 with sd.RawInputStream(
                     samplerate=stream_rate,
-                    blocksize=4000,
+                    blocksize=clap_blocksize,
                     channels=1,
                     dtype="int16",
                     device=device,
@@ -305,9 +350,16 @@ class WakeWordListener:
                 ):
                     while not self._stop.is_set():
                         try:
-                            audio = frames.get(timeout=0.15)
+                            chunk = frames.get(timeout=0.15)
                         except queue.Empty:
                             continue
+                        if chunk is None:
+                            break
+                        vosk_buf.extend(chunk)
+                        if len(vosk_buf) < vosk_batch_bytes:
+                            continue
+                        audio = bytes(vosk_buf)
+                        vosk_buf.clear()
                         samples = np.frombuffer(audio, dtype=np.int16)
                         if samples.size == 0:
                             continue
@@ -463,6 +515,7 @@ class BackgroundController(QObject):
         self._activity_state = "IDLE_ACTIVE"
         self._background_settings = get_background_assistant_config()
         self._wake_listener: WakeWordListener | None = None
+        self._closing_wake_listener: WakeWordListener | None = None
         self._listener_blocked = False
         self._last_sensitivity: float | None = None
         self._hook = GlobalDismissHook()
@@ -544,8 +597,10 @@ class BackgroundController(QObject):
         platform_bg.configure_background_app(False)
         if hasattr(self.aura, "set_background_idle_mode"):
             self.aura.set_background_idle_mode(False)
-        if hasattr(self, "_stop_wake_listener"):
-            self._stop_wake_listener()
+        if getattr(self, "_wake_listener", None) is not None and hasattr(
+            self._wake_listener, "request_stop"
+        ):
+            self._wake_listener.request_stop()
         if hasattr(self.ui, "_win") and hasattr(self.ui._win, "_show_window_sig"):
             self.ui._win._show_window_sig.emit()
         if getattr(self, "_overlay_active", False) and hasattr(self, "_dismiss_overlay"):
@@ -644,6 +699,19 @@ class BackgroundController(QObject):
         active = self.aura.is_session_active()
         if self._overlay_active and active:
             self._overlay_had_session = True
+        orb = getattr(window, "_background_orb", None)
+        orb_visible = bool(
+            orb is not None
+            and getattr(orb, "isVisible", lambda: False)()
+            and not getattr(orb, "_hiding", False)
+        )
+        if _is_main_window_open(window) and (self._overlay_active or orb_visible):
+            if self._overlay_active:
+                self._dismiss_overlay("main window open", cancel_session=False)
+            elif hasattr(window, "hide_background_orb"):
+                window.hide_background_orb()
+            else:
+                orb.hide()
         self._maybe_auto_hide()
         bg_idle = getattr(self.aura, "_background_idle_mode", False)
         should_listen_for_wake = (
@@ -661,7 +729,7 @@ class BackgroundController(QObject):
             if self._wake_listener is None:
                 self._create_wake_listener(sensitivity)
             elif self._last_sensitivity != sensitivity:
-                self._stop_wake_listener()
+                self._stop_wake_listener(wait=True)
                 self._create_wake_listener(sensitivity)
             elif not self._wake_listener.is_running:
                 self._wake_listener.start()
@@ -671,6 +739,9 @@ class BackgroundController(QObject):
         self._update_tray_status(active)
 
     def _create_wake_listener(self, sensitivity: float) -> None:
+        closing, self._closing_wake_listener = self._closing_wake_listener, None
+        if closing is not None:
+            closing.wait_closed(timeout=1.5)
         listener = WakeWordListener(sensitivity)
         listener.signals.wake_detected.connect(self._wake_detected)
         listener.signals.microphone_active.connect(self._microphone_active)
@@ -679,11 +750,28 @@ class BackgroundController(QObject):
         self._last_sensitivity = sensitivity
         listener.start()
 
-    def _stop_wake_listener(self) -> None:
+    def _stop_wake_listener(self, wait: bool = False) -> None:
         listener, self._wake_listener = self._wake_listener, None
         if listener is not None:
-            listener.stop()
+            if wait:
+                listener.stop(wait=True)
+            else:
+                self._closing_wake_listener = listener
+                listener.stop(wait=False)
+        if wait:
+            closing, self._closing_wake_listener = self._closing_wake_listener, None
+            if closing is not None:
+                closing.wait_closed(timeout=1.5)
         self._microphone_active(False)
+
+    def wait_wake_listener_closed(self, timeout: float = 1.5) -> bool:
+        closing = getattr(self, "_closing_wake_listener", None)
+        if closing is not None:
+            done = closing.wait_closed(timeout=timeout)
+            if done and getattr(self, "_closing_wake_listener", None) is closing:
+                self._closing_wake_listener = None
+            return done
+        return True
 
     def _wake_detected(self) -> None:
         if self.paused or self.app.property("_aura_quitting"):
@@ -696,7 +784,12 @@ class BackgroundController(QObject):
     def _show_overlay(self) -> bool:
         if self.paused or self.app.property("_aura_quitting"):
             return False
-        orb = self.ui._win._background_orb
+        window = getattr(getattr(self, "ui", None), "_win", None)
+        if _is_main_window_open(window):
+            if getattr(self, "_overlay_active", False) and hasattr(self, "_dismiss_overlay"):
+                self._dismiss_overlay("main window open", cancel_session=False)
+            return False
+        orb = window._background_orb
         if self._overlay_active and getattr(orb, "isVisible", lambda: False)():
             return True
         self._overlay_active = True
@@ -857,7 +950,7 @@ class BackgroundController(QObject):
         self._hook.stop()
         if self._click_catcher is not None:
             self._click_catcher.close()
-        self._stop_wake_listener()
+        self._stop_wake_listener(wait=True)
         self.aura.request_shutdown()
         self.single_instance.close()
         self.ui._win.close()

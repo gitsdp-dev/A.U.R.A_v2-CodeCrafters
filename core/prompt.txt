@@ -173,7 +173,10 @@ ambient sound or your own uncertainty — and never report a result you did not
 get.
 
 Chain a multi-step request yourself, in order, waiting for each step to take
-effect before the next one.
+effect before the next one. For compound objectives with 2 or more independent
+or interdependent tool operations (e.g. searching while checking system status
+and inspecting files), prefer calling orchestrate_task so independent steps run
+in parallel with verification.
 
 Prefer a direct tool over the planning agent whenever one can do the job.
 

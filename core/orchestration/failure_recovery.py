@@ -87,20 +87,42 @@ class FailureRecoveryManager:
         plan = Plan.from_dict(json.loads(row[0]))
         raw_results = json.loads(row[1])
         results = {k: TaskResult.from_dict(v) for k, v in raw_results.items()}
-        # Reset any tasks that were mid-flight during a crash back to PENDING
+        # Reset any tasks that were mid-flight during a crash back to PENDING,
+        # marking interrupted non-completed tasks so callers avoid blind side-effect retries.
         for task in plan.tasks:
             if task.status == TaskStatus.RUNNING:
                 task.status = TaskStatus.PENDING
+                plan.metadata.setdefault("interrupted_tasks", [])
+                if task.task_id not in plan.metadata["interrupted_tasks"]:
+                    plan.metadata["interrupted_tasks"].append(task.task_id)
         return plan, results
 
     def list_resumable_plans(self) -> list[str]:
-        """Return plan_ids that were interrupted while running."""
+        """Return plan_ids that were interrupted while running or paused."""
         with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT plan_id FROM plan_checkpoints WHERE status IN (?, ?) ORDER BY updated_at DESC",
-                (PlanStatus.CREATED.value, PlanStatus.RUNNING.value),
+                "SELECT plan_id FROM plan_checkpoints WHERE status IN (?, ?, ?) ORDER BY updated_at DESC",
+                (PlanStatus.CREATED.value, PlanStatus.RUNNING.value, PlanStatus.PAUSED.value),
             ).fetchall()
         return [str(r[0]) for r in rows]
+
+    def prepare_retry_plan(self, plan_id: str) -> tuple[Plan, dict[str, TaskResult]] | None:
+        """Load a checkpoint and reset failed/skipped/cancelled tasks for retry."""
+        loaded = self.load_checkpoint(plan_id)
+        if loaded is None:
+            return None
+        plan, prev_results = loaded
+        kept_results: dict[str, TaskResult] = {}
+        for task in plan.tasks:
+            prev = prev_results.get(task.task_id)
+            if task.status == TaskStatus.COMPLETED and prev and prev.success:
+                kept_results[task.task_id] = prev
+            else:
+                task.status = TaskStatus.WAITING if task.dependencies else TaskStatus.PENDING
+                task.retry_count = 0
+                task.finished_at = None
+        plan.status = PlanStatus.CREATED
+        return plan, kept_results
 
     @staticmethod
     def build_fallback_task(

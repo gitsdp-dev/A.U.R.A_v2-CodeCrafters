@@ -61,6 +61,19 @@ def _check_cancelled(cancel_event: threading.Event | None) -> None:
         raise CaptureCancelledError("Capture cancelled by user.")
 
 
+def _vision_encode_params() -> dict[str, int]:
+    try:
+        from memory.config_manager import get_network_efficiency_config
+        cfg = get_network_efficiency_config()
+        return {
+            "max_long_side": int(cfg.get("vision_max_long_side", 1024)),
+            "jpeg_quality": int(cfg.get("vision_jpeg_quality", 74)),
+            "max_bytes": int(cfg.get("vision_max_bytes", 140_000)),
+        }
+    except Exception:
+        return {"max_long_side": 1024, "jpeg_quality": 74, "max_bytes": 140_000}
+
+
 def capture_screen(
     *,
     monitor_index: int = 1,
@@ -113,6 +126,7 @@ def capture_screen(
         png_bytes,
         source=source,
         source_label=label,
+        **_vision_encode_params(),
     )
 
 
@@ -183,6 +197,7 @@ def capture_camera(
             buf.tobytes(),
             source=VisionSource.CAMERA,
             source_label="Webcam",
+            **_vision_encode_params(),
         )
     finally:
         if cap is not None:
@@ -214,6 +229,7 @@ def load_file_for_vision(file_path: str | Path) -> VisionImage:
                 source_label=path.name,
                 extracted_text=text,
                 page_count=max(1, page_count),
+                **_vision_encode_params(),
             )
         if not text:
             raise CaptureUnavailableError(
@@ -236,6 +252,7 @@ def load_file_for_vision(file_path: str | Path) -> VisionImage:
         raw,
         source=VisionSource.FILE,
         source_label=path.name,
+        **_vision_encode_params(),
     )
 
 

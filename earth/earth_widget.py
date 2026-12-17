@@ -26,38 +26,106 @@ from PyQt6.QtWebEngineCore import (
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
+from core.stream_resolver import is_stream_url
+
 _LOGGER = logging.getLogger(__name__)
 _SITE_URL = "https://osirisai.live/"
 _SITE_HOST = "osirisai.live"
 _RETRY_DELAYS = (2_000, 5_000, 10_000, 20_000, 30_000, 60_000)
 
 
+class _PopupRedirectPage(QWebEnginePage):
+    """Ephemeral page that captures popup targets without disturbing OSIRIS."""
+
+    def __init__(self, profile: QWebEngineProfile, main_page: "_GodseyePage"):
+        super().__init__(profile, main_page)
+        self._main_page = main_page
+        self._disposed = False
+        self._gc_timer = QTimer(self)
+        self._gc_timer.setSingleShot(True)
+        self._gc_timer.timeout.connect(self._dispose)
+        self._gc_timer.start(5_000)
+
+    def _dispose(self) -> None:
+        if self._disposed:
+            return
+        self._disposed = True
+        self._gc_timer.stop()
+        self._main_page._pending_popups.discard(self)
+        self.deleteLater()
+
+    def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
+        is_blank = False
+        try:
+            if not is_main_frame:
+                return False
+            scheme = url.scheme().lower()
+            is_blank = scheme == "about" and url.toString() == "about:blank"
+            if is_blank:
+                return True
+            self._main_page._route_main_frame_navigation(url, for_popup=True)
+        except Exception:
+            _LOGGER.exception("Could not handle an OSIRIS popup navigation request")
+        finally:
+            if is_main_frame and not is_blank:
+                self._gc_timer.start(0)
+        return False
+
+    def createWindow(self, _window_type):
+        return None
+
+
 class _GodseyePage(QWebEnginePage):
     def __init__(self, profile: QWebEngineProfile, owner: "EarthWidget"):
         super().__init__(profile, owner)
         self._owner = owner
+        self._pending_popups: set[QWebEnginePage] = set()
+
+    def _route_main_frame_navigation(self, url: QUrl, *, for_popup: bool = False) -> bool:
+        scheme = url.scheme().lower()
+        if scheme == "about" and url.toString() == "about:blank":
+            if not for_popup:
+                self._owner._clear_suppressed_aborted_load()
+            return True
+        if scheme in {"https", "http"} and is_stream_url(url.toString()):
+            self._owner._open_external_in_aura(url)
+            if not for_popup and self._owner._loaded_once:
+                self._owner._suppress_next_aborted_load(url)
+            return False
+        if scheme == "https" and self._owner._is_site_url(url):
+            if for_popup:
+                self.setUrl(url)
+                return False
+            self._owner._clear_suppressed_aborted_load()
+            return True
+        if scheme in {"https", "http"}:
+            self._owner._open_external_in_aura(url)
+        else:
+            _LOGGER.info(
+                "Blocked OSIRIS %snavigation using unsupported scheme %r",
+                "popup " if for_popup else "",
+                scheme,
+            )
+        if not for_popup and self._owner._loaded_once:
+            self._owner._suppress_next_aborted_load(url)
+        return False
 
     def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
         try:
             scheme = url.scheme().lower()
             if not is_main_frame:
                 return scheme in {"https", "http", "about", "data", "blob"}
-            if scheme == "about" and url.toString() == "about:blank":
-                return True
-            if scheme == "https" and self._owner._is_site_url(url):
-                return True
-            if scheme in {"https", "http"}:
-                self._owner._open_external_in_aura(url)
-            else:
-                _LOGGER.info("Blocked OSIRIS navigation using unsupported scheme %r", scheme)
+            return self._route_main_frame_navigation(url, for_popup=False)
         except Exception:
             _LOGGER.exception("Could not handle an OSIRIS navigation request")
         return False
 
     def createWindow(self, _window_type):
-        # Reuse the current page; its navigation policy sends off-site targets
-        # to A.U.R.A.'s embedded browser rather than a system browser.
-        return self
+        # Use a throwaway page so target="_blank" / window.open() does not
+        # tear down or reload the active OSIRIS map session.
+        popup = _PopupRedirectPage(self.profile(), self)
+        self._pending_popups.add(popup)
+        return popup
 
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
         try:
@@ -154,6 +222,7 @@ class EarthWidget(QWidget):
         self._verifying_response = False
         self._retry_count = 0
         self._last_load_error = ""
+        self._suppressed_abort_url = ""
         self._retry_when_visible = False
         self._edge_fallback_attempted = False
         self._profile_storage_error = ""
@@ -413,6 +482,11 @@ class EarthWidget(QWidget):
         try:
             target = url.toString()
             main_window = self.window()
+            if is_stream_url(target):
+                stream_signal = getattr(main_window, "_stream_cmd_sig", None)
+                if stream_signal is not None:
+                    stream_signal.emit("open", target, url.host() or target)
+                    return
             command_signal = getattr(main_window, "_browser_cmd_sig", None)
             if command_signal is None:
                 _LOGGER.warning("No A.U.R.A. in-app browser is available for %s", target)
@@ -429,6 +503,12 @@ class EarthWidget(QWidget):
         except Exception:
             _LOGGER.exception("Could not change the OSIRIS page lifecycle state")
 
+    def _suppress_next_aborted_load(self, url: QUrl) -> None:
+        self._suppressed_abort_url = url.toString()
+
+    def _clear_suppressed_aborted_load(self) -> None:
+        self._suppressed_abort_url = ""
+
     def _load_site(self) -> None:
         try:
             if self._profile_storage_error:
@@ -439,6 +519,7 @@ class EarthWidget(QWidget):
                 return
             self._started = True
             self._last_load_error = ""
+            self._clear_suppressed_aborted_load()
             self._retry_timer.stop()
             self._show_loading()
             self._set_lifecycle_state("Active")
@@ -477,6 +558,8 @@ class EarthWidget(QWidget):
     def _load_started(self) -> None:
         try:
             self._last_load_error = ""
+            if self._suppressed_abort_url:
+                return
             self._show_loading()
         except Exception:
             _LOGGER.exception("Could not handle the OSIRIS load-started event")
@@ -498,9 +581,14 @@ class EarthWidget(QWidget):
     def _load_finished(self, ok: bool) -> None:
         try:
             if not ok:
+                if self._suppressed_abort_url and not self._last_load_error:
+                    self._suppressed_abort_url = ""
+                    return
+                self._suppressed_abort_url = ""
                 self._show_error(self._human_error(self._last_load_error))
                 self._schedule_retry()
                 return
+            self._suppressed_abort_url = ""
             self._loaded_once = True
             self._retry_count = 0
             self._retry_timer.stop()

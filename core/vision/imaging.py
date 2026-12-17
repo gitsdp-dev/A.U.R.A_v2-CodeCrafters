@@ -54,6 +54,7 @@ def prepare_image_bytes(
     source_label: str = "",
     max_long_side: int = MAX_LONG_SIDE_PX,
     jpeg_quality: int = JPEG_QUALITY,
+    max_bytes: int = 0,
     extracted_text: str = "",
     page_count: int = 1,
 ) -> VisionImage:
@@ -78,9 +79,32 @@ def prepare_image_bytes(
                     new_h = max(1, int(round(orig_h * scale)))
                     rgb = rgb.resize((new_w, new_h), PIL.Image.Resampling.LANCZOS)
                 width, height = rgb.size
+                quality = max(35, min(95, int(jpeg_quality)))
                 buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+                rgb.save(buf, format="JPEG", quality=quality, optimize=True)
                 out_bytes = buf.getvalue()
+
+                # When a byte budget is configured (e.g. slow connections), step down
+                # quality and dimensions gently until the JPEG fits or reaches a safe floor.
+                if max_bytes > 0 and len(out_bytes) > max_bytes:
+                    for q in (min(quality - 10, 66), 56, 48):
+                        if q < 40:
+                            continue
+                        buf = io.BytesIO()
+                        rgb.save(buf, format="JPEG", quality=q, optimize=True)
+                        out_bytes = buf.getvalue()
+                        if len(out_bytes) <= max_bytes:
+                            break
+                    if len(out_bytes) > max_bytes and max(width, height) > 768:
+                        scale = 768.0 / float(max(width, height))
+                        rgb_small = rgb.resize(
+                            (max(1, int(round(width * scale))), max(1, int(round(height * scale)))),
+                            PIL.Image.Resampling.LANCZOS,
+                        )
+                        width, height = rgb_small.size
+                        buf = io.BytesIO()
+                        rgb_small.save(buf, format="JPEG", quality=54, optimize=True)
+                        out_bytes = buf.getvalue()
                 mime_type = "image/jpeg"
         except Exception as exc:
             LOGGER.warning("PIL image normalization failed; using raw bytes (%s)", type(exc).__name__)

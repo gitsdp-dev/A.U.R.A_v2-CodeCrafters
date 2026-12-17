@@ -57,6 +57,9 @@ class TaskMemoryStore:
                         total_duration REAL NOT NULL,
                         plan_json TEXT NOT NULL,
                         resource_snapshot_json TEXT NOT NULL,
+                        model_calls INTEGER NOT NULL DEFAULT 0,
+                        recovery_count INTEGER NOT NULL DEFAULT 0,
+                        false_success_count INTEGER NOT NULL DEFAULT 0,
                         created_at REAL NOT NULL
                     )
                     """
@@ -72,6 +75,8 @@ class TaskMemoryStore:
                         status TEXT NOT NULL,
                         success INTEGER NOT NULL,
                         verified INTEGER NOT NULL,
+                        recovered INTEGER NOT NULL DEFAULT 0,
+                        false_success INTEGER NOT NULL DEFAULT 0,
                         duration REAL NOT NULL,
                         errors_json TEXT NOT NULL,
                         created_at REAL NOT NULL
@@ -90,6 +95,18 @@ class TaskMemoryStore:
                     )
                     """
                 )
+                # Safe migrations for pre-existing orchestration.db files
+                for stmt in (
+                    "ALTER TABLE plan_history ADD COLUMN model_calls INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE plan_history ADD COLUMN recovery_count INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE plan_history ADD COLUMN false_success_count INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE task_runs ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0",
+                    "ALTER TABLE task_runs ADD COLUMN false_success INTEGER NOT NULL DEFAULT 0",
+                ):
+                    try:
+                        conn.execute(stmt)
+                    except sqlite3.OperationalError:
+                        pass
 
     def record_execution(
         self,
@@ -98,19 +115,25 @@ class TaskMemoryStore:
         *,
         total_duration: float,
         resource_snapshot: dict[str, Any] | None = None,
+        model_calls: int | None = None,
+        recovery_count: int | None = None,
+        false_success_count: int | None = None,
     ) -> bool:
         """Store plan, task runs, and promote strategy ONLY if all tasks are verified."""
         all_verified = bool(results) and all(
             r.success and r.verified for r in results.values()
         )
+        m_calls = int(model_calls if model_calls is not None else plan.metadata.get("model_calls", 0))
+        rec_count = int(recovery_count if recovery_count is not None else plan.metadata.get("recovery_count", 0))
+        fs_count = int(false_success_count if false_success_count is not None else plan.metadata.get("false_success_count", 0))
         now = time.time()
         with self._lock, closing(self._connect()) as conn:
             with conn:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO plan_history
-                    (plan_id, request, status, verified, total_duration, plan_json, resource_snapshot_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (plan_id, request, status, verified, total_duration, plan_json, resource_snapshot_json, model_calls, recovery_count, false_success_count, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         plan.plan_id,
@@ -120,9 +143,14 @@ class TaskMemoryStore:
                         float(total_duration),
                         json.dumps(plan.to_dict(), default=str),
                         json.dumps(resource_snapshot or {}, default=str),
+                        m_calls,
+                        rec_count,
+                        fs_count,
                         now,
                     ),
                 )
+                recovered_ids = set(plan.metadata.get("recovered_tasks", []))
+                false_success_ids = set(plan.metadata.get("false_success_tasks", []))
                 for task in plan.tasks:
                     res = results.get(task.task_id)
                     if res is None:
@@ -130,8 +158,8 @@ class TaskMemoryStore:
                     conn.execute(
                         """
                         INSERT INTO task_runs
-                        (plan_id, task_id, tool, agent_role, status, success, verified, duration, errors_json, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        (plan_id, task_id, tool, agent_role, status, success, verified, recovered, false_success, duration, errors_json, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             plan.plan_id,
@@ -141,12 +169,14 @@ class TaskMemoryStore:
                             res.status.value,
                             1 if res.success else 0,
                             1 if res.verified else 0,
+                            1 if task.task_id in recovered_ids else 0,
+                            1 if task.task_id in false_success_ids else 0,
                             float(res.execution_time),
                             json.dumps(res.errors, default=str),
                             now,
                         ),
                     )
-                if all_verified and plan.has_parallelism():
+                if all_verified and len(plan.tasks) >= 2:
                     template = [
                         {
                             "id": t.task_id,
@@ -245,3 +275,59 @@ class TaskMemoryStore:
             }
             for r in rows
         ]
+
+    def get_metrics(self) -> dict[str, Any]:
+        """Return orchestration accuracy, verification, recovery, and efficiency metrics."""
+        with self._lock, closing(self._connect()) as conn:
+            plan_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(AVG(total_duration), 0.0),
+                    COALESCE(SUM(model_calls), 0),
+                    COALESCE(SUM(recovery_count), 0),
+                    COALESCE(SUM(false_success_count), 0)
+                FROM plan_history
+                """
+            ).fetchone()
+            step_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN recovered = 1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN false_success = 1 THEN 1 ELSE 0 END), 0)
+                FROM task_runs
+                """
+            ).fetchone()
+
+        total_plans = int(plan_row[0] or 0)
+        ok_plans = int(plan_row[1] or 0)
+        avg_dur = float(plan_row[2] or 0.0)
+        total_model_calls = int(plan_row[3] or 0)
+        total_recoveries = int(plan_row[4] or 0)
+        plan_false_success = int(plan_row[5] or 0)
+
+        total_steps = int(step_row[0] or 0)
+        ok_steps = int(step_row[1] or 0)
+        verified_steps = int(step_row[2] or 0)
+        recovered_steps = int(step_row[3] or 0)
+        false_success_steps = max(int(step_row[4] or 0), plan_false_success)
+
+        return {
+            "total_plans": total_plans,
+            "verified_plans": ok_plans,
+            "task_success_rate": round(ok_plans / total_plans, 4) if total_plans else 0.0,
+            "total_steps": total_steps,
+            "step_success_rate": round(ok_steps / total_steps, 4) if total_steps else 0.0,
+            "false_success_rate": round(false_success_steps / total_steps, 4) if total_steps else 0.0,
+            "recovery_rate": round(recovered_steps / max(1, total_steps - ok_steps + recovered_steps), 4)
+            if (total_steps - ok_steps + recovered_steps) > 0
+            else 0.0,
+            "recoveries": max(total_recoveries, recovered_steps),
+            "avg_execution_time": round(avg_dur, 4),
+            "total_model_calls": total_model_calls,
+            "verification_coverage": round(verified_steps / total_steps, 4) if total_steps else 0.0,
+        }

@@ -65,6 +65,7 @@ THE LADDER, MEASURED
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 import time
@@ -168,6 +169,8 @@ MIN_TIMEOUT_MS = 10_000
 
 _key_lock = threading.Lock()
 _cached_key: str | None = None
+_client_cache_lock = threading.Lock()
+_client_cache: dict[tuple[str, int], object] = {}
 
 # A rung that answered 429 is out of quota, and on the free tier it will stay
 # that way for a while. Retrying it on every single call is a wasted round trip
@@ -217,9 +220,33 @@ def client(timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
     key = key or api_key()
     if not key:
         raise RuntimeError("no Gemini API key is configured")
+    keep_alive = True
+    effective_timeout = max(MIN_TIMEOUT_MS, int(timeout_ms))
+    try:
+        from memory.config_manager import get_network_efficiency_config
+        net_cfg = get_network_efficiency_config()
+        keep_alive = bool(net_cfg.get("keep_alive_clients", True))
+        effective_timeout = max(effective_timeout, int(net_cfg.get("min_timeout_ms", MIN_TIMEOUT_MS)))
+    except Exception:
+        pass
+    if keep_alive:
+        cache_key = (hashlib.sha256(key.encode("utf-8")).hexdigest(), effective_timeout)
+        with _client_cache_lock:
+            cached = _client_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        created = genai.Client(
+            api_key=key,
+            http_options=gtypes.HttpOptions(timeout=effective_timeout),
+        )
+        with _client_cache_lock:
+            if len(_client_cache) >= 8:
+                _client_cache.pop(next(iter(_client_cache)))
+            _client_cache[cache_key] = created
+        return created
     return genai.Client(
         api_key=key,
-        http_options=gtypes.HttpOptions(timeout=max(MIN_TIMEOUT_MS, int(timeout_ms))),
+        http_options=gtypes.HttpOptions(timeout=effective_timeout),
     )
 
 
@@ -298,21 +325,25 @@ async def _live_turn(parts: list, system: str, key: str, timeout_s: float) -> st
         await session.send_client_content(
             turns={"role": "user", "parts": parts}, turn_complete=True)
         chunks: list[str] = []
+        turn_done = False
 
         async def drain():
+            nonlocal turn_done
             async for resp in session.receive():
                 sc = getattr(resp, "server_content", None)
                 if sc and sc.output_transcription and sc.output_transcription.text:
                     chunks.append(sc.output_transcription.text)
+                if sc and getattr(sc, "turn_complete", False):
+                    turn_done = True
 
         await asyncio.wait_for(drain(), timeout=timeout_s)
-        # The transcription can trail the audio turn by a beat; a short second
-        # drain stops a reply being cut mid-token. chat_takeover learned this
-        # the same way and for the same reason.
-        try:
-            await asyncio.wait_for(drain(), timeout=1.5)
-        except asyncio.TimeoutError:
-            pass
+        # The transcription can trail the audio turn by a beat; if no text has
+        # landed yet or turn_complete wasn't observed, drain briefly and close.
+        if not (turn_done and chunks):
+            try:
+                await asyncio.wait_for(drain(), timeout=0.4)
+            except asyncio.TimeoutError:
+                pass
         return "".join(chunks).strip()
     finally:
         try:

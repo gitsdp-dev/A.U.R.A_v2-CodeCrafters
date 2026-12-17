@@ -9,11 +9,12 @@ from aura_clap import ClapDetector
 
 
 def make_transient(peak_amplitude: float = 22000.0, length: int = 1600) -> np.ndarray:
-    """Synthesize a sharp broadband impulse with rapid exponential decay (clap)."""
-    t = np.linspace(0, 35, length)
+    """Synthesize a sharp broadband clap impulse with cavity resonance and rapid decay."""
+    t = np.linspace(0, 25, length)
+    s = np.arange(length) / 16000.0
     decay = np.exp(-t)
-    noise = np.random.uniform(-1, 1, length)
-    samples = (noise * decay * peak_amplitude).astype(np.int16)
+    sig = 0.45 * np.sin(2 * np.pi * 1250 * s) + 0.55 * np.random.uniform(-1, 1, length)
+    samples = (sig * decay * peak_amplitude).astype(np.int16)
     return samples
 
 
@@ -22,6 +23,38 @@ def feed_clap(cd: ClapDetector) -> bool:
     # Feed trailing silence to let the ring buffer extract the completed block
     silence_res = cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
     return res or silence_res
+
+
+def _run_clap_pair(
+    clap1: np.ndarray,
+    clap2: np.ndarray,
+    gap_s: float = 0.35,
+    sr: int = 16000,
+    sensitivity: float = 0.65,
+    chunk: int = 1600,
+    mid_noise: np.ndarray | None = None,
+) -> list[int]:
+    cd = ClapDetector(sensitivity=sensitivity)
+    cd.set_away_callback(lambda: False)
+    cd.set_input_activity_callback(lambda: 999.0)
+    events: list[int] = []
+    cd.double_clap_detected.connect(lambda: events.append(1))
+
+    warmup = np.zeros(int(sr * 0.6), dtype=np.int16)
+    for i in range(0, len(warmup), chunk):
+        cd.process_pcm_frame(warmup[i:i + chunk], sr)
+
+    gap_samples = max(0, int(round(gap_s * sr)) - len(clap1))
+    gap = np.zeros(gap_samples, dtype=np.int16)
+    if mid_noise is not None and len(mid_noise) < len(gap):
+        off = len(gap) // 2 - len(mid_noise) // 2
+        gap[off:off + len(mid_noise)] = mid_noise
+
+    trail = np.zeros(int(sr * 0.25), dtype=np.int16)
+    stream = np.concatenate([clap1, gap, clap2, trail])
+    for i in range(0, len(stream), chunk):
+        cd.process_pcm_frame(stream[i:i + chunk], sr)
+    return events
 
 
 def test_clap_detector_initialization():
@@ -79,20 +112,20 @@ def test_single_and_double_clap_detection():
 
 
 def test_double_clap_timing_window():
-    cd = ClapDetector(sensitivity=0.75)
-    cd.set_away_callback(lambda: False)
-    cd.set_input_activity_callback(lambda: 999.0)
+    sr = 16000
+    clap = make_transient(length=1600)
 
-    # 1. Too fast (< 0.15s)
-    feed_clap(cd)
-    time.sleep(0.05)
-    assert not feed_clap(cd)
+    # 1. Too fast (< 0.15s) must not wake (guards against key bounce / double-click)
+    assert len(_run_clap_pair(clap, clap, gap_s=0.10, sr=sr, sensitivity=0.75, chunk=400)) == 0
 
-    # 2. Too slow (> 0.85s)
-    cd.stop()
-    feed_clap(cd)
-    time.sleep(0.95)
-    assert not feed_clap(cd)
+    # 2. Fast deliberate double clap (0.20s) wakes
+    assert len(_run_clap_pair(clap, clap, gap_s=0.20, sr=sr, sensitivity=0.75, chunk=400)) == 1
+
+    # 3. Deliberate relaxed double clap (0.80s) wakes
+    assert len(_run_clap_pair(clap, clap, gap_s=0.80, sr=sr, sensitivity=0.75)) == 1
+
+    # 4. Too slow (> 0.90s) must not wake
+    assert len(_run_clap_pair(clap, clap, gap_s=1.05, sr=sr, sensitivity=0.75)) == 0
 
 
 def test_away_mode_suppression():
@@ -140,26 +173,28 @@ def test_cupped_and_flat_claps_wake():
              0.5 * np.random.uniform(-1, 1, 1600) * np.exp(-t / 0.007)) / 1.2 * 22000).astype(np.int16)
 
     for clap in [cupped, flat]:
-        cd = ClapDetector(sensitivity=0.75)
-        cd.set_away_callback(lambda: False)
-        cd.set_input_activity_callback(lambda: 999.0)
-        cd.process_pcm_frame(np.zeros(8000, dtype=np.int16))
+        assert len(_run_clap_pair(clap, clap, gap_s=0.35, sr=sr, sensitivity=0.75)) == 1
 
-        events = []
-        cd.double_clap_detected.connect(lambda: events.append(1))
 
-        # First clap
-        cd.process_pcm_frame(clap)
-        cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
-        assert len(events) == 0
+def test_realistic_clap_variations_wake():
+    sr = 16000
+    t = np.arange(1600) / sr
+    rng = np.random.default_rng(7)
 
-        # Gap 300 ms
-        cd.process_pcm_frame(np.zeros(4800, dtype=np.int16))
+    # Natural broadband palm clap + room decay
+    broadband = ((rng.normal(0, 1, 1600) * np.exp(-t / 0.010) * 0.7 +
+                  0.4 * np.sin(2 * np.pi * 1200 * t) * np.exp(-t / 0.014) +
+                  0.3 * np.sin(2 * np.pi * 2200 * t) * np.exp(-t / 0.008)) * 12000).astype(np.int16)
+    assert len(_run_clap_pair(broadband, broadband, gap_s=0.40, sensitivity=0.65)) == 1
 
-        # Second clap
-        res = cd.process_pcm_frame(clap) or cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
-        assert res is True
-        assert len(events) == 1
+    # Softer clap at ~1.5 m
+    soft = ((rng.normal(0, 1, 1600) * np.exp(-t / 0.012) * 0.6 +
+             0.5 * np.sin(2 * np.pi * 1100 * t) * np.exp(-t / 0.014)) * 1500).astype(np.int16)
+    assert len(_run_clap_pair(soft, soft, gap_s=0.45, sensitivity=0.65)) == 1
+
+    # Reverberant room clap (tau = 20 ms)
+    reverb = (rng.uniform(-1, 1, 1600) * np.exp(-t / 0.020) * 8000).astype(np.int16)
+    assert len(_run_clap_pair(reverb, reverb, gap_s=0.50, sensitivity=0.65)) == 1
 
 
 def test_snaps_do_not_wake():
@@ -168,26 +203,8 @@ def test_snaps_do_not_wake():
     snap = ((np.sin(2 * np.pi * 3200 * t) * np.exp(-t / 0.005) +
              0.3 * np.random.uniform(-1, 1, 1600) * np.exp(-t / 0.004)) / 1.3 * 22000).astype(np.int16)
 
-    cd = ClapDetector(sensitivity=0.75)
-    cd.set_away_callback(lambda: False)
-    cd.set_input_activity_callback(lambda: 999.0)
-    cd.process_pcm_frame(np.zeros(8000, dtype=np.int16))
-
-    events = []
-    cd.double_clap_detected.connect(lambda: events.append(1))
-
-    # Single snap with trailing silence must not trigger wake
-    cd.process_pcm_frame(snap)
-    cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
-    cd.process_pcm_frame(np.zeros(8000, dtype=np.int16))
-    assert len(events) == 0
-
-    # Double snap must also not trigger wake
-    cd.process_pcm_frame(snap)
-    cd.process_pcm_frame(np.zeros(4800, dtype=np.int16))
-    cd.process_pcm_frame(snap)
-    cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
-    assert len(events) == 0
+    assert len(_run_clap_pair(snap, snap, gap_s=0.35, sensitivity=0.75)) == 0
+    assert len(_run_clap_pair(snap, snap, gap_s=0.35, sensitivity=1.0)) == 0
 
 
 def test_pen_and_mouse_clicks_do_not_wake():
@@ -204,22 +221,122 @@ def test_pen_and_mouse_clicks_do_not_wake():
     mouse[:dur_m] = np.sin(2 * np.pi * 4800 * t[:dur_m]) * np.exp(-t[:dur_m] * 2000)
     mouse = (mouse / (np.max(np.abs(mouse)) + 1e-5) * 18000).astype(np.int16)
 
-    for click in [pen, mouse]:
-        cd = ClapDetector(sensitivity=0.75)
-        cd.set_away_callback(lambda: False)
-        cd.set_input_activity_callback(lambda: 999.0)
-        cd.process_pcm_frame(np.zeros(8000, dtype=np.int16))
+    # Mouse click with plastic housing bounce
+    mouse_body = (2500 * np.sin(2 * np.pi * 1400 * t) * np.exp(-t / 0.0018) +
+                  4000 * np.sin(2 * np.pi * 4600 * t) * np.exp(-t / 0.0012)).astype(np.int16)
 
-        events = []
-        cd.double_clap_detected.connect(lambda: events.append(1))
+    for click in [pen, mouse, mouse_body]:
+        for sens in (0.75, 1.0):
+            assert len(_run_clap_pair(click, click, gap_s=0.30, sensitivity=sens)) == 0
 
-        # Two clicks separated by 250 ms
-        cd.process_pcm_frame(click)
+
+def test_typing_and_desk_impacts_do_not_wake():
+    sr = 16000
+    t = np.arange(1600) / sr
+    rng = np.random.default_rng(11)
+
+    # Mechanical keystroke (bottom-out thump + switch click)
+    mech_key = (2500 * np.sin(2 * np.pi * 280 * t) * np.exp(-t / 0.010) +
+                3500 * np.sin(2 * np.pi * 4500 * t) * np.exp(-t / 0.002) +
+                1500 * rng.normal(0, 1, 1600) * np.exp(-t / 0.004)).astype(np.int16)
+
+    # Laptop keystroke
+    laptop_key = (1500 * np.sin(2 * np.pi * 350 * t) * np.exp(-t / 0.008) +
+                  800 * rng.normal(0, 1, 1600) * np.exp(-t / 0.004)).astype(np.int16)
+
+    # Desk bump / footstep / mug set-down (low-frequency impact)
+    desk_bump = (8000 * np.sin(2 * np.pi * 140 * t) * np.exp(-t / 0.020) +
+                 3000 * np.sin(2 * np.pi * 280 * t) * np.exp(-t / 0.012)).astype(np.int16)
+    mug = (4500 * np.sin(2 * np.pi * 220 * t) * np.exp(-t / 0.015) +
+           1800 * np.sin(2 * np.pi * 1900 * t) * np.exp(-t / 0.025)).astype(np.int16)
+
+    for sound in [mech_key, laptop_key, desk_bump, mug]:
+        for sens in (0.65, 1.0):
+            assert len(_run_clap_pair(sound, sound, gap_s=0.35, sensitivity=sens)) == 0
+
+
+def test_speech_cough_and_movement_do_not_wake():
+    sr = 16000
+    t = np.arange(1600) / sr
+    rng = np.random.default_rng(19)
+
+    # Short speech syllable ("pa" / voiced burst)
+    speech = (np.sin(np.pi * np.clip(t / 0.055, 0, 1)) * (
+        4000 * np.sin(2 * np.pi * 150 * t) +
+        3000 * np.sin(2 * np.pi * 300 * t) +
+        2000 * np.sin(2 * np.pi * 600 * t) +
+        1200 * np.sin(2 * np.pi * 1200 * t)
+    )).astype(np.int16)
+
+    # Cough
+    cough = (np.sin(np.pi * np.clip(t / 0.080, 0, 1)) * (
+        4000 * np.sin(2 * np.pi * 260 * t) +
+        2500 * rng.normal(0, 1, 1600)
+    )).astype(np.int16)
+
+    # Cloth / mousepad rub or movement scrape
+    movement = (np.sin(np.pi * np.clip(t / 0.060, 0, 1)) *
+                rng.normal(0, 1, 1600) * 1200).astype(np.int16)
+
+    # Quiet micro-rustle (must not trigger even at sensitivity=1.0)
+    micro_rustle = (rng.uniform(-1, 1, 1600) * np.exp(-t / 0.015) * 280).astype(np.int16)
+
+    for sound in [speech, cough, movement, micro_rustle]:
+        for sens in (0.65, 1.0):
+            assert len(_run_clap_pair(sound, sound, gap_s=0.40, sensitivity=sens)) == 0
+
+
+def test_os_input_guard_rejects_even_with_later_key_overwrite(monkeypatch):
+    """
+    If keyboard/mouse input happens at onset and a subsequent key/mouse event
+    updates GetLastInputInfo >200 ms later (before classification finishes),
+    the earlier input must still reject the sound.
+    """
+    import aura_clap
+
+    clock = [100.0]
+    monkeypatch.setattr(aura_clap.time, "monotonic", lambda: clock[0])
+
+    cd = ClapDetector(sensitivity=1.0)
+    cd.set_away_callback(lambda: False)
+    events: list[int] = []
+    cd.double_clap_detected.connect(lambda: events.append(1))
+
+    idle_val = [999.0]
+    cd.set_input_activity_callback(lambda: idle_val[0])
+
+    # Warmup (0.6 s)
+    for _ in range(6):
+        clock[0] += 0.1
         cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
-        cd.process_pcm_frame(np.zeros(4000, dtype=np.int16))
-        res = cd.process_pcm_frame(click) or cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
-        assert not res
-        assert len(events) == 0
+
+    clap = make_transient()
+
+    # Frame 1 (onset): key pressed 10 ms ago (t_in = clock - 0.01)
+    clock[0] += 0.02
+    idle_val[0] = 0.01
+    cd.process_pcm_frame(clap[:320])
+
+    # 210 ms later (simulated late buffer / key repeat): user hits another key (idle=0.00),
+    # which overwrites GetLastInputInfo so live t_in is 0.21s after the first onset!
+    clock[0] += 0.21
+    idle_val[0] = 0.00
+    cd.process_pcm_frame(clap[320:])
+    cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
+
+    # Gap 300 ms
+    clock[0] += 0.30
+    idle_val[0] = 0.30
+    cd.process_pcm_frame(np.zeros(4800, dtype=np.int16))
+
+    # Second sound also near a mouse click
+    clock[0] += 0.02
+    idle_val[0] = 0.02
+    cd.process_pcm_frame(clap)
+    clock[0] += 0.06
+    idle_val[0] = 0.08
+    cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
+    assert len(events) == 0
 
 
 def test_frequent_sharp_sounds_burst_rejected():
@@ -242,6 +359,21 @@ def test_frequent_sharp_sounds_burst_rejected():
         cd.process_pcm_frame(np.zeros(1600, dtype=np.int16))
         cd.process_pcm_frame(np.zeros(2880, dtype=np.int16))
     assert len(events) == 0
+
+
+def test_intervening_non_clap_aborts_pair_and_mismatched_loudness_rejected():
+    sr = 16000
+    t = np.arange(1600) / sr
+    clap = make_transient(peak_amplitude=18000.0)
+    soft_clap = make_transient(peak_amplitude=2000.0)
+    snap = ((np.sin(2 * np.pi * 3200 * t) * np.exp(-t / 0.005) +
+             0.3 * np.random.uniform(-1, 1, 1600) * np.exp(-t / 0.004)) / 1.3 * 22000).astype(np.int16)
+
+    # Intervening snap between two claps must abort the pair
+    assert len(_run_clap_pair(clap, clap, gap_s=0.60, sensitivity=0.75, mid_noise=snap)) == 0
+
+    # 9x loudness mismatch between two transients must not wake
+    assert len(_run_clap_pair(soft_clap, clap, gap_s=0.40, sensitivity=0.75)) == 0
 
 
 def test_claps_wake_under_cpu_fan_noise():
@@ -288,3 +420,23 @@ def test_claps_wake_under_cpu_fan_noise():
     assert len(events) == 1
 
 
+def test_48khz_and_large_chunk_wake():
+    sr48 = 48000
+    t48 = np.arange(4800) / sr48
+    c48_cupped = ((0.75 * np.sin(2 * np.pi * 1050 * t48) * np.exp(-t48 / 0.015) +
+                   0.5 * np.random.uniform(-1, 1, 4800) * np.exp(-t48 / 0.008)) / 1.25 * 16000).astype(np.int16)
+    c48_flat = ((0.7 * np.sin(2 * np.pi * 1800 * t48) * np.exp(-t48 / 0.012) +
+                 0.5 * np.random.uniform(-1, 1, 4800) * np.exp(-t48 / 0.008)) / 1.2 * 16000).astype(np.int16)
+    assert len(_run_clap_pair(c48_cupped, c48_cupped, gap_s=0.45, sr=sr48, chunk=4800)) == 1
+    assert len(_run_clap_pair(c48_flat, c48_flat, gap_s=0.45, sr=sr48, chunk=4800)) == 1
+
+    # 250 ms chunks (4000 samples @ 16 kHz) with 0.80 s gap
+    c16 = make_transient(length=1600)
+    assert len(_run_clap_pair(c16, c16, gap_s=0.80, sr=16000, chunk=4000)) == 1
+
+
+def test_pure_tonal_beep_rejected():
+    sr = 16000
+    t = np.arange(1600) / sr
+    beep = (np.sin(2 * np.pi * 1000 * t) * np.exp(-t / 0.015) * 16000).astype(np.int16)
+    assert len(_run_clap_pair(beep, beep, gap_s=0.35, sensitivity=0.75)) == 0

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -333,6 +335,7 @@ class ModelRouter:
     ) -> None:
         self.signals = RouterSignals()
         self._key_provider = key_provider or self._default_key
+        self._uses_default_client = client_factory is None
         self._client_factory = client_factory or self._default_client
         self._model_lister = model_lister or self._list_models
         self._settings_provider = settings_provider or self._default_settings
@@ -359,6 +362,7 @@ class ModelRouter:
         self._buckets: dict[str, TokenBucket] = {}
         self._daily_counts: dict[str, dict[str, int]] = {}
         self._pending_sessions: dict[str, TaskSession] = {}
+        self._client_cache: dict[tuple[str, int], Any] = {}
         self._load_budgets()
 
     @staticmethod
@@ -402,10 +406,23 @@ class ModelRouter:
             query = urllib.parse.urlencode(params)
             request = urllib.request.Request(
                 f"{_MODEL_LIST_URL}?{query}",
-                headers={"Accept": "application/json"},
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Encoding": "gzip, deflate",
+                },
             )
-            with urllib.request.urlopen(request, timeout=10.0) as response:
-                body = json.loads(response.read().decode("utf-8"))
+            with urllib.request.urlopen(request, timeout=15.0) as response:
+                raw = response.read()
+                headers = getattr(response, "headers", None)
+                encoding = (
+                    str(headers.get("Content-Encoding", "")).lower()
+                    if hasattr(headers, "get") else ""
+                )
+                if "gzip" in encoding:
+                    raw = gzip.decompress(raw)
+                elif "deflate" in encoding:
+                    raw = zlib.decompress(raw)
+                body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("Gemini returned an invalid model list.")
             for record in body.get("models", []):
@@ -628,6 +645,13 @@ class ModelRouter:
         elif not session.messages or _text_contents(session.messages[-1]) != task_prompt:
             session.messages.append({"role": "user", "content": contents})
         timeout_ms = int(kwargs.pop("timeout_ms", 30_000))
+        try:
+            from memory.config_manager import get_network_efficiency_config
+            net_cfg = get_network_efficiency_config()
+            keep_alive = bool(net_cfg.get("keep_alive_clients", True))
+            timeout_ms = max(timeout_ms, int(net_cfg.get("min_timeout_ms", 10_000)))
+        except Exception:
+            keep_alive = True
         key = str(kwargs.pop("key", "") or self._key_provider())
         if not key:
             raise RouterError("Gemini is not configured.")
@@ -713,7 +737,7 @@ class ModelRouter:
                 if generator is not None:
                     response = generator(model, contents, config, key, timeout_ms)
                 else:
-                    client = self._client_factory(key, timeout_ms)
+                    client = self._get_or_create_client(key, key_id, timeout_ms, keep_alive)
                     if on_chunk is not None:
                         response = self._generate_stream(
                             client, model, contents, config, session, on_chunk,
@@ -853,7 +877,7 @@ class ModelRouter:
                     continue
                 if not self._acquire_token(key_id, active_model):
                     break
-                client = self._client_factory(key, timeout_ms)
+                client = self._get_or_create_client(key, key_id, timeout_ms, True)
             try:
                 stream = client.models.generate_content_stream(
                     model=active_model,
@@ -911,6 +935,24 @@ class ModelRouter:
                 LOGGER.info("Gemini stream model %s unavailable (%s)", active_model, category)
         session.pending = True
         raise RetryLaterError("Please try again in a moment.")
+
+    def _get_or_create_client(
+        self, key: str, key_id: str, timeout_ms: int, keep_alive: bool
+    ) -> Any:
+        """Reuse default HTTP/TLS genai.Client instances to avoid repeat handshakes."""
+        if not keep_alive or not self._uses_default_client:
+            return self._client_factory(key, timeout_ms)
+        cache_key = (key_id, int(timeout_ms))
+        with self._lock:
+            cached = self._client_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        created = self._default_client(key, timeout_ms)
+        with self._lock:
+            if len(self._client_cache) >= 8:
+                self._client_cache.pop(next(iter(self._client_cache)))
+            self._client_cache[cache_key] = created
+        return created
 
     def _finish(
         self,

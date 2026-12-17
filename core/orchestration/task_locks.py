@@ -90,6 +90,7 @@ def infer_lock_requests(task: Task, meta: ToolMetadata) -> list[LockRequest]:
 
     if meta.resource in {"browser", "desktop"}:
         reqs.append(LockRequest(resource=meta.resource, target="session", mode="exclusive"))
+        reqs.append(LockRequest(resource="ui_session", target="desktop", mode="exclusive"))
     if meta.resource == "db" or "db" in task.tool.lower() or "memory_" in task.tool.lower():
         mode = "shared" if meta.read_only else "exclusive"
         reqs.append(LockRequest(resource="db", target=target or "sqlite", mode=mode))

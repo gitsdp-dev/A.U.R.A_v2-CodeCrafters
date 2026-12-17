@@ -24,13 +24,21 @@ class DAGScheduler:
     ) -> None:
         self._on_update = on_update
         self._cancel_event = asyncio.Event()
+        self._pause_event = asyncio.Event()
 
     def cancel(self) -> None:
         self._cancel_event.set()
 
+    def pause(self) -> None:
+        self._pause_event.set()
+
     @property
     def cancel_event(self) -> asyncio.Event:
         return self._cancel_event
+
+    @property
+    def pause_event(self) -> asyncio.Event:
+        return self._pause_event
 
     def _notify(self, plan: Plan, task: Task | None = None) -> None:
         if self._on_update is not None:
@@ -63,8 +71,9 @@ class DAGScheduler:
         plan: Plan,
         runner: TaskRunner,
     ) -> dict[str, TaskResult]:
-        """Execute the Plan DAG until all tasks reach a terminal state."""
+        """Execute the Plan DAG until all tasks reach a terminal or paused state."""
         self._cancel_event.clear()
+        self._pause_event.clear()
         plan.status = PlanStatus.RUNNING
         plan.updated_at = time.time()
         self._notify(plan, None)
@@ -83,15 +92,18 @@ class DAGScheduler:
                     status=t.status,
                     success=(t.status == TaskStatus.COMPLETED),
                 )
+            elif t.status == TaskStatus.PAUSED:
+                t.status = TaskStatus.WAITING if t.dependencies else TaskStatus.PENDING
             elif t.dependencies:
                 t.status = TaskStatus.WAITING
 
-        def _launch_ready() -> None:
+        def _launch_ready() -> int:
+            launched = 0
             for tid in sorted(
                 list(pending),
                 key=lambda k: (-task_map[k].priority, k),
             ):
-                if self._cancel_event.is_set():
+                if self._cancel_event.is_set() or self._pause_event.is_set():
                     break
                 task = task_map[tid]
                 if not all(dep in results for dep in task.dependencies):
@@ -109,6 +121,7 @@ class DAGScheduler:
                         errors=["Skipped due to dependency condition."],
                     )
                     self._notify(plan, task)
+                    launched += 1
                     continue
 
                 pending.discard(tid)
@@ -117,9 +130,11 @@ class DAGScheduler:
                 coro = runner(task, dict(results))
                 aio_task: asyncio.Task[TaskResult] = asyncio.create_task(coro)
                 running[aio_task] = tid
+                launched += 1
+            return launched
 
         while pending or running:
-            _launch_ready()
+            progressed = _launch_ready()
             if self._cancel_event.is_set():
                 for aio_t in list(running.keys()):
                     aio_t.cancel()
@@ -139,10 +154,32 @@ class DAGScheduler:
                 if not running:
                     break
 
+            if self._pause_event.is_set():
+                for tid in list(pending):
+                    pending.discard(tid)
+                    t = task_map[tid]
+                    t.status = TaskStatus.PAUSED
+                    self._notify(plan, t)
+                if not running:
+                    break
+
             if not running:
-                # Remaining pending tasks had unresolvable/skipped dependencies
-                if pending:
+                if pending and progressed > 0:
                     continue
+                if pending:
+                    for tid in list(pending):
+                        pending.discard(tid)
+                        t = task_map[tid]
+                        t.status = TaskStatus.SKIPPED
+                        t.finished_at = time.time()
+                        results[tid] = TaskResult(
+                            task_id=tid,
+                            tool=t.tool,
+                            status=TaskStatus.SKIPPED,
+                            success=False,
+                            errors=["Unresolvable dependency state."],
+                        )
+                        self._notify(plan, t)
                 break
 
             done_set, _ = await asyncio.wait(
@@ -178,6 +215,8 @@ class DAGScheduler:
         # Compute final plan status
         if self._cancel_event.is_set():
             plan.status = PlanStatus.CANCELLED
+        elif self._pause_event.is_set():
+            plan.status = PlanStatus.PAUSED
         else:
             completed = sum(1 for r in results.values() if r.success)
             failed = sum(1 for r in results.values() if r.status == TaskStatus.FAILED)

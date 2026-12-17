@@ -1,18 +1,83 @@
 import os
+import sys
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QUrl
-from PyQt6.QtWidgets import QApplication, QWidget
+from PyQt6.QtCore import QUrl, pyqtSignal
+from PyQt6.QtWebEngineCore import QWebEnginePage
+from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget
 
 from earth.earth_widget import EarthWidget
 
-_APP = QApplication.instance() or QApplication([])
+_APP = QApplication.instance() or QApplication(sys.argv or ["pytest"])
 
 
 class _CompactPanelProbe(QWidget):
     _position_compact = EarthWidget._position_compact
     move_clamped = EarthWidget.move_clamped
+
+
+class _FakeMainWindow(QMainWindow):
+    _stream_cmd_sig = pyqtSignal(str, str, str)
+    _browser_cmd_sig = pyqtSignal(str, str, str, str)
+
+
+def _pump_until(predicate, timeout_s: float = 4.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        _APP.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def _make_loaded_earth_widget(monkeypatch=None):
+    main = _FakeMainWindow()
+    stream_calls = []
+    browser_calls = []
+    main._stream_cmd_sig.connect(lambda *args: stream_calls.append(args))
+    main._browser_cmd_sig.connect(lambda *args: browser_calls.append(args))
+
+    if monkeypatch is not None:
+        from PyQt6.QtWebEngineCore import QWebEngineProfile
+        monkeypatch.setattr(
+            EarthWidget,
+            "_create_profile",
+            lambda self: QWebEngineProfile(self),
+        )
+
+    widget = EarthWidget(main)
+    widget._started = True
+    widget._check_http_status = lambda: widget._overlay.hide()
+    widget._probe_webgl = lambda: None
+
+    load_site_calls = []
+    widget._load_site = lambda: load_site_calls.append(True)
+
+    orig_accept = widget._page.acceptNavigationRequest
+
+    def _allow_initial_html(url, navigation_type, is_main_frame):
+        if url.scheme().lower() == "data":
+            return True
+        return orig_accept(url, navigation_type, is_main_frame)
+
+    widget._page.acceptNavigationRequest = _allow_initial_html
+    main.show()
+    widget.show()
+    widget._view.setHtml(
+        "<html><body>"
+        "<a id='same' href='https://www.youtube.com/watch?v=IimtbuqYIE8'>same</a>"
+        "<a id='blank' target='_blank' href='https://www.youtube.com/watch?v=abc123def45'>blank</a>"
+        "<script>window._osirisState = 'active';</script>"
+        "</body></html>",
+        QUrl("https://osirisai.live/"),
+    )
+    assert _pump_until(lambda: widget._loaded_once and not widget._overlay.isVisible())
+    widget._page.acceptNavigationRequest = orig_accept
+    load_site_calls.clear()
+    return main, widget, stream_calls, browser_calls, load_site_calls
 
 
 def test_site_domain_check_rejects_lookalike_hosts():
@@ -49,3 +114,115 @@ def test_compact_panel_aligns_to_room_watch_without_clipping():
 
     panel.close()
     parent.close()
+
+
+def _cleanup_widget(main: QMainWindow, widget: EarthWidget) -> None:
+    widget._retry_timer.stop()
+    for popup in list(widget._page._pending_popups):
+        popup._dispose()
+    widget.close()
+    main.close()
+    _APP.processEvents()
+
+
+def _eval_js(page: QWebEnginePage, script: str):
+    box = []
+    page.runJavaScript(script, lambda val: box.append(val))
+    assert _pump_until(lambda: bool(box))
+    return box[0]
+
+
+def test_popup_stream_links_preserve_osiris_session_and_do_not_reload(monkeypatch):
+    main, widget, stream_calls, browser_calls, load_site_calls = _make_loaded_earth_widget(monkeypatch)
+    try:
+        load_started_events = []
+        widget._view.loadStarted.connect(lambda: load_started_events.append(True))
+
+        widget._page.runJavaScript(
+            "window.open('https://www.youtube.com/watch?v=IimtbuqYIE8', '_blank');"
+        )
+        assert _pump_until(lambda: len(stream_calls) == 1)
+
+        widget._page.runJavaScript(
+            "var w = window.open('', '_blank'); if (w) w.location = 'https://www.twitch.tv/nasa';"
+        )
+        assert _pump_until(lambda: len(stream_calls) == 2)
+
+        widget._page.runJavaScript("document.getElementById('blank').click();")
+        assert _pump_until(lambda: len(stream_calls) == 3)
+        assert _pump_until(lambda: len(widget._page._pending_popups) == 0)
+
+        assert stream_calls == [
+            ("open", "https://www.youtube.com/watch?v=IimtbuqYIE8", "www.youtube.com"),
+            ("open", "https://www.twitch.tv/nasa", "www.twitch.tv"),
+            ("open", "https://www.youtube.com/watch?v=abc123def45", "www.youtube.com"),
+        ]
+        assert browser_calls == []
+        assert load_started_events == []
+        assert load_site_calls == []
+        assert not widget._overlay.isVisible()
+        assert not widget._retry_timer.isActive()
+        assert _eval_js(widget._page, "window._osirisState") == "active"
+    finally:
+        _cleanup_widget(main, widget)
+
+
+def test_same_tab_stream_link_preserves_osiris_session_and_does_not_reload(monkeypatch):
+    main, widget, stream_calls, browser_calls, load_site_calls = _make_loaded_earth_widget(monkeypatch)
+    try:
+        loading_overlay_shown = []
+        orig_show_loading = widget._show_loading
+        widget._show_loading = lambda: (loading_overlay_shown.append(True), orig_show_loading())
+
+        widget._page.runJavaScript("document.getElementById('same').click();")
+        assert _pump_until(lambda: len(stream_calls) == 1)
+        # Allow any deferred loadFinished / retry scheduling to settle.
+        _pump_until(lambda: not widget._suppressed_abort_url, timeout_s=1.0)
+
+        assert stream_calls == [
+            ("open", "https://www.youtube.com/watch?v=IimtbuqYIE8", "www.youtube.com"),
+        ]
+        assert browser_calls == []
+        assert loading_overlay_shown == []
+        assert load_site_calls == []
+        assert not widget._overlay.isVisible()
+        assert not widget._retry_timer.isActive()
+        assert _eval_js(widget._page, "window._osirisState") == "active"
+    finally:
+        _cleanup_widget(main, widget)
+
+
+def test_popup_same_site_routes_to_main_page_and_disposes_popup(monkeypatch):
+    main, widget, stream_calls, browser_calls, _load_site_calls = _make_loaded_earth_widget(monkeypatch)
+    try:
+        routed = []
+        widget._page.setUrl = lambda url: routed.append(url.toString())
+
+        popup = widget._page.createWindow(QWebEnginePage.WebWindowType.WebBrowserTab)
+        assert popup is not widget._page
+        assert popup in widget._page._pending_popups
+
+        accepted = popup.acceptNavigationRequest(
+            QUrl("https://osirisai.live/region/tokyo"),
+            QWebEnginePage.NavigationType.NavigationTypeLinkClicked,
+            True,
+        )
+        assert accepted is False
+        assert routed == ["https://osirisai.live/region/tokyo"]
+        assert stream_calls == []
+        assert browser_calls == []
+        assert _pump_until(lambda: len(widget._page._pending_popups) == 0)
+    finally:
+        _cleanup_widget(main, widget)
+
+
+def test_genuine_load_failure_still_shows_error_and_schedules_retry(monkeypatch):
+    main, widget, _stream_calls, _browser_calls, _load_site_calls = _make_loaded_earth_widget(monkeypatch)
+    try:
+        widget._last_load_error = "ERR_INTERNET_DISCONNECTED"
+        widget._load_finished(False)
+        assert widget._overlay.isVisible()
+        assert "internet connection" in widget._overlay_detail.text().lower()
+        assert widget._retry_timer.isActive()
+    finally:
+        _cleanup_widget(main, widget)

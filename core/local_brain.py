@@ -16,7 +16,8 @@ _ACTION_INTENT = re.compile(
     r"turn on|turn off|volume|brightness|"
     r"schedule|calendar|agenda|event|events|meeting|meetings|appointment|"
     r"free time|free slots|clash|clashes|conflict|conflicts|reschedule|cancel|"
-    r"what time|tell me the time|today's date|system information|system status"
+    r"what time|tell me the time|today's date|system information|system status|"
+    r"compare|research|analyze|analyse|prepare|report|parallel|pause|resume|retry|monitor"
     r")\b",
     re.IGNORECASE,
 )

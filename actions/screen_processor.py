@@ -67,7 +67,7 @@ def _get_os() -> str:
 
 _IMG_MAX_W = 1280
 _IMG_MAX_H = 720
-_JPEG_Q    = 82
+_JPEG_Q    = 74
 
 
 def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]:
@@ -75,11 +75,32 @@ def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]
         return img_bytes, f"image/{source_format.lower()}"
 
     try:
+        from memory.config_manager import get_network_efficiency_config
+        net_cfg = get_network_efficiency_config()
+        max_side = int(net_cfg.get("vision_max_long_side", _IMG_MAX_W))
+        quality = int(net_cfg.get("vision_jpeg_quality", _JPEG_Q))
+        max_bytes = int(net_cfg.get("vision_max_bytes", 140_000))
+    except Exception:
+        max_side = _IMG_MAX_W
+        quality = _JPEG_Q
+        max_bytes = 140_000
+
+    try:
         img = PIL.Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
+        img.thumbnail((min(_IMG_MAX_W, max_side), min(_IMG_MAX_H, max_side)), PIL.Image.BILINEAR)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
-        return buf.getvalue(), "image/jpeg"
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        out = buf.getvalue()
+        if max_bytes > 0 and len(out) > max_bytes:
+            for q in (min(quality - 10, 62), 52):
+                if q < 40:
+                    continue
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=q, optimize=True)
+                out = buf.getvalue()
+                if len(out) <= max_bytes:
+                    break
+        return out, "image/jpeg"
     except Exception as e:
         print(f"[Vision] ⚠️  Image compress failed: {e}")
         return img_bytes, f"image/{source_format.lower()}"
@@ -175,7 +196,7 @@ def _capture_camera() -> tuple[bytes, str]:
         img = PIL.Image.fromarray(rgb)
         img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=_JPEG_Q)
+        img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=True)
         return buf.getvalue(), "image/jpeg"
 
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, _JPEG_Q])

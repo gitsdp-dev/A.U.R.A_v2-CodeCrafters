@@ -170,18 +170,31 @@ class FeatureRegistry:
         """Handle 2-clap wake event: bring to foreground, cinematic open, warm up, greet."""
         _LOG.info("2-Clap Wake triggered!")
         try:
-            # 1. Bring window to foreground & wake assistant engine
+            # 1. Bring window to foreground immediately (never block UI on thread.join)
             if bg_controller:
-                bg_controller._stop_wake_listener()
+                wake_listener = getattr(bg_controller, "_wake_listener", None)
+                if wake_listener is not None and hasattr(wake_listener, "request_stop"):
+                    wake_listener.request_stop()
                 bg_controller._show_main_window()
+                if hasattr(bg_controller, "_stop_wake_listener"):
+                    bg_controller._stop_wake_listener()
             elif ui and hasattr(ui, "show_main_window"):
                 ui.show_main_window()
             elif ui and hasattr(ui, "_win") and ui._win:
                 win = ui._win
-                if win.isMinimized() or not win.isVisible():
-                    win.showNormal()
-                win.activateWindow()
+                if win.isMinimized():
+                    if win.windowState() & Qt.WindowState.WindowMaximized:
+                        win.showMaximized()
+                    else:
+                        win.showNormal()
+                elif not win.isVisible():
+                    win.showMaximized()
                 win.raise_()
+                win.activateWindow()
+
+            # 2. Trigger Cinematic Opening right as the window appears
+            if ui and hasattr(ui, "show_cinematic_opening"):
+                ui.show_cinematic_opening()
 
             if aura:
                 aura.set_background_idle_mode(False)
@@ -194,10 +207,6 @@ class FeatureRegistry:
 
             if ui and hasattr(ui, "set_state"):
                 ui.set_state("LISTENING")
-
-            # 2. Trigger Cinematic Opening
-            if ui and hasattr(ui, "show_cinematic_opening"):
-                ui.show_cinematic_opening()
 
             # 3. Pre-warm engine in parallel
             if aura and hasattr(aura, "warmup_engine"):

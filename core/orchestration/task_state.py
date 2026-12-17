@@ -12,6 +12,8 @@ class TaskStatus(str, Enum):
     PENDING = "pending"
     WAITING = "waiting"
     RUNNING = "running"
+    PAUSED = "paused"
+    AWAITING_PERMISSION = "awaiting_permission"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -21,6 +23,7 @@ class TaskStatus(str, Enum):
 class PlanStatus(str, Enum):
     CREATED = "created"
     RUNNING = "running"
+    PAUSED = "paused"
     COMPLETED = "completed"
     PARTIAL = "partial"
     FAILED = "failed"

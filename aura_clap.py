@@ -4,38 +4,40 @@ aura_clap.py — Double-Clap Wake Detection & Transient DSP for A.U.R.A. v2
 Pure-numpy transient classifier that subscribes to existing audio streams
 (no competing audio device streams).
 
-Optimized for Clap-Only Wake & Anti-Doubling Rejection
------------------------------------------------------
-Mechanical clicks (keyboard, mouse), finger snaps, desk taps, and pen clicks
-produce sharp acoustic transients. This detector uses multi-layer discrimination
-to wake STRICTLY on deliberate human hand claps and reject any doubling-up of
-frequent sharp sounds:
+Strict Clap-Only Wake & Anti-False-Trigger Discrimination
+---------------------------------------------------------
+Mechanical clicks (keyboard, mouse), mouse movements/scrapes, desk thumps,
+speech syllables, finger snaps, and pen clicks produce transients that can fool
+naive peak/SNR detectors. This detector uses multi-layer discrimination to wake
+ONLY on deliberate human hand claps:
 
-  1. OS input guard      - If keyboard/mouse input occurred near the transient
-                           moment, it is typing or clicking, not a clap.
-  2. Strict envelope     - Fast attack (<12 ms) with acoustic body duration
-                           (3.5-38 ms) and exponential decay. Mechanical clicks
-                           (<3.5 ms) and sustained sounds (>38 ms or slow decay)
-                           are rejected.
-  3. Body spectrum       - Human claps have significant acoustic body resonance
-                           in 600-2600 Hz (Helmholtz cavity & palm resonance).
-                           Snaps and pen clicks concentrate in 2600-5000 Hz;
-                           mechanical switches and metal concentrate in >4000 Hz;
-                           desk thumps concentrate in <600 Hz; whistles/tones are
-                           rejected via spectral flatness.
-  4. Isolation & quiet   - The first clap requires preceding quiet (_PRE_QUIET_S)
-                           and a low recent transient density. Typing bursts,
-                           frequent clicks, and clapping along never start a pair.
-  5. Pattern integrity  - Any non-clap sound (or weak transient) between the two
-                           claps immediately resets the detector.
-  6. Pair consistency    - The two claps must have consistent loudness (ratio
-                           0.35-2.8) and matching acoustic duration.
-  7. Adaptive floor      - Dynamic noise tracking ensures thresholds scale with
-                           room ambient noise.
+  1. OS input guard      - Continuously samples keyboard/mouse activity on each
+                           audio frame so later key-ups or mouse jitter cannot
+                           overwrite the input timestamp before classification.
+                           Rejects any sound near keyboard/mouse activity.
+  2. Pre-emphasized DSP  - Uses sample-rate-scaled pre-emphasis (268 Hz corner)
+                           to suppress low-frequency desk thumps, footsteps,
+                           handling noise, and CPU fan rumble.
+  3. Strict envelope     - Fast attack (<=14 ms), impulsive crest factor (>=2.6),
+                           clap duration (3.5-44 ms), and clean exponential
+                           decay. Rejects ultra-short switch clicks (<3.5 ms)
+                           and sustained speech, rubs, scrapes, and movements.
+  4. Clap body spectrum  - Verifies broadband noise character (spectral flatness)
+                           and real palm/cavity body resonance (600-2600 Hz),
+                           rejecting tonal beeps/whistles, low thumps (<600 Hz),
+                           high switch clicks (>4000 Hz), and snaps/pen clicks
+                           (2600-5000 Hz).
+  5. Isolation & integrity - First clap requires preceding quiet (0.35 s) and
+                           low recent transient density. Any non-clap transient
+                           between two claps immediately aborts the pair.
+  6. Pair consistency    - Both claps must occur within 0.15-0.90 s with
+                           matching loudness (0.30-3.3x) and duration (<=24 ms).
+  7. Adaptive floor      - Dynamic noise tracking scales thresholds with room
+                           ambient noise.
 
 Wake pattern
 ------------
-  * Two deliberate claps 0.18-0.85 s apart.
+  * Two deliberate claps 0.15-0.90 s apart.
   * Emits ``double_clap_detected`` and ``wake_detected("double_clap")``.
 """
 
@@ -55,22 +57,22 @@ from PyQt6.QtCore import QObject, pyqtSignal
 _LOG = logging.getLogger("aura.clap")
 
 # ── DSP constants ───────────────────────────────────────────────────────────
-_BLOCK_MS = 2.0          # analysis block length
-_EVENT_MS = 48.0         # observation window after an onset
-_PRE_EMPH = 0.90         # pre-emphasis coefficient (suppresses desk rumble)
-_WARMUP_BLOCKS = 250     # ~0.5 s of noise-floor calibration, no detections
-_REFRACTORY_S = 0.09     # ignore re-triggers inside one clap's reverb
-_PRE_QUIET_S = 0.40      # required silence before the first clap
-_MAX_RECENT_TRANSIENTS = 2  # max allowed transients in the recent 2.0 s window before the 1st clap
+_BLOCK_MS = 2.0            # analysis block length
+_EVENT_MS = 52.0           # observation window after an onset
+_PRE_EMPH_16K = 0.90       # pre-emphasis coefficient at 16 kHz (scaled for other rates)
+_WARMUP_BLOCKS = 250       # ~0.5 s of noise-floor calibration, no detections
+_REFRACTORY_S = 0.095      # ignore re-triggers inside one clap's reverb (> _EVENT_MS)
+_PRE_QUIET_S = 0.35        # required quiet before the first clap
+_MAX_RECENT_TRANSIENTS = 2 # max non-weak transients in 2.0 s before the 1st clap
 
 _DEFAULTS = {
     "enabled": True,
     "allow_in_foreground": False,
-    "snap_enabled": False,   # Strictly claps only; snaps disabled
+    "snap_enabled": False,
     "input_guard": True,
-    "input_guard_ms": 200,   # Keyboard/mouse input window
-    "min_gap_s": 0.18,       # Min gap (180 ms) - excludes mouse double-clicks & key bounces
-    "max_gap_s": 0.85,
+    "input_guard_ms": 280,   # Keyboard/mouse input window (absorbs audio driver latency)
+    "min_gap_s": 0.15,       # Min gap (150 ms) - excludes double-clicks & key bounces
+    "max_gap_s": 0.90,       # Max gap (900 ms) - deliberate double-clap window
     "cooldown_s": 2.0,
     "debug": False,
 }
@@ -102,8 +104,10 @@ def _system_idle_seconds() -> Optional[float]:
 class _Candidate:
     onset: int            # absolute sample index of the onset block
     wall: float           # estimated monotonic wall time of the onset
-    floor: float          # noise floor when the onset was seen
-    rms: List[float]
+    floor_ac: float       # full-band AC noise floor at onset
+    floor_pre: float      # pre-emphasized noise floor at onset
+    rms_ac: List[float]
+    rms_pre: List[float]
     peak: List[float]
 
 
@@ -142,15 +146,18 @@ class ClapDetector(QObject):
 
         self._lock = threading.Lock()
         self._cfg: dict = dict(_DEFAULTS)
-        self._cfg_ts = 0.0
+        self._cfg_ts = -10.0
+        self._cfg_sens_seen: Optional[float] = None
         self._p: dict = {}
 
         self._sr = 0
+        self._pre_emph = _PRE_EMPH_16K
         self._blk = 32
-        self._event_blocks = 24
+        self._event_blocks = 26
         self._cooldown_until = 0.0
         self._events: Deque[_Event] = deque()
-        self._hist: Deque[float] = deque(maxlen=4)
+        self._hist_pre: Deque[float] = deque(maxlen=8)
+        self._input_times: Deque[float] = deque(maxlen=64)
         self._reset_stream()
 
     # ── properties / callbacks ──────────────────────────────────────────────
@@ -227,21 +234,26 @@ class ClapDetector(QObject):
                 cfg.update(get_clap_config() or {})
             except Exception:
                 pass
+            if "sensitivity" in cfg:
+                cfg_sens = float(np.clip(cfg["sensitivity"], 0.1, 1.0))
+                if self._cfg_sens_seen is not None and cfg_sens != self._cfg_sens_seen:
+                    self._sensitivity = cfg_sens
+                self._cfg_sens_seen = cfg_sens
             self._cfg, self._cfg_ts = cfg, now
         return self._cfg
 
     def _build_params(self, cfg: dict) -> dict:
-        sens = float(np.clip(cfg.get("sensitivity", self._sensitivity), 0.1, 1.0))
+        sens = self._sensitivity
         return {
-            # Robust thresholds: friendly to mid-setup hardware / CPU fan noise
-            "snr": 1.8 + (1.0 - sens) * 3.0,
-            "peak_min": 500.0 + (1.0 - sens) * 1600.0,
-            "min_gap": float(cfg.get("min_gap_s", 0.18)),
-            "max_gap": float(cfg.get("max_gap_s", 0.85)),
+            # Even at sensitivity=1.0, require clear transient loudness and SNR
+            "snr": 2.2 + (1.0 - sens) * 2.2,
+            "peak_min": 550.0 + (1.0 - sens) * 1650.0,
+            "min_gap": float(cfg.get("min_gap_s", 0.15)),
+            "max_gap": float(cfg.get("max_gap_s", 0.90)),
             "cooldown": float(cfg.get("cooldown_s", 2.0)),
             "snap": bool(cfg.get("snap_enabled", False)),
             "guard": bool(cfg.get("input_guard", True)),
-            "guard_s": float(cfg.get("input_guard_ms", 200)) / 1000.0,
+            "guard_s": float(cfg.get("input_guard_ms", 280)) / 1000.0,
             "fg": bool(cfg.get("allow_in_foreground", False)),
             "debug": bool(cfg.get("debug", False)),
         }
@@ -252,10 +264,14 @@ class ClapDetector(QObject):
         self._buf_start = 0
         self._next_block = 0
         self._prev_sample = 0.0
-        self._hist.clear()
+        self._last_frame_wall = 0.0
+        self._hist_pre.clear()
+        self._input_times.clear()
         self._cand: Optional[_Candidate] = None
         self._refractory_until = 0
         self._blocks_seen = 0
+        self._floor_ac = 30.0
+        self._floor_pre = 30.0
         self._floor = 30.0
         self._first: Optional[_Event] = None
         self._events.clear()
@@ -279,16 +295,45 @@ class ClapDetector(QObject):
             return None
         return a if a.size >= 32 else None
 
+    # ── OS input activity sampling ──────────────────────────────────────────
+    def _poll_input_time(self, now: float) -> Optional[float]:
+        try:
+            idle = self._input_idle_cb() if self._input_idle_cb else _system_idle_seconds()
+        except Exception:
+            idle = None
+        if idle is None:
+            return None
+        idle_s = max(0.0, float(idle))
+        t_in = now - idle_s
+        while self._input_times and now - self._input_times[0] > 2.5:
+            self._input_times.popleft()
+        if idle_s <= 2.5:
+            if not self._input_times or abs(t_in - self._input_times[-1]) > 0.005:
+                self._input_times.append(t_in)
+        return t_in
+
     # ── main pipeline ───────────────────────────────────────────────────────
     def _process_locked(self, samples: np.ndarray, sr: int, cfg: dict) -> bool:
         if sr != self._sr:
             self._reset_stream()
             self._sr = sr
+            self._pre_emph = float(_PRE_EMPH_16K ** (16000.0 / float(sr)))
             self._blk = max(16, int(round(sr * _BLOCK_MS / 1000.0)))
             self._event_blocks = max(8, int(round(_EVENT_MS / _BLOCK_MS)))
         self._p = self._build_params(cfg)
 
         now = time.monotonic()
+        if self._last_frame_wall > 0.0 and (now - self._last_frame_wall) > 1.5:
+            # Stream paused/restarted: discard stale partial candidates and pairs
+            self._cand = None
+            self._first = None
+            self._hist_pre.clear()
+            self._prev_sample = 0.0
+        self._last_frame_wall = now
+
+        if self._p["guard"]:
+            self._poll_input_time(now)
+
         self._buf = np.concatenate((self._buf, samples))
         end = self._buf_start + self._buf.size
         blk = self._blk
@@ -299,16 +344,19 @@ class ClapDetector(QObject):
             s = self._next_block - self._buf_start
             seg = self._buf[s:s + nb * blk]
             ext = np.concatenate((np.array([self._prev_sample], np.float32), seg))
-            y = (ext[1:] - _PRE_EMPH * ext[:-1]).reshape(nb, blk)
+            y = (ext[1:] - self._pre_emph * ext[:-1]).reshape(nb, blk)
             xb = seg.reshape(nb, blk)
             xb = xb - xb.mean(axis=1, keepdims=True)
-            rms_f = np.sqrt(np.mean(y * y, axis=1))
+            rms_ac = np.sqrt(np.mean(xb * xb, axis=1))
+            rms_pre = np.sqrt(np.mean(y * y, axis=1))
             peaks = np.max(np.abs(xb), axis=1)
             self._prev_sample = float(seg[-1])
             for i in range(nb):
                 start = self._next_block + i * blk
                 wall = now - (end - start) / float(sr)
-                if self._on_block(start, wall, float(rms_f[i]), float(peaks[i])):
+                if self._on_block(
+                    start, wall, float(rms_ac[i]), float(rms_pre[i]), float(peaks[i])
+                ):
                     fired = True
             self._next_block += nb * blk
 
@@ -323,52 +371,81 @@ class ClapDetector(QObject):
             self._buf_start += drop
         return fired
 
-    def _on_block(self, start: int, wall: float, rms: float, peak: float) -> bool:
+    @staticmethod
+    def _update_floor(floor: float, rms: float, warm: bool) -> float:
+        if warm:
+            floor = 0.98 * floor + 0.02 * rms
+        elif rms < floor:
+            floor = 0.90 * floor + 0.10 * rms          # drops fast
+        elif rms < floor * 2.0:
+            floor = 0.995 * floor + 0.005 * rms        # follows slowly
+        else:
+            floor += 0.0005 * (rms - floor)            # very slow rise
+        return float(np.clip(floor, 6.0, 5000.0))
+
+    @staticmethod
+    def _pre_onset_base(hist: Deque[float], floor: float) -> float:
+        # Exclude the most recent ~4 ms (2 blocks) so fast clap attacks do not
+        # inflate the baseline before crossing the onset threshold.
+        if len(hist) > 2:
+            older = list(hist)[:-2]
+            return max(floor, sum(older) / len(older))
+        return floor
+
+    def _on_block(
+        self, start: int, wall: float, rms_ac: float, rms_pre: float, peak: float
+    ) -> bool:
         fired = False
         self._blocks_seen += 1
         cand = self._cand
 
         if cand is not None:
-            cand.rms.append(rms)
+            cand.rms_ac.append(rms_ac)
+            cand.rms_pre.append(rms_pre)
             cand.peak.append(peak)
-            if len(cand.rms) >= self._event_blocks:
+            if len(cand.rms_pre) >= self._event_blocks:
                 self._cand = None
                 self._refractory_until = cand.onset + int(_REFRACTORY_S * self._sr)
                 fired = self._handle_event(self._classify(cand))
-            self._hist.append(rms)
+            self._hist_pre.append(rms_pre)
             return fired
 
-        floor = self._floor
-        base = max(floor, (sum(self._hist) / len(self._hist)) if self._hist else rms)
+        floor_pre = self._floor_pre
+        base_pre = self._pre_onset_base(self._hist_pre, floor_pre)
         warm = self._blocks_seen <= _WARMUP_BLOCKS
         is_onset = (
             not warm
             and start >= self._refractory_until
-            and peak >= 150.0
-            and rms >= floor * 2.2
-            and rms >= 2.2 * base
+            and peak >= 220.0
+            and rms_pre >= floor_pre * 2.2
+            and rms_pre >= 2.2 * base_pre
         )
         if is_onset:
-            self._cand = _Candidate(start, wall, floor, [rms], [peak])
+            self._cand = _Candidate(
+                onset=start,
+                wall=wall,
+                floor_ac=self._floor_ac,
+                floor_pre=floor_pre,
+                rms_ac=[rms_ac],
+                rms_pre=[rms_pre],
+                peak=[peak],
+            )
         else:
-            if warm:
-                floor = 0.98 * floor + 0.02 * rms
-            elif rms < floor:
-                floor = 0.90 * floor + 0.10 * rms          # drops fast
-            elif rms < floor * 2.0:
-                floor = 0.995 * floor + 0.005 * rms        # follows slowly
-            else:
-                floor += 0.0005 * (rms - floor)            # very slow rise
-            self._floor = float(np.clip(floor, 6.0, 5000.0))
-        self._hist.append(rms)
+            self._floor_ac = self._update_floor(self._floor_ac, rms_ac, warm)
+            self._floor_pre = self._update_floor(floor_pre, rms_pre, warm)
+            self._floor = self._floor_pre
+        self._hist_pre.append(rms_pre)
         return False
 
     # ── transient classification ────────────────────────────────────────────
     def _spectrum(self, c: _Candidate):
         sr, blk = self._sr, self._blk
         nfft = 1 << int(np.ceil(np.log2(sr * 0.032)))
+        win_len = max(nfft // 2, int(round(sr * 0.032)))
         a = max(0, c.onset - 2 * blk - self._buf_start)
-        seg = self._buf[a:a + nfft]
+        if a + win_len > self._buf.size:
+            a = max(0, self._buf.size - win_len)
+        seg = self._buf[a:a + win_len]
         if seg.size < nfft // 2:
             return None
         seg = (seg - seg.mean()) * np.hanning(seg.size).astype(np.float32)
@@ -380,9 +457,13 @@ class ClapDetector(QObject):
             m = (freqs >= lo) & (freqs < min(hi, cap))
             return float(spec[m].sum())
 
-        tot = band(150.0, cap) + 1e-9
         m_all = (freqs >= 150.0) & (freqs < cap)
-        centroid = float((freqs[m_all] * spec[m_all]).sum() / (spec[m_all].sum() + 1e-9))
+        sp_all = spec[m_all]
+        fr_all = freqs[m_all]
+        tot = float(sp_all.sum()) + 1e-9
+        centroid = float((fr_all * sp_all).sum() / tot)
+        pk_freq = float(fr_all[int(np.argmax(sp_all))]) if sp_all.size else 0.0
+        pk_band = float(sp_all[np.abs(fr_all - pk_freq) <= 80.0].sum()) / tot
         m_fl = (freqs >= 300.0) & (freqs < cap)
         sp = spec[m_fl] + 1e-9
         flat = float(np.exp(np.mean(np.log(sp))) / np.mean(sp))
@@ -392,21 +473,24 @@ class ClapDetector(QObject):
             "sharp": band(2600, 5000) / tot,
             "high": band(4000, cap) / tot if cap > 4000 else 0.0,
             "centroid": centroid,
+            "pk_freq": pk_freq,
+            "pk_band_ratio": pk_band,
             "flat": flat,
         }
 
     def _classify(self, c: _Candidate) -> _Event:
         p, sr = self._p, self._sr
-        rms = np.asarray(c.rms, dtype=np.float32)
+        rms = np.asarray(c.rms_pre, dtype=np.float32)
+        floor = c.floor_pre
         raw_peak = float(max(c.peak))
         peak_rms = float(rms.max())
         pi = int(rms.argmax())
-        snr = peak_rms / max(c.floor, 1.0)
+        snr = peak_rms / max(floor, 1.0)
         blk_ms = self._blk * 1000.0 / sr
 
-        # Baseline-relative excess: prevents CPU/fan ambient noise floor from inflating duration & masking decay
-        peak_excess = max(1.0, peak_rms - c.floor)
-        dur_thresh = c.floor + 0.25 * peak_excess
+        # Baseline-relative excess: prevents ambient noise floor from inflating duration
+        peak_excess = max(1.0, peak_rms - floor)
+        dur_thresh = floor + 0.25 * peak_excess
         dur_ms = float((rms >= dur_thresh).sum()) * blk_ms
         ev = _Event(t=c.onset / float(sr), kind="rejected", peak=raw_peak, snr=snr, dur_ms=dur_ms)
 
@@ -417,15 +501,24 @@ class ClapDetector(QObject):
             ev.reason = "slow attack (not impulsive)"
             return ev
         late = float(rms[(len(rms) * 2) // 3:].mean())
-        late_excess = max(0.0, late - c.floor)
-        if late_excess > 0.40 * peak_excess:
+        late_excess = max(0.0, late - floor)
+        if late_excess > 0.35 * peak_excess:
             ev.reason = "sustained sound (speech/music/noise)"
             return ev
         if dur_ms < 3.5:
             ev.reason = "too short (mechanical click)"
             return ev
-        if dur_ms > 38.0:
+        if dur_ms > 44.0:
             ev.reason = "too long (rub/scrape/voice)"
+            return ev
+
+        # Full-band noise-compensated crest factor check to reject continuous / speech sounds
+        win_ac = np.asarray(c.rms_ac, dtype=np.float32)
+        ac_msq = float(np.mean(win_ac * win_ac))
+        excess_rms_ac = float(np.sqrt(max(1.0, ac_msq - min(c.floor_ac * c.floor_ac, 0.5 * ac_msq))))
+        crest = raw_peak / excess_rms_ac
+        if crest < 2.6:
+            ev.reason = f"low crest factor ({crest:.1f})"
             return ev
 
         sp = self._spectrum(c)
@@ -433,23 +526,23 @@ class ClapDetector(QObject):
             ev.kind, ev.reason = "weak", "not enough audio"
             return ev
         ev.info = (
-            f"peak={raw_peak:.0f} snr={snr:.1f} dur={dur_ms:.0f}ms "
+            f"peak={raw_peak:.0f} snr={snr:.1f} dur={dur_ms:.0f}ms crest={crest:.1f} "
             f"low={sp['low']:.2f} body={sp['body']:.2f} sharp={sp['sharp']:.2f} "
-            f"high={sp['high']:.2f} cen={sp['centroid']:.0f}Hz flat={sp['flat']:.2f}"
+            f"high={sp['high']:.2f} cen={sp['centroid']:.0f}Hz pk={sp['pk_freq']:.0f}Hz "
+            f"pk_ratio={sp['pk_band_ratio']:.2f} flat={sp['flat']:.3f}"
         )
 
-        # Spectral classification for clap vs non-clap sounds:
-        if sp["flat"] < 0.015:
-            ev.reason = "tonal sound"
+        if sp["flat"] < 0.015 or sp["pk_band_ratio"] >= 0.985:
+            ev.reason = "tonal sound / beep / whistle"
         elif sp["low"] > 0.50:
             ev.reason = "low-frequency thump"
         elif sp["high"] > 0.68:
-            ev.reason = "high-frequency click / switch"
-        elif sp["sharp"] > 0.60:
-            ev.reason = "sharp snap / click / tap"
+            ev.reason = "high-frequency click / switch / rustle"
+        elif not p["snap"] and sp["sharp"] > 0.60:
+            ev.reason = "sharp snap / pen click"
         elif sp["body"] < 0.10:
             ev.reason = "insufficient clap body resonance (600-2600 Hz)"
-        elif not (700.0 <= sp["centroid"] <= 4800.0):
+        elif not (600.0 <= sp["centroid"] <= 4800.0):
             ev.reason = f"centroid {sp['centroid']:.0f}Hz outside clap range"
         else:
             ev.kind = "clap"
@@ -460,21 +553,27 @@ class ClapDetector(QObject):
         return ev
 
     def _input_near(self, onset_wall: float) -> bool:
-        try:
-            idle = self._input_idle_cb() if self._input_idle_cb else _system_idle_seconds()
-        except Exception:
-            idle = None
-        if idle is None:
-            return False
-        last_input = time.monotonic() - float(idle)
-        guard = self._p["guard_s"]
-        return (onset_wall - guard) <= last_input <= (onset_wall + guard + 0.1)
+        now = time.monotonic()
+        t_live = self._poll_input_time(now)
+        guard_before = self._p["guard_s"]
+        guard_after = max(0.16, guard_before * 0.7)
+        lo = onset_wall - guard_before
+        hi = onset_wall + guard_after
+        if t_live is not None and lo <= t_live <= hi:
+            return True
+        return any(lo <= t_in <= hi for t_in in self._input_times)
 
     # ── gesture logic ───────────────────────────────────────────────────────
     def _handle_event(self, ev: _Event) -> bool:
         p = self._p
-        prior = [e for e in self._events if ev.t - _PRE_QUIET_S <= e.t < ev.t]
-        recent = [e for e in self._events if ev.t - 2.0 <= e.t < ev.t]
+        prior = [
+            e for e in self._events
+            if e.kind != "weak" and ev.t - _PRE_QUIET_S <= e.t < ev.t
+        ]
+        recent = [
+            e for e in self._events
+            if e.kind != "weak" and ev.t - 2.0 <= e.t < ev.t
+        ]
         self._events.append(ev)
         while self._events and ev.t - self._events[0].t > 4.0:
             self._events.popleft()
@@ -489,7 +588,10 @@ class ClapDetector(QObject):
         if first is not None and ev.t - first.t > p["max_gap"]:
             first = self._first = None
 
-        # WAKE ONLY ON CLAPS: Any non-clap transient immediately aborts an in-flight pair
+        if ev.kind == "weak":
+            return False
+
+        # Pattern integrity: any non-clap transient immediately aborts an in-flight pair
         if ev.kind != "clap":
             if first is not None:
                 self._first = None
@@ -506,16 +608,16 @@ class ClapDetector(QObject):
                 return False
             ratio = ev.peak / max(first.peak, 1.0)
             dur_diff = abs(ev.dur_ms - first.dur_ms)
-            # Require clap pair consistency in both amplitude (ratio) and duration
-            if 0.35 <= ratio <= 2.8 and dur_diff <= 22.0:
-                _LOG.info("double_clap detected (gap=%.3fs, ratio=%.2f, dur_diff=%.1fms)", gap, ratio, dur_diff)
+            if 0.30 <= ratio <= 3.3 and dur_diff <= 24.0:
+                _LOG.info(
+                    "double_clap detected (gap=%.3fs, ratio=%.2f, dur_diff=%.1fms)",
+                    gap, ratio, dur_diff,
+                )
                 return self._fire("double_clap")
-            self._first = None  # loudness or duration mismatch -> not a deliberate pair
+            self._first = None
             return False
 
-        # First clap validation:
-        # 1. Pre-quiet silence: no transients within _PRE_QUIET_S
-        # 2. Frequent sound rejection: no burst of recent transients in the last 2.0s
+        # First clap validation: require preceding quiet and low transient density
         if prior or len(recent) > _MAX_RECENT_TRANSIENTS:
             return False
 
@@ -528,7 +630,7 @@ class ClapDetector(QObject):
         if f is None:
             return False
         age = t_now - f.t
-        if age > self._p["max_gap"] + 0.05:
+        if self._cand is None and age > self._p["max_gap"] + 0.05:
             self._first = None
         return False
 

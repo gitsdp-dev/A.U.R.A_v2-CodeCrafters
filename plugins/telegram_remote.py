@@ -163,7 +163,7 @@ except ImportError:
     _HAS_CONFIG = False
 
     def get_assistant_name():                        # type: ignore[misc]
-        return "JARVIS"
+        return "A.U.R.A"
 
     def get_plugin_config(namespace):                # type: ignore[misc]
         return {}
@@ -903,9 +903,7 @@ _name_cache: list = ["", 0.0]
 
 
 def _name_prefix() -> str:
-    """The assistant's name can be changed from the UI mid-session, so it is
-    re-read rather than frozen at install — but cached, because the caller is on
-    the path of every log line."""
+    """Return the assistant's log-line prefix ('A.U.R.A:')."""
     now = time.monotonic()
     if now - _name_cache[1] > 60:
         try:
@@ -913,7 +911,7 @@ def _name_prefix() -> str:
         except Exception:
             pass
         _name_cache[1] = now
-    return _name_cache[0] or "JARVIS:"
+    return _name_cache[0] or "A.U.R.A:"
 
 
 def _open_turn(chat_id: int, spoken: bool = False) -> None:

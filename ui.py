@@ -68,7 +68,9 @@ from PyQt6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QPolygon,
     QRadialGradient,
+    QRegion,
     QShortcut,
 )
 # Video playback for the HUD. Part of PyQt6, so it costs no new dependency —
@@ -99,7 +101,7 @@ except Exception as _e:            # noqa: BLE001 - reported, never fatal
 
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGraphicsOpacityEffect,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
     QScrollArea, QSizePolicy, QSlider, QSpinBox,  # NEURAL: force-control slider
     QSplitter,
     QGraphicsScene, QGraphicsView,
@@ -113,6 +115,7 @@ except Exception as _e:  # noqa: BLE001 - never fatal
     HAVE_EARTH = False
     print(f"[Earth] unavailable ({_e}) — the Earth's-eye widget will stay off.")
 from core.vosk_models import DEFAULT_VOSK_MODEL, VOSK_MODEL_OPTIONS
+from core.stream_resolver import StreamInfo, extract_stream_urls, is_stream_url
 from core.notifications.center import NotificationCenter
 from core.notifications.models import Notification
 from core.notifications.priority import priority_level, sort_notifications
@@ -621,6 +624,11 @@ def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
                         s2 = s2.replace(o, n)
                 if s2 != ss:
                     w.setStyleSheet(s2)
+            if w.objectName() == "EarthWidget":
+                w.setStyleSheet(
+                    f"QWidget#EarthWidget {{ background: {new['DARK']}; "
+                    f"border: 1px solid {new['PRI']}; border-radius: 0px; }}"
+                )
             w.update()
         except Exception:
             pass
@@ -1166,6 +1174,142 @@ def _motion_overlay(cls):
     return cls
 
 
+SHOW_BUST_BACKDROP = False
+REACTOR_RADIUS_FRAC = 0.235
+REACTOR_RING_SPEEDS = (0.48, -0.34, 0.72, -0.55, 1.05)
+REACTOR_BUTTON_RING_SCALE = 1.15
+REACTOR_STATE_SPEEDS = {
+    "SPEAKING": 2.8,
+    "STREAMING": 2.4,
+    "THINKING": 1.15,
+    "PROCESSING": 1.15,
+    "LISTENING": 0.90,
+    "IDLE_ACTIVE": 0.90,
+    "USER_SPEAKING": 1.4,
+    "IDLE": 0.42,
+    "INITIALISING": 0.55,
+    "MUTED": 0.03,
+    "SLEEPING": 0.03,
+}
+
+
+def _paint_hud_frame(
+    p: QPainter,
+    rect: QRectF,
+    cut: float = 11.0,
+    accent_hex: str | None = None,
+    header_h: float = 0.0,
+    ticks: bool = True,
+    fan_side: str = "",
+) -> None:
+    """Shared angular, chamfered HUD frame painter (Image 1 aesthetic)."""
+    r = QRectF(rect).adjusted(0.75, 0.75, -0.75, -0.75)
+    c = max(4.0, min(float(cut), min(r.width(), r.height()) * 0.25))
+    acc = accent_hex or C.PRI
+    path = QPainterPath()
+    path.moveTo(r.left() + c, r.top())
+    path.lineTo(r.right() - c * 0.45, r.top())
+    path.lineTo(r.right(), r.top() + c * 0.45)
+    path.lineTo(r.right(), r.bottom() - c)
+    path.lineTo(r.right() - c, r.bottom())
+    path.lineTo(r.left() + c * 0.45, r.bottom())
+    path.lineTo(r.left(), r.bottom() - c * 0.45)
+    path.lineTo(r.left(), r.top() + c)
+    path.closeSubpath()
+
+    body = QLinearGradient(r.topLeft(), r.bottomLeft())
+    body.setColorAt(0.0, QColor(8, 6, 4, 240))
+    body.setColorAt(1.0, QColor(2, 2, 2, 248))
+    p.fillPath(path, QBrush(body))
+
+    glow = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 72.0))
+    glow.setColorAt(0.0, qcol(acc, 34))
+    glow.setColorAt(1.0, qcol(acc, 0))
+    p.fillPath(path, QBrush(glow))
+
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(qcol(C.BORDER_A, 210), 1.1))
+    p.drawPath(path)
+
+    # Bright chamfer highlights & top/bottom accent strips
+    hi = QPen(qcol(acc, 235), 2.0)
+    hi.setCapStyle(Qt.PenCapStyle.FlatCap)
+    p.setPen(hi)
+    p.drawLine(QPointF(r.left(), r.top() + c), QPointF(r.left() + c, r.top()))
+    p.drawLine(QPointF(r.right(), r.bottom() - c), QPointF(r.right() - c, r.bottom()))
+    bar_len = min(56.0, max(18.0, (r.width() - 2.0 * c) * 0.28))
+    p.drawLine(QPointF(r.left() + c + 8.0, r.top()), QPointF(r.left() + c + 8.0 + bar_len, r.top()))
+    p.drawLine(QPointF(r.right() - c - 8.0 - bar_len, r.bottom()), QPointF(r.right() - c - 8.0, r.bottom()))
+
+    # Slim header separator line
+    if header_h > 0.0 and r.height() > header_h + 12.0:
+        hy = r.top() + header_h
+        h_grad = QLinearGradient(r.left(), hy, r.right(), hy)
+        h_grad.setColorAt(0.0, qcol(acc, 160))
+        h_grad.setColorAt(0.55, qcol(C.BORDER, 140))
+        h_grad.setColorAt(1.0, qcol(acc, 55))
+        p.setPen(QPen(QBrush(h_grad), 1.0))
+        p.drawLine(QPointF(r.left() + 6.0, hy), QPointF(r.right() - 6.0, hy))
+
+    # Corner ticks & technical edge micro-ticks
+    if ticks:
+        p.setPen(QPen(qcol(acc, 155), 1.0))
+        t = 6.0
+        p.drawLine(QPointF(r.right() - t - c * 0.45, r.top() + 3.0),
+                   QPointF(r.right() - c * 0.45, r.top() + 3.0))
+        p.drawLine(QPointF(r.left() + 3.0, r.bottom() - t - c * 0.45),
+                   QPointF(r.left() + 3.0, r.bottom() - c * 0.45))
+        if r.height() > 90.0:
+            edge_x = (r.right() - 2.0) if fan_side == "left" else (r.left() + 2.0)
+            dx = -4.0 if fan_side == "left" else 4.0
+            p.setPen(QPen(qcol(acc, 95), 1.0))
+            mid_y = r.center().y()
+            for dy in (-24.0, -16.0, -8.0, 0.0, 8.0, 16.0, 24.0):
+                yy = mid_y + dy
+                if r.top() + c + 8.0 < yy < r.bottom() - c - 8.0:
+                    ln = dx * (1.3 if dy == 0.0 else 0.8)
+                    p.drawLine(QPointF(edge_x, yy), QPointF(edge_x + ln, yy))
+
+
+def _hud_frame_region(rect: QRect, cut: float = 12.0) -> QRegion:
+    """Return the chamfered HUD frame silhouette as an integer QRegion mask."""
+    w, h = rect.width(), rect.height()
+    if w <= 0 or h <= 0:
+        return QRegion()
+    c = max(4.0, min(float(cut), min(w, h) * 0.25))
+    cs = c * 0.45
+    poly = QPolygon([
+        QPoint(int(c), 0),
+        QPoint(int(math.ceil(w - cs)), 0),
+        QPoint(w, int(math.ceil(cs))),
+        QPoint(w, int(math.ceil(h - c))),
+        QPoint(int(math.ceil(w - c)), h),
+        QPoint(int(cs), h),
+        QPoint(0, int(math.ceil(h - cs))),
+        QPoint(0, int(c)),
+    ])
+    return QRegion(poly)
+
+
+def _style_angular_close_btn(btn: QPushButton, tip: str = "Close") -> None:
+    btn.setText("✕")
+    btn.setFixedSize(18, 18)
+    btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tip:
+        btn.setToolTip(tip)
+    btn.setStyleSheet(f"""
+        QPushButton {{
+            background: transparent; color: {C.TEXT_DIM};
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px;
+        }}
+        QPushButton:hover {{
+            color: {C.MUTED_C}; border-color: {C.MUTED_C};
+            background: rgba(255, 51, 85, 28);
+        }}
+    """)
+
+
 @_motion_overlay
 class _MoPanel(QWidget):
     """Plain QWidget with the holographic open / close — for panels that are built
@@ -1176,6 +1320,23 @@ class _MoPanel(QWidget):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._hud_frame = False
+        self._hud_cut = 11.0
+        self._hud_header_h = 28.0
+        self._hud_fan_side = ""
+
+    def paintEvent(self, event):
+        if getattr(self, "_hud_frame", False):
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            _paint_hud_frame(
+                p, QRectF(self.rect()),
+                cut=getattr(self, "_hud_cut", 11.0),
+                header_h=getattr(self, "_hud_header_h", 28.0),
+                fan_side=getattr(self, "_hud_fan_side", ""),
+            )
+            p.end()
+        super().paintEvent(event)
 
 
 def _motion_window(cls, skip=None, close_anim=True, rise=14):
@@ -1500,8 +1661,734 @@ class _SysMetrics:
 
 _metrics = _SysMetrics()
 
+class ReactorCore(QWidget):
+    """Procedural circular HUD hub modelled on Image 1's FLIGHT instrument.
+
+    Caches all static geometry (outer compass ticks, degree labels, cardinal N
+    marker, structural tracks, machined housing bezel) into a DPR-aware QPixmap
+    keyed by size and live palette colours, and paints only dynamic layers
+    (segmented telemetry bars, counter-rotating partial arcs, inner turbine,
+    volumetric core, state indicator) each frame.
+    """
+
+    _COMPASS_TICKS = tuple(
+        (deg, math.cos(math.radians(deg - 90.0)), math.sin(math.radians(deg - 90.0)))
+        for deg in range(0, 360, 2)
+    )
+    _SEG_48 = tuple(
+        (
+            i,
+            math.cos(math.radians(i * 7.5 - 90.0)),
+            math.sin(math.radians(i * 7.5 - 90.0)),
+            i * 7.5,
+        )
+        for i in range(48)
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._state = "INITIALISING"
+        self._speaking = False
+        self._muted = False
+        self._assistant_name = "A.U.R.A"
+        self._amp = 0.0
+        self._cur_amp = 0.0
+        self._cur_speed = 0.55
+        self._cur_glow = 0.50
+        self._tick = 0
+        self._surge = 0.0
+        self._shockwaves: list[float] = []
+        self._micro_arcs: list[tuple[float, float, float]] = []
+        self._ring_angles = [0.0, 110.0, 225.0, 40.0, 180.0]
+        self._bar_levels = [0.25] * 48
+        self._static_cache: QPixmap | None = None
+        self._static_key: tuple | None = None
+
+    def set_state_snapshot(
+        self,
+        state: str = "IDLE",
+        speaking: bool = False,
+        muted: bool = False,
+        amp: float = 0.0,
+        tick: int = 0,
+        surge: float = 0.0,
+        shockwaves: list[float] | None = None,
+        micro_arcs: list[tuple[float, float, float]] | None = None,
+        assistant_name: str = "A.U.R.A",
+    ) -> None:
+        self._state = str(state or "IDLE")
+        self._speaking = bool(speaking)
+        self._muted = bool(muted)
+        self._amp = max(0.0, min(1.0, float(amp)))
+        self._tick = int(tick)
+        self._surge = float(surge)
+        if shockwaves is not None:
+            self._shockwaves = shockwaves
+        if micro_arcs is not None:
+            self._micro_arcs = micro_arcs
+        self._assistant_name = str(assistant_name or "A.U.R.A")
+
+    def step_animation(self) -> None:
+        """Advance smooth interpolated speeds, glow, ring angles and bars."""
+        st = self._state.upper()
+        eff_muted = self._muted or st in ("MUTED", "SLEEPING")
+        eff_speaking = (self._speaking or st in ("SPEAKING", "STREAMING")) and not eff_muted
+
+        if eff_muted:
+            tgt_speed = REACTOR_STATE_SPEEDS["MUTED"]
+            tgt_glow = 0.24
+        elif eff_speaking:
+            tgt_speed = REACTOR_STATE_SPEEDS["SPEAKING"] + self._amp * 2.1 + self._surge * 2.5
+            tgt_glow = 1.05 + self._amp * 0.45 + self._surge * 0.40
+        elif st in ("THINKING", "PROCESSING"):
+            tgt_speed = REACTOR_STATE_SPEEDS["THINKING"]
+            tgt_glow = 0.72
+        elif st in ("LISTENING", "IDLE_ACTIVE", "USER_SPEAKING"):
+            tgt_speed = REACTOR_STATE_SPEEDS.get(st, 0.90)
+            tgt_glow = 0.62
+        else:
+            tgt_speed = REACTOR_STATE_SPEEDS.get(st, 0.42)
+            tgt_glow = 0.45
+
+        self._cur_speed += (tgt_speed - self._cur_speed) * 0.12
+        self._cur_glow += (tgt_glow - self._cur_glow) * 0.12
+        self._cur_amp += (self._amp - self._cur_amp) * 0.30
+
+        for idx, base_spd in enumerate(REACTOR_RING_SPEEDS):
+            self._ring_angles[idx] = (self._ring_angles[idx] + base_spd * self._cur_speed) % 360.0
+
+        phase = self._tick * (0.24 if eff_speaking else 0.06)
+        scan_deg = self._ring_angles[2]
+        for i in range(48):
+            if eff_muted:
+                tgt_b = 0.10 if (i % 6 == 0) else 0.04
+            elif eff_speaking:
+                drive = max(self._cur_amp, 0.30 + 0.16 * math.sin(phase * 1.3))
+                wave = 0.5 + 0.5 * math.sin(phase * 1.9 + i * 0.68)
+                wave2 = 0.5 + 0.5 * math.cos(phase * 1.1 - i * 0.42)
+                tgt_b = min(1.0, 0.22 + drive * (0.48 * wave + 0.42 * wave2))
+            else:
+                deg = i * 7.5
+                d_ang = abs(((deg - scan_deg + 180.0) % 360.0) - 180.0)
+                sweep = max(0.0, 1.0 - d_ang / 65.0)
+                tgt_b = (0.18 if eff_speaking is False else 0.22) + sweep * (0.48 if st in ("THINKING", "PROCESSING") else 0.30)
+            self._bar_levels[i] += (tgt_b - self._bar_levels[i]) * 0.28
+
+    def _ensure_static_pixmap(self, diameter: int, dpr: float, muted: bool) -> QPixmap:
+        diameter = max(80, int(diameter))
+        dpr_q = round(max(1.0, float(dpr)), 2)
+        key = (diameter, dpr_q, C.PRI, C.ACC, C.ACC2, C.RED, C.TEXT_DIM, C.WHITE, muted)
+        if self._static_cache is not None and self._static_key == key:
+            return self._static_cache
+
+        pm = QPixmap(int(round(diameter * dpr_q)), int(round(diameter * dpr_q)))
+        pm.setDevicePixelRatio(dpr_q)
+        pm.fill(Qt.GlobalColor.transparent)
+
+        bp = QPainter(pm)
+        bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = cy = diameter / 2.0
+        R = diameter * 0.465
+
+        pri_hex = C.MUTED_C if muted else C.PRI
+        pri = QColor(pri_hex)
+        acc = QColor(C.RED if muted else C.ACC)
+        wht = QColor(C.WHITE)
+
+        # Outer compass hairline & fine tick marks (180 ticks)
+        bp.setBrush(Qt.BrushStyle.NoBrush)
+        bp.setPen(QPen(qcol(pri_hex, 95), 1.0))
+        bp.drawEllipse(QPointF(cx, cy), R * 0.965, R * 0.965)
+        bp.setPen(QPen(qcol(pri_hex, 48), 0.9))
+        bp.drawEllipse(QPointF(cx, cy), R * 0.875, R * 0.875)
+        bp.drawEllipse(QPointF(cx, cy), R * 0.720, R * 0.720)
+        bp.drawEllipse(QPointF(cx, cy), R * 0.540, R * 0.540)
+        bp.drawEllipse(QPointF(cx, cy), R * 0.435, R * 0.435)
+
+        r_tick_out = R * 0.965
+        for deg, ct, st_v in self._COMPASS_TICKS:
+            if deg % 30 == 0:
+                ln = R * 0.048
+                bp.setPen(QPen(qcol(pri_hex, 190), 1.25))
+            elif deg % 10 == 0:
+                ln = R * 0.032
+                bp.setPen(QPen(qcol(pri_hex, 130), 1.0))
+            else:
+                ln = R * 0.017
+                bp.setPen(QPen(qcol(pri_hex, 68), 0.8))
+            bp.drawLine(
+                QPointF(cx + (r_tick_out - ln) * ct, cy + (r_tick_out - ln) * st_v),
+                QPointF(cx + r_tick_out * ct, cy + r_tick_out * st_v),
+            )
+
+        # Cardinal N marker + upward chevron at top (12 o'clock)
+        n_y = cy - R * 1.015
+        chev = QPainterPath()
+        chev.moveTo(cx, n_y - 6.0)
+        chev.lineTo(cx - 4.5, n_y + 1.0)
+        chev.lineTo(cx + 4.5, n_y + 1.0)
+        chev.closeSubpath()
+        bp.setPen(Qt.PenStyle.NoPen)
+        bp.setBrush(QBrush(qcol(pri_hex, 230)))
+        bp.drawPath(chev)
+
+        n_font = QFont("Consolas", max(7, int(R * 0.055)), QFont.Weight.Bold)
+        bp.setFont(n_font)
+        bp.setPen(qcol(C.WHITE if not muted else C.RED, 220))
+        bp.drawText(QRectF(cx - 14.0, cy - R * 0.925, 28.0, 14.0), Qt.AlignmentFlag.AlignCenter, "N")
+
+        # Degree labels around outer compass ring
+        deg_font = QFont("Consolas", max(5, int(R * 0.036)), QFont.Weight.Bold)
+        bp.setFont(deg_font)
+        bp.setPen(qcol(C.TEXT_DIM, 175))
+        r_lbl = R * 0.896
+        for deg in (30, 60, 120, 150, 210, 240, 300, 330):
+            rad = math.radians(deg - 90.0)
+            lx = cx + r_lbl * math.cos(rad)
+            ly = cy + r_lbl * math.sin(rad)
+            bp.drawText(QRectF(lx - 14.0, ly - 7.0, 28.0, 14.0), Qt.AlignmentFlag.AlignCenter, f"{deg:03d}")
+
+        # 4 diagonal red/accent calibration notch triangles (Image 1 corner pips)
+        r_pip = R * 1.008
+        for deg in (45, 135, 225, 315):
+            rad = math.radians(deg - 90.0)
+            ux, uy = math.cos(rad), math.sin(rad)
+            px_v, py_v = -uy, ux
+            tip = QPointF(cx + (r_pip - 5.0) * ux, cy + (r_pip - 5.0) * uy)
+            b1 = QPointF(cx + (r_pip + 2.0) * ux + 3.5 * px_v, cy + (r_pip + 2.0) * uy + 3.5 * py_v)
+            b2 = QPointF(cx + (r_pip + 2.0) * ux - 3.5 * px_v, cy + (r_pip + 2.0) * uy - 3.5 * py_v)
+            tri = QPainterPath()
+            tri.moveTo(tip); tri.lineTo(b1); tri.lineTo(b2); tri.closeSubpath()
+            bp.setPen(Qt.PenStyle.NoPen)
+            bp.setBrush(QBrush(QColor(C.RED if not muted else C.MUTED_C)))
+            bp.drawPath(tri)
+
+        # Orthogonal crosshair tick hairlines
+        bp.setPen(QPen(qcol(pri_hex, 85), 1.0))
+        for deg in (0, 90, 180, 270):
+            rad = math.radians(deg - 90.0)
+            ux, uy = math.cos(rad), math.sin(rad)
+            bp.drawLine(QPointF(cx + R * 0.44 * ux, cy + R * 0.44 * uy),
+                        QPointF(cx + R * 0.54 * ux, cy + R * 0.54 * uy))
+            bp.drawLine(QPointF(cx + R * 0.965 * ux, cy + R * 0.965 * uy),
+                        QPointF(cx + R * 1.035 * ux, cy + R * 1.035 * uy))
+
+        # Recessed metallic reactor housing bezel + bolts (neutral charcoal, no slate)
+        ar = R * 0.37
+        outer_grad = QLinearGradient(cx - ar, cy - ar, cx + ar, cy + ar)
+        outer_grad.setColorAt(0.0, QColor(32, 28, 24, 245))
+        outer_grad.setColorAt(0.5, QColor(14, 12, 11, 248))
+        outer_grad.setColorAt(1.0, QColor(4, 4, 4, 252))
+        bp.setBrush(QBrush(outer_grad))
+        bp.setPen(QPen(QColor(pri.red(), pri.green(), pri.blue(), 135), 1.4))
+        bp.drawEllipse(QPointF(cx, cy), ar * 1.05, ar * 1.05)
+
+        cav_grad = QRadialGradient(cx, cy, ar * 0.96)
+        cav_grad.setColorAt(0.0, QColor(5, 4, 3, 248))
+        cav_grad.setColorAt(0.78, QColor(10, 8, 7, 245))
+        cav_grad.setColorAt(1.0, QColor(2, 2, 2, 252))
+        bp.setBrush(QBrush(cav_grad))
+        bp.setPen(QPen(QColor(0, 0, 0, 210), 1.2))
+        bp.drawEllipse(QPointF(cx, cy), ar * 0.94, ar * 0.94)
+
+        bp.setPen(Qt.PenStyle.NoPen)
+        bp.setBrush(QBrush(QColor(95, 86, 76, 190)))
+        bolt_r = max(1.0, ar * 0.028)
+        for i in range(10):
+            b_ang = math.radians(i * 36.0 + 18.0)
+            bp.drawEllipse(QPointF(cx + ar * 0.99 * math.cos(b_ang), cy + ar * 0.99 * math.sin(b_ang)),
+                           bolt_r, bolt_r)
+
+        bp.end()
+        self._static_cache = pm
+        self._static_key = key
+        return pm
+
+    def paint_into(self, p: QPainter, cx: float, cy: float, R: float, hud=None) -> None:
+        if R < 24.0:
+            return
+        st = self._state.upper()
+        eff_muted = self._muted or st in ("MUTED", "SLEEPING")
+        eff_speaking = (self._speaking or st in ("SPEAKING", "STREAMING")) and not eff_muted
+        glow = self._cur_glow
+        amp = self._cur_amp
+        surge = self._surge
+        pri_hex = C.MUTED_C if eff_muted else C.PRI
+        pri = QColor(pri_hex)
+        acc = QColor(C.RED if eff_muted else C.ACC)
+        hot = QColor("#ffdce4" if eff_muted else C.WHITE)
+        red_col = QColor(C.RED)
+
+        # Optional legacy Iron Man bust backdrop
+        if SHOW_BUST_BACKDROP and hud is not None:
+            px = hud._ensure_armor_pixmap()
+            if px is not None and not px.isNull():
+                armor_h = R * 1.95
+                armor_w = armor_h * (294.0 / 262.0)
+                p.save()
+                p.setOpacity(0.14)
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                p.drawPixmap(
+                    QRectF(cx - armor_w * 0.5, cy - armor_h * 0.56, armor_w, armor_h),
+                    px, QRectF(px.rect()),
+                )
+                p.restore()
+
+        # Volumetric outer ambient halo
+        halo_r = R * (1.12 + amp * 0.08 + surge * 0.14)
+        halo_g = QRadialGradient(cx, cy, max(1.0, halo_r))
+        halo_g.setColorAt(0.0, QColor(pri.red(), pri.green(), pri.blue(), min(255, int(68 * glow))))
+        halo_g.setColorAt(0.45, QColor(pri.red(), pri.green(), pri.blue(), min(255, int(26 * glow))))
+        halo_g.setColorAt(1.0, QColor(pri.red(), pri.green(), pri.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(halo_g))
+        p.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+
+        # Cached static compass ring + bezel
+        diam = max(96, int(round(R * 2.15)))
+        try:
+            dpr = float(self.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        static_pm = self._ensure_static_pixmap(diam, dpr, eff_muted)
+        p.drawPixmap(QPointF(cx - diam / 2.0, cy - diam / 2.0), static_pm)
+
+        # 48-segment radial telemetry arc-bars (Image 1 red/orange bar ring)
+        r_bar_in = R * 0.742
+        r_bar_span = R * 0.095
+        bar_w = max(2.2, R * 0.022)
+        for i, ct, st_v, deg in self._SEG_48:
+            lv = self._bar_levels[i]
+            # Red highlight blocks on upper-right and lower-left quadrants like Image 1
+            is_red_zone = (15 <= deg <= 75) or (195 <= deg <= 255)
+            bar_c = red_col if (eff_muted or is_red_zone) else pri
+            alpha = min(255, int((52 + 190 * lv) * (0.45 if eff_muted else min(1.25, glow + 0.2))))
+            seg_len = r_bar_span * (0.30 + 0.70 * lv)
+            p.setPen(QPen(QColor(bar_c.red(), bar_c.green(), bar_c.blue(), alpha), bar_w,
+                          Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            p.drawLine(
+                QPointF(cx + r_bar_in * ct, cy + r_bar_in * st_v),
+                QPointF(cx + (r_bar_in + seg_len) * ct, cy + (r_bar_in + seg_len) * st_v),
+            )
+
+        # Counter-rotating partial arcs & notch markers
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        arc_specs = (
+            (R * 0.908, self._ring_angles[0], ((0, 86), (132, 42), (218, 66)), 2.5, pri, int(195 * min(1.2, glow))),
+            (R * 0.860, self._ring_angles[1], ((20, 52), (105, 28), (185, 56), (290, 24)), 1.6, acc, int(165 * min(1.2, glow))),
+            (R * 0.680, self._ring_angles[2], ((0, 74), (180, 40)), 2.2, pri, int(210 * min(1.2, glow))),
+        )
+        for r_arc, base_a, spans, lw, col_q, alpha in arc_specs:
+            rect = QRectF(cx - r_arc, cy - r_arc, r_arc * 2.0, r_arc * 2.0)
+            pen = QPen(QColor(col_q.red(), col_q.green(), col_q.blue(), max(25, min(255, alpha))), lw)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            for off_deg, span_deg in spans:
+                ang = (base_a + off_deg) % 360.0
+                p.drawArc(rect, int(ang * 16), int(span_deg * 16))
+                # End-notch tick
+                rad = math.radians(-ang)
+                p.drawLine(
+                    QPointF(cx + (r_arc - 3.5) * math.cos(rad), cy + (r_arc - 3.5) * math.sin(rad)),
+                    QPointF(cx + (r_arc + 3.5) * math.cos(rad), cy + (r_arc + 3.5) * math.sin(rad)),
+                )
+
+        # Mid ring: 8 chunky chamfered mechanical segments
+        r_mid_in = R * 0.558
+        r_mid_out = R * 0.635
+        mid_off = self._ring_angles[3]
+        for k in range(8):
+            a_c = math.radians(mid_off + k * 45.0)
+            half = math.radians(14.5)
+            p1 = QPointF(cx + r_mid_in * math.cos(a_c - half), cy + r_mid_in * math.sin(a_c - half))
+            p2 = QPointF(cx + r_mid_out * math.cos(a_c - half * 0.85), cy + r_mid_out * math.sin(a_c - half * 0.85))
+            p3 = QPointF(cx + r_mid_out * math.cos(a_c + half * 0.85), cy + r_mid_out * math.sin(a_c + half * 0.85))
+            p4 = QPointF(cx + r_mid_in * math.cos(a_c + half), cy + r_mid_in * math.sin(a_c + half))
+            seg_path = QPainterPath()
+            seg_path.moveTo(p1); seg_path.lineTo(p2); seg_path.lineTo(p3); seg_path.lineTo(p4); seg_path.closeSubpath()
+            is_hi = (k % 2 == 0)
+            fill_a = int((58 if is_hi else 24) * min(1.3, glow))
+            p.setBrush(QBrush(QColor(pri.red(), pri.green(), pri.blue(), max(12, min(200, fill_a)))))
+            p.setPen(QPen(QColor(pri.red(), pri.green(), pri.blue(), max(40, min(230, int(145 * glow)))), 1.0))
+            p.drawPath(seg_path)
+
+        # Inner Arc-Reactor segmented cells + glowing triangular/circular core
+        ar = R * 0.37
+        energy = min(1.85, (0.28 if eff_muted else 0.65) + (0.35 if eff_speaking else 0.0) + amp * 0.75 + surge * 0.85)
+        breath = 0.94 + 0.06 * math.sin(self._tick * (0.04 if eff_muted else 0.11))
+
+        # Torus glow behind coils
+        torus_glow = QRadialGradient(cx, cy, ar * 0.94)
+        torus_glow.setColorAt(0.45, QColor(pri.red(), pri.green(), pri.blue(), 0))
+        torus_glow.setColorAt(0.72, QColor(pri.red(), pri.green(), pri.blue(), min(255, int(155 * min(1.2, energy) * breath))))
+        torus_glow.setColorAt(0.95, QColor(pri.red(), pri.green(), pri.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(torus_glow))
+        p.drawEllipse(QPointF(cx, cy), ar * 0.93, ar * 0.93)
+
+        # 10 Machined electromagnetic coil cells
+        c_in = ar * 0.54
+        c_out = ar * 0.90
+        coil_rot = self._ring_angles[4] * 0.15
+        for i in range(10):
+            ang_c = math.radians(i * 36.0 + coil_rot)
+            hs = math.radians(12.0)
+            p1 = QPointF(cx + c_in * math.cos(ang_c - hs), cy + c_in * math.sin(ang_c - hs))
+            p2 = QPointF(cx + c_out * math.cos(ang_c - hs * 0.86), cy + c_out * math.sin(ang_c - hs * 0.86))
+            p3 = QPointF(cx + c_out * math.cos(ang_c + hs * 0.86), cy + c_out * math.sin(ang_c + hs * 0.86))
+            p4 = QPointF(cx + c_in * math.cos(ang_c + hs), cy + c_in * math.sin(ang_c + hs))
+            poly = QPainterPath()
+            poly.moveTo(p1); poly.lineTo(p2); poly.lineTo(p3); poly.lineTo(p4); poly.closeSubpath()
+            cg = QLinearGradient(p1, p3)
+            cg.setColorAt(0.0, QColor(36, 28, 22, 245) if not eff_muted else QColor(36, 16, 20, 245))
+            cg.setColorAt(0.5, QColor(18, 16, 14, 245))
+            cg.setColorAt(1.0, QColor(8, 8, 8, 250))
+            p.setBrush(QBrush(cg))
+            p.setPen(QPen(QColor(pri.red(), pri.green(), pri.blue(), min(255, int(155 * min(1.2, energy)))), 1.0))
+            p.drawPath(poly)
+            for frac in (0.35, 0.65):
+                rm = c_in + (c_out - c_in) * frac
+                p.setPen(QPen(QColor(hot.red(), hot.green(), hot.blue(), min(255, int(125 * min(1.2, energy)))), 1.0))
+                p.drawLine(
+                    QPointF(cx + rm * math.cos(ang_c - hs * 0.56), cy + rm * math.sin(ang_c - hs * 0.56)),
+                    QPointF(cx + rm * math.cos(ang_c + hs * 0.56), cy + rm * math.sin(ang_c + hs * 0.56)),
+                )
+
+        # Volumetric plasma core
+        core_r = ar * (0.55 + amp * 0.08 + surge * 0.12) * breath
+        plasma = QRadialGradient(cx, cy, max(1.0, core_r))
+        plasma.setColorAt(0.0, QColor(hot.red(), hot.green(), hot.blue(), 252 if not eff_muted else 195))
+        plasma.setColorAt(0.32, QColor(hot.red(), hot.green(), hot.blue(), min(255, int(220 * min(1.15, energy + 0.2)))))
+        plasma.setColorAt(0.60, QColor(pri.red(), pri.green(), pri.blue(), min(255, int(205 * min(1.15, energy + 0.1)))))
+        plasma.setColorAt(0.88, QColor(pri.red(), pri.green(), pri.blue(), min(255, int(85 * energy))))
+        plasma.setColorAt(1.0, QColor(pri.red(), pri.green(), pri.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(plasma))
+        p.drawEllipse(QPointF(cx, cy), core_r, core_r)
+
+        # 6-blade inner turbine ring
+        turb_r = ar * 0.49
+        turb_rect = QRectF(cx - turb_r, cy - turb_r, turb_r * 2.0, turb_r * 2.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(16, 14, 12, 220), 2.6))
+        p.drawEllipse(QPointF(cx, cy), turb_r, turb_r)
+        p.setPen(QPen(QColor(hot.red(), hot.green(), hot.blue(), min(255, int(190 * min(1.2, energy)))), 1.6))
+        for k in range(6):
+            ang = (self._ring_angles[4] + k * 60.0) % 360.0
+            p.drawArc(turb_rect, int(ang * 16), int(34 * 16))
+
+        # Inner Mark-style triangular emitter core
+        tri_r = ar * 0.28
+        tri_rot = -self._ring_angles[4] * 0.22
+        tri_path = QPainterPath()
+        for k in range(3):
+            rad = math.radians(tri_rot + k * 120.0 - 90.0)
+            pt = QPointF(cx + tri_r * math.cos(rad), cy + tri_r * math.sin(rad))
+            if k == 0:
+                tri_path.moveTo(pt)
+            else:
+                tri_path.lineTo(pt)
+        tri_path.closeSubpath()
+        p.setPen(QPen(QColor(hot.red(), hot.green(), hot.blue(), min(255, int(225 * min(1.2, energy)))), 1.5))
+        p.setBrush(QBrush(QColor(hot.red(), hot.green(), hot.blue(), min(255, int(85 * min(1.2, energy))))))
+        p.drawPath(tri_path)
+
+        # Live plasma micro-arcs
+        if not eff_muted and self._micro_arcs:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for a0, span, r_frac in self._micro_arcs:
+                rr = ar * r_frac
+                p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), min(255, int(185 * min(1.3, energy)))), 1.2))
+                p.drawArc(QRectF(cx - rr, cy - rr, rr * 2.0, rr * 2.0),
+                          int((a0 + self._ring_angles[4] * 1.4) * 16), int(span * 16))
+
+        # Click shockwaves
+        for sw in self._shockwaves:
+            sw_r = ar * (0.6 + sw * 2.9)
+            sw_a = max(0, min(255, int(230 * (1.0 - sw))))
+            p.setPen(QPen(QColor(hot.red(), hot.green(), hot.blue(), sw_a), 2.2 * (1.0 - sw * 0.6)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), sw_r, sw_r)
+
+        # State badge on inner ring + explicit red MUTED indicator when muted
+        if eff_muted:
+            badge_rect = QRectF(cx - 38.0, cy + R * 0.455 - 9.0, 76.0, 18.0)
+            p.setBrush(QBrush(QColor(40, 6, 12, 235)))
+            p.setPen(QPen(red_col, 1.3))
+            p.drawRect(badge_rect)
+            p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+            p.setPen(red_col)
+            p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, "MIC MUTED")
+            # Red alert arc segment at top of inner ring
+            r_alert = R * 0.442
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(red_col, 2.6))
+            p.drawArc(QRectF(cx - r_alert, cy - r_alert, r_alert * 2.0, r_alert * 2.0), 65 * 16, 50 * 16)
+        else:
+            lbl_font = QFont("Consolas", max(6, int(R * 0.038)), QFont.Weight.Bold)
+            lbl_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.2)
+            p.setFont(lbl_font)
+            p.setPen(QColor(pri.red(), pri.green(), pri.blue(), 195))
+            state_txt = f"{self._assistant_name} // {st.replace('_', ' ')}"
+            p.drawText(QRectF(cx - R * 0.55, cy + R * 0.445, R * 1.10, 16.0),
+                       Qt.AlignmentFlag.AlignCenter, state_txt)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        R = min(self.width(), self.height()) * 0.44
+        self.paint_into(p, cx, cy, R)
+        p.end()
+
+
+class ReactorButtonRing(QWidget):
+    """Radial ring of angular hexagonal HUD control buttons around the reactor core.
+
+    Uses a tight QRegion mask covering only the button polygons so the interior
+    and gaps remain transparent to mouse events and dragged panels above never
+    lose input.
+    """
+
+    toggled_panel = pyqtSignal(str)
+
+    _ITEMS = (
+        ("news",    "NEWS",    "News / Briefing",          -90.0),
+        ("room",    "CAM",     "Room Watch  [F8]",         -45.0),
+        ("godseye", "OSIRIS",  "God's Eye / OSIRIS  [F10]",  0.0),
+        ("usdinr",  "USD/INR", "USD / INR Chart",           45.0),
+        ("neural",  "NEURAL",  "Neural Map  [Ctrl+Shift+N]", 90.0),
+        ("stats",   "SYS",     "System Stats",             135.0),
+        ("livetv",  "LIVE TV", "Live TV (Republic World)", 180.0),
+        ("weather", "WEATHER", "Weather  [F9]",           -135.0),
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self._active: dict[str, bool] = {}
+        self._hover_key: str | None = None
+        self._cx = 0.0
+        self._cy = 0.0
+        self._core_r = 120.0
+        self._buttons: list[tuple[str, str, str, QPointF, float, QPainterPath]] = []
+
+    def set_active_states(self, states: dict[str, bool]) -> None:
+        cleaned = {k: bool(v) for k, v in states.items()}
+        if cleaned != self._active:
+            self._active = cleaned
+            self.update()
+
+    def update_ring_geometry(self, cx: float, cy: float, core_r: float, rect: QRect) -> None:
+        if self.geometry() != rect:
+            self.setGeometry(rect)
+        self._cx = float(cx)
+        self._cy = float(cy)
+        self._core_r = max(48.0, float(core_r))
+        self._rebuild_buttons()
+        self.update()
+
+    @staticmethod
+    def _hex_path(center: QPointF, r: float) -> QPainterPath:
+        path = QPainterPath()
+        for k in range(6):
+            ang = math.radians(k * 60.0)
+            pt = QPointF(center.x() + r * math.cos(ang), center.y() + r * 0.90 * math.sin(ang))
+            if k == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+        path.closeSubpath()
+        return path
+
+    def _rebuild_buttons(self) -> None:
+        from PyQt6.QtGui import QRegion as _BtnRegion
+        ring_r = self._core_r * REACTOR_BUTTON_RING_SCALE
+        pod_r = max(21.0, min(31.0, self._core_r * 0.145))
+        self._buttons = []
+        mask = _BtnRegion()
+        for key, short_lbl, tip, deg in self._ITEMS:
+            rad = math.radians(deg)
+            bx = self._cx + ring_r * math.cos(rad)
+            by = self._cy + ring_r * math.sin(rad)
+            center = QPointF(bx, by)
+            path = self._hex_path(center, pod_r)
+            self._buttons.append((key, short_lbl, tip, center, pod_r, path))
+            poly = path.toFillPolygon().toPolygon()
+            mask = mask.united(_BtnRegion(poly))
+        self.setMask(mask)
+
+    def _hit_button(self, pos: QPointF) -> tuple[str, str] | None:
+        for key, _lbl, tip, _c, _r, path in self._buttons:
+            if path.contains(pos):
+                return key, tip
+        return None
+
+    def event(self, ev):
+        if ev.type() == QEvent.Type.ToolTip:
+            hit = self._hit_button(QPointF(ev.pos()))
+            if hit is not None:
+                from PyQt6.QtWidgets import QToolTip
+                QToolTip.showText(ev.globalPos(), hit[1], self)
+            else:
+                from PyQt6.QtWidgets import QToolTip
+                QToolTip.hideText()
+            return True
+        return super().event(ev)
+
+    def mouseMoveEvent(self, ev):
+        hit = self._hit_button(ev.position())
+        new_key = hit[0] if hit is not None else None
+        if new_key != self._hover_key:
+            self._hover_key = new_key
+            if new_key is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+            self.update()
+        super().mouseMoveEvent(ev)
+
+    def leaveEvent(self, ev):
+        if self._hover_key is not None:
+            self._hover_key = None
+            self.unsetCursor()
+            self.update()
+        super().leaveEvent(ev)
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            hit = self._hit_button(ev.position())
+            if hit is not None:
+                self.toggled_panel.emit(hit[0])
+                ev.accept()
+                return
+        super().mousePressEvent(ev)
+
+    @staticmethod
+    def _draw_icon(p: QPainter, key: str, c: QPointF, s: float, col: QColor) -> None:
+        p.save()
+        pen = QPen(col, 1.35)
+        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        x, y = c.x(), c.y() - s * 0.16
+        r = s * 0.34
+        if key == "weather":
+            p.drawEllipse(QPointF(x, y - 1.0), r * 0.50, r * 0.50)
+            for k in range(6):
+                a = math.radians(k * 60.0)
+                p.drawLine(QPointF(x + r * 0.72 * math.cos(a), y - 1.0 + r * 0.72 * math.sin(a)),
+                           QPointF(x + r * 1.02 * math.cos(a), y - 1.0 + r * 1.02 * math.sin(a)))
+        elif key == "news":
+            p.drawRect(QRectF(x - r, y - r * 0.85, r * 2.0, r * 1.65))
+            p.drawLine(QPointF(x - r * 0.6, y - r * 0.3), QPointF(x + r * 0.6, y - r * 0.3))
+            p.drawLine(QPointF(x - r * 0.6, y + r * 0.15), QPointF(x + r * 0.6, y + r * 0.15))
+            p.drawLine(QPointF(x - r * 0.6, y + r * 0.55), QPointF(x + r * 0.1, y + r * 0.55))
+        elif key == "livetv":
+            p.drawRect(QRectF(x - r, y - r * 0.75, r * 2.0, r * 1.45))
+            tri = QPainterPath()
+            tri.moveTo(x - r * 0.25, y - r * 0.35)
+            tri.lineTo(x + r * 0.42, y)
+            tri.lineTo(x - r * 0.25, y + r * 0.35)
+            tri.closeSubpath()
+            p.setBrush(QBrush(col))
+            p.drawPath(tri)
+        elif key == "room":
+            p.drawRect(QRectF(x - r, y - r * 0.72, r * 2.0, r * 1.44))
+            p.drawEllipse(QPointF(x, y), r * 0.42, r * 0.42)
+            p.drawLine(QPointF(x - r * 0.55, y), QPointF(x - r * 0.25, y))
+            p.drawLine(QPointF(x + r * 0.25, y), QPointF(x + r * 0.55, y))
+        elif key == "godseye":
+            p.drawEllipse(QPointF(x, y), r * 0.85, r * 0.85)
+            p.drawEllipse(QPointF(x, y), r * 0.40, r * 0.85)
+            p.drawLine(QPointF(x - r * 0.85, y), QPointF(x + r * 0.85, y))
+        elif key == "usdinr":
+            p.drawLine(QPointF(x - r, y + r * 0.7), QPointF(x + r, y + r * 0.7))
+            pts = _NmPolygonF([
+                QPointF(x - r * 0.9, y + r * 0.35),
+                QPointF(x - r * 0.3, y - r * 0.15),
+                QPointF(x + r * 0.2, y + r * 0.20),
+                QPointF(x + r * 0.9, y - r * 0.65),
+            ])
+            p.drawPolyline(pts)
+        elif key == "stats":
+            for idx, bh in enumerate((0.55, 0.95, 0.72)):
+                bx = x + (idx - 1) * r * 0.62
+                p.drawLine(QPointF(bx, y + r * 0.75), QPointF(bx, y + r * (0.75 - 1.45 * bh)))
+        elif key == "neural":
+            pts = (
+                QPointF(x, y - r * 0.75),
+                QPointF(x + r * 0.78, y),
+                QPointF(x, y + r * 0.75),
+                QPointF(x - r * 0.78, y),
+            )
+            for i in range(4):
+                p.drawLine(pts[i], pts[(i + 1) % 4])
+            p.drawLine(pts[0], pts[2])
+            p.setBrush(QBrush(col))
+            for pt in pts:
+                p.drawEllipse(pt, 1.8, 1.8)
+        p.restore()
+
+    def paintEvent(self, _event):
+        if not self._buttons:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        lbl_font = QFont("Consolas", 6, QFont.Weight.Bold)
+        for key, short_lbl, _tip, center, pod_r, path in self._buttons:
+            active = bool(self._active.get(key, False))
+            hovered = (key == self._hover_key)
+
+            if active and hovered:
+                bg = qcol(C.PRI, 76)
+                edge = QColor(C.WHITE)
+                fg = QColor(C.WHITE)
+                lw = 1.9
+            elif active:
+                bg = qcol(C.PRI, 48)
+                edge = QColor(C.PRI)
+                fg = QColor(C.WHITE)
+                lw = 1.6
+            elif hovered:
+                bg = qcol(C.PRI, 40)
+                edge = QColor(C.PRI)
+                fg = QColor(C.PRI)
+                lw = 1.5
+            else:
+                bg = QColor(8, 6, 4, 210)
+                edge = qcol(C.BORDER_A, 155)
+                fg = qcol(C.TEXT_DIM, 210)
+                lw = 1.1
+
+            p.setBrush(QBrush(bg))
+            p.setPen(QPen(edge, lw))
+            p.drawPath(path)
+
+            # Inner active indicator pip at top vertex
+            if active:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QBrush(QColor(C.PRI)))
+                p.drawRect(QRectF(center.x() - 5.0, center.y() - pod_r * 0.80, 10.0, 2.0))
+
+            self._draw_icon(p, key, center, pod_r, fg)
+            p.setFont(lbl_font)
+            p.setPen(fg)
+            p.drawText(
+                QRectF(center.x() - pod_r, center.y() + pod_r * 0.16, pod_r * 2.0, pod_r * 0.62),
+                Qt.AlignmentFlag.AlignCenter,
+                short_lbl,
+            )
+        p.end()
+
+
 class HudCanvas(QWidget):
-    def __init__(self, face_path: str, assistant_name: str = "J.A.R.V.I.S", parent=None):
+    def __init__(self, face_path: str, assistant_name: str = "A.U.R.A", parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMinimumSize(300, 300)
@@ -1510,7 +2397,7 @@ class HudCanvas(QWidget):
         self.muted    = False
         self.speaking = False
         self.state    = "INITIALISING"
-        self._assistant_name = assistant_name
+        self._assistant_name = "A.U.R.A"
 
         self._tick       = 0
         self._scale      = 1.0
@@ -1570,19 +2457,18 @@ class HudCanvas(QWidget):
         self._visemes = None
 
         # ── standard-view armor + interactive Arc Reactor state ──────────────
-        self.setMouseTracking(True)
         self._armor_src_arr = None
         self._armor_px: QPixmap | None = None
         self._armor_px_key: tuple | None = None
         self._arc_spin = 0.0
-        self._arc_hover = 0.0
-        self._arc_hover_target = False
         self._arc_surge = 0.0
         self._arc_shockwaves: list[float] = []
-        self._arc_cursor_dx = 0.0
-        self._arc_cursor_dy = 0.0
         self._arc_geom: tuple[float, float, float] | None = None
         self._arc_arcs: list[tuple[float, float, float]] = []
+
+        # ── central reactor core renderer (delegated) ──────────────────────
+        self._reactor_core = ReactorCore(self)
+        self._button_ring: ReactorButtonRing | None = None
 
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
@@ -1706,11 +2592,6 @@ class HudCanvas(QWidget):
         self._orb_spin = (self._orb_spin + orb_spd) % 360
 
         # Interactive Arc Reactor dynamics
-        hover_tgt = 1.0 if self._arc_hover_target else 0.0
-        self._arc_hover += (hover_tgt - self._arc_hover) * 0.22
-        if not self._arc_hover_target:
-            self._arc_cursor_dx *= 0.85
-            self._arc_cursor_dy *= 0.85
         self._arc_surge *= 0.88
         if self._arc_surge < 0.005:
             self._arc_surge = 0.0
@@ -1722,13 +2603,12 @@ class HudCanvas(QWidget):
             arc_spd = 3.8
         else:
             arc_spd = 0.72
-        arc_spd += self._amp_disp * 4.5 + self._arc_hover * 2.4 + self._arc_surge * 7.5
+        arc_spd += self._amp_disp * 4.5 + self._arc_surge * 7.5
         self._arc_spin = (self._arc_spin + arc_spd) % 360
 
         # Live plasma micro-arcs when reactor is energized
         energy = 0.0 if self.muted else (
-            (0.45 if self.speaking else 0.08) + self._amp_disp * 0.9
-            + self._arc_hover * 0.55 + self._arc_surge * 0.9
+            (0.45 if self.speaking else 0.12) + self._amp_disp * 0.9 + self._arc_surge * 0.9
         )
         if energy > 0.15 and random.random() < min(0.75, energy):
             a0 = random.uniform(0, 360)
@@ -1773,6 +2653,20 @@ class HudCanvas(QWidget):
         if self._blink_tick >= 38:
             self._blink = not self._blink
             self._blink_tick = 0
+
+        if hasattr(self, "_reactor_core"):
+            self._reactor_core.set_state_snapshot(
+                state=self.state,
+                speaking=self.speaking,
+                muted=self.muted,
+                amp=self._amp_disp,
+                tick=self._tick,
+                surge=self._arc_surge,
+                shockwaves=self._arc_shockwaves,
+                micro_arcs=self._arc_arcs,
+                assistant_name=self._assistant_name,
+            )
+            self._reactor_core.step_animation()
         self.update()
 
     def _draw_orb(self, p: QPainter, cx: float, cy: float, fw: float):
@@ -1837,28 +2731,18 @@ class HudCanvas(QWidget):
             p.setBrush(QBrush(qcol(dot_col, a)))
             p.drawEllipse(QPointF(cx + x, cy + y), size, size)
 
-    def _hit_arc_reactor(self, pos) -> tuple[bool, float, float]:
-        """Return (is_hit, norm_dx, norm_dy) relative to the Arc Reactor center."""
+    def _hit_arc_reactor(self, pos) -> bool:
+        """Return True if pos is within the interactive Arc Reactor area."""
         geom = self._arc_geom
         if not geom:
-            return False, 0.0, 0.0
+            return False
         acx, acy, ar = geom
-        dx = pos.x() - acx
-        dy = pos.y() - acy
-        hit_r = max(18.0, ar * 1.55)
-        dist = math.hypot(dx, dy)
-        if dist <= hit_r:
-            nx = max(-1.0, min(1.0, dx / hit_r))
-            ny = max(-1.0, min(1.0, dy / hit_r))
-            return True, nx, ny
-        return False, 0.0, 0.0
+        return math.hypot(pos.x() - acx, pos.y() - acy) <= max(18.0, ar * 1.45)
 
     def mouseMoveEvent(self, e):
-        hit, nx, ny = self._hit_arc_reactor(e.position())
+        hit = self._hit_arc_reactor(e.position())
         self._arc_hover_target = hit
         if hit:
-            self._arc_cursor_dx = nx
-            self._arc_cursor_dy = ny
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.unsetCursor()
@@ -1870,25 +2754,21 @@ class HudCanvas(QWidget):
         super().leaveEvent(e)
 
     def mousePressEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton:
-            hit, nx, ny = self._hit_arc_reactor(e.position())
-            if hit and self._arc_geom:
-                acx, acy, ar = self._arc_geom
-                self._arc_surge = 1.0
-                self._arc_cursor_dx = nx
-                self._arc_cursor_dy = ny
-                self._arc_shockwaves.append(0.0)
-                for i in range(14):
-                    ang = (2 * math.pi * i / 14.0) + random.uniform(-0.15, 0.15)
-                    spd = random.uniform(1.6, 3.8)
-                    self._particles.append([
-                        acx + math.cos(ang) * ar * 0.45,
-                        acy + math.sin(ang) * ar * 0.45,
-                        math.cos(ang) * spd,
-                        math.sin(ang) * spd,
-                        1.0,
-                    ])
-                self.update()
+        if e.button() == Qt.MouseButton.LeftButton and self._hit_arc_reactor(e.position()) and self._arc_geom:
+            acx, acy, ar = self._arc_geom
+            self._arc_surge = 1.0
+            self._arc_shockwaves.append(0.0)
+            for i in range(16):
+                ang = (2 * math.pi * i / 16.0) + random.uniform(-0.14, 0.14)
+                spd = random.uniform(1.8, 4.2)
+                self._particles.append([
+                    acx + math.cos(ang) * ar * 0.45,
+                    acy + math.sin(ang) * ar * 0.45,
+                    math.cos(ang) * spd,
+                    math.sin(ang) * spd,
+                    1.0,
+                ])
+            self.update()
         super().mousePressEvent(e)
 
     def _ensure_armor_pixmap(self) -> QPixmap | None:
@@ -1967,152 +2847,183 @@ class HudCanvas(QWidget):
             return None
 
     def _draw_arc_reactor(self, p: QPainter, acx: float, acy: float, ar: float):
-        """Render a physical, animated, interactive Arc Reactor over the chest socket."""
+        """Render a physical, prominent, interactive Arc Reactor over the chest socket."""
         amp = self._amp_disp
-        hover = self._arc_hover
         surge = self._arc_surge
         muted = self.muted
 
-        energy = (0.22 if muted else 0.52) + (0.28 if self.speaking else 0.0) + amp * 0.65 + hover * 0.35 + surge * 0.75
-        energy = min(1.8, energy)
-        breath = 0.92 + 0.08 * math.sin(self._tick * (0.05 if muted else 0.11))
+        energy = (0.28 if muted else 0.68) + (0.32 if self.speaking else 0.0) + amp * 0.72 + surge * 0.85
+        energy = min(1.9, energy)
+        breath = 0.93 + 0.07 * math.sin(self._tick * (0.05 if muted else 0.11))
 
         core_hex = C.MUTED_C if muted else C.PRI
         core_col = QColor(core_hex)
-        hot_col = QColor("#ffd6de" if muted else C.WHITE)
+        hot_col = QColor("#ffdce4" if muted else C.WHITE)
         acc_col = QColor(C.MUTED_C if muted else C.ACC2)
 
-        # 1. Outer volumetric plasma bloom
-        bloom_r = ar * (1.85 + amp * 0.35 + hover * 0.25 + surge * 0.55) * breath
+        # 1. Prominent outer volumetric plasma bloom
+        bloom_r = ar * (2.15 + amp * 0.38 + surge * 0.60) * breath
         bloom = QRadialGradient(acx, acy, max(1.0, bloom_r))
-        bloom.setColorAt(0.0, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(150 * energy))))
-        bloom.setColorAt(0.45, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(65 * energy))))
+        bloom.setColorAt(0.0, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(175 * energy))))
+        bloom.setColorAt(0.38, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(85 * energy))))
         bloom.setColorAt(1.0, QColor(core_col.red(), core_col.green(), core_col.blue(), 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(bloom))
         p.drawEllipse(QPointF(acx, acy), bloom_r, bloom_r)
 
-        # 2. Recessed machined titanium bezel
-        bezel_grad = QRadialGradient(acx - ar * 0.2, acy - ar * 0.2, ar * 1.1)
-        bezel_grad.setColorAt(0.0, QColor(28, 34, 42, 235))
-        bezel_grad.setColorAt(0.7, QColor(10, 14, 20, 245))
-        bezel_grad.setColorAt(1.0, QColor(4, 6, 10, 250))
-        p.setBrush(QBrush(bezel_grad))
-        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(110 + 90 * hover))), 1.3))
-        p.drawEllipse(QPointF(acx, acy), ar * 1.02, ar * 1.02)
+        # 2. Deep recessed machined titanium housing + outer retention bezel
+        outer_grad = QLinearGradient(acx - ar, acy - ar, acx + ar, acy + ar)
+        outer_grad.setColorAt(0.0, QColor(44, 52, 64, 248))
+        outer_grad.setColorAt(0.5, QColor(16, 20, 28, 250))
+        outer_grad.setColorAt(1.0, QColor(6, 8, 12, 252))
+        p.setBrush(QBrush(outer_grad))
+        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(145 * min(1.2, energy)))), 1.6))
+        p.drawEllipse(QPointF(acx, acy), ar * 1.04, ar * 1.04)
 
-        # 3. 12 Electromagnetic palladium/copper coil blocks around the torus
-        n_coils = 12
-        r_in = ar * 0.57
-        r_out = ar * 0.93
-        coil_gap_glow = min(255, int((90 + 110 * min(1.0, energy)) * breath))
-        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), coil_gap_glow), 1.4))
-        p.drawEllipse(QPointF(acx, acy), (r_in + r_out) * 0.5, (r_in + r_out) * 0.5)
+        # Inner recessed cavity shadow
+        cav_grad = QRadialGradient(acx, acy, ar * 0.96)
+        cav_grad.setColorAt(0.0, QColor(4, 7, 12, 245))
+        cav_grad.setColorAt(0.75, QColor(8, 12, 18, 245))
+        cav_grad.setColorAt(1.0, QColor(2, 4, 8, 250))
+        p.setBrush(QBrush(cav_grad))
+        p.setPen(QPen(QColor(0, 0, 0, 200), 1.4))
+        p.drawEllipse(QPointF(acx, acy), ar * 0.95, ar * 0.95)
 
+        # 3. Glowing plasma torus channel behind the coils
+        torus_r = ar * 0.74
+        torus_glow = QRadialGradient(acx, acy, ar * 0.95)
+        torus_glow.setColorAt(0.45, QColor(core_col.red(), core_col.green(), core_col.blue(), 0))
+        torus_glow.setColorAt(0.72, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(165 * min(1.2, energy) * breath))))
+        torus_glow.setColorAt(0.95, QColor(core_col.red(), core_col.green(), core_col.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(torus_glow))
+        p.drawEllipse(QPointF(acx, acy), ar * 0.94, ar * 0.94)
+
+        # 4. 10 Machined electromagnetic coil blocks + retention rivets
+        n_coils = 10
+        r_in = ar * 0.54
+        r_out = ar * 0.91
         for i in range(n_coils):
-            ang_c = math.radians(i * (360.0 / n_coils) + self._arc_spin * 0.12)
-            half_span = math.radians(10.5)
+            ang_deg = i * (360.0 / n_coils) + self._arc_spin * 0.10
+            ang_c = math.radians(ang_deg)
+            half_span = math.radians(12.0)
             p1 = QPointF(acx + r_in * math.cos(ang_c - half_span), acy + r_in * math.sin(ang_c - half_span))
-            p2 = QPointF(acx + r_out * math.cos(ang_c - half_span * 0.88), acy + r_out * math.sin(ang_c - half_span * 0.88))
-            p3 = QPointF(acx + r_out * math.cos(ang_c + half_span * 0.88), acy + r_out * math.sin(ang_c + half_span * 0.88))
+            p2 = QPointF(acx + r_out * math.cos(ang_c - half_span * 0.86), acy + r_out * math.sin(ang_c - half_span * 0.86))
+            p3 = QPointF(acx + r_out * math.cos(ang_c + half_span * 0.86), acy + r_out * math.sin(ang_c + half_span * 0.86))
             p4 = QPointF(acx + r_in * math.cos(ang_c + half_span), acy + r_in * math.sin(ang_c + half_span))
             poly = QPainterPath()
             poly.moveTo(p1); poly.lineTo(p2); poly.lineTo(p3); poly.lineTo(p4); poly.closeSubpath()
 
-            # Metallic coil fill with warm copper/steel specular + plasma edge glow
-            p.setBrush(QBrush(QColor(18, 22, 28, 235)))
-            p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(130 * energy))), 0.9))
+            # 3D metallic coil gradient (dark brushed steel + subtle warm copper/silver sheen)
+            coil_g = QLinearGradient(p1, p3)
+            if muted:
+                coil_g.setColorAt(0.0, QColor(42, 20, 26, 245))
+                coil_g.setColorAt(0.5, QColor(24, 14, 18, 245))
+                coil_g.setColorAt(1.0, QColor(12, 8, 10, 250))
+            else:
+                coil_g.setColorAt(0.0, QColor(58, 48, 40, 245))
+                coil_g.setColorAt(0.5, QColor(26, 30, 38, 245))
+                coil_g.setColorAt(1.0, QColor(12, 15, 22, 250))
+            p.setBrush(QBrush(coil_g))
+            p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(150 * min(1.2, energy)))), 1.0))
             p.drawPath(poly)
 
-            # Inner glowing coil winding line
-            rm = (r_in + r_out) * 0.5
-            p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(115 * energy))), 1.1))
-            p.drawLine(
-                QPointF(acx + rm * math.cos(ang_c - half_span * 0.55), acy + rm * math.sin(ang_c - half_span * 0.55)),
-                QPointF(acx + rm * math.cos(ang_c + half_span * 0.55), acy + rm * math.sin(ang_c + half_span * 0.55)),
-            )
+            # Inner glowing copper/plasma winding ribs inside each coil
+            for frac in (0.35, 0.65):
+                rm = r_in + (r_out - r_in) * frac
+                p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(130 * min(1.2, energy)))), 1.0))
+                p.drawLine(
+                    QPointF(acx + rm * math.cos(ang_c - half_span * 0.58), acy + rm * math.sin(ang_c - half_span * 0.58)),
+                    QPointF(acx + rm * math.cos(ang_c + half_span * 0.58), acy + rm * math.sin(ang_c + half_span * 0.58)),
+                )
 
-        # 4. Counter-rotating outer calibration tick ring
-        cal_r1 = ar * 1.04
-        cal_r2 = ar * 1.11
+            # Recessed micro-bolt on the outer retention ring between coils
+            bolt_ang = ang_c + math.radians(18.0)
+            bx = acx + ar * 0.99 * math.cos(bolt_ang)
+            by = acy + ar * 0.99 * math.sin(bolt_ang)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(70, 82, 98, 210)))
+            p.drawEllipse(QPointF(bx, by), max(1.0, ar * 0.028), max(1.0, ar * 0.028))
+
+        # 5. Counter-rotating outer calibration tick ring
+        cal_r1 = ar * 1.06
+        cal_r2 = ar * 1.13
         cal_off = -self._arc_spin * 0.55
-        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(90 + 100 * hover))), 1.0))
-        for deg in range(0, 360, 15):
+        p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(125 * min(1.2, energy)))), 1.1))
+        for deg in range(0, 360, 12):
             rad = math.radians(deg + cal_off)
-            r_outer = cal_r2 if deg % 45 == 0 else cal_r1 + (cal_r2 - cal_r1) * 0.55
+            r_outer = cal_r2 if deg % 36 == 0 else cal_r1 + (cal_r2 - cal_r1) * 0.55
             p.drawLine(
                 QPointF(acx + cal_r1 * math.cos(rad), acy + cal_r1 * math.sin(rad)),
                 QPointF(acx + r_outer * math.cos(rad), acy + r_outer * math.sin(rad)),
             )
 
-        # 5. Volumetric plasma core (subtly tracks cursor when hovered)
-        drift = ar * 0.12 * hover
-        pcx = acx + self._arc_cursor_dx * drift
-        pcy = acy + self._arc_cursor_dy * drift
-        core_r = ar * (0.54 + amp * 0.08 + surge * 0.12) * breath
-        plasma = QRadialGradient(pcx, pcy, max(1.0, core_r))
-        plasma.setColorAt(0.0, QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(235 * min(1.1, energy + 0.35)))))
-        plasma.setColorAt(0.38, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(215 * min(1.1, energy + 0.2)))))
-        plasma.setColorAt(0.78, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(95 * energy))))
+        # 6. Intense volumetric plasma core
+        core_r = ar * (0.56 + amp * 0.09 + surge * 0.14) * breath
+        plasma = QRadialGradient(acx, acy, max(1.0, core_r))
+        plasma.setColorAt(0.0, QColor(hot_col.red(), hot_col.green(), hot_col.blue(), 252))
+        plasma.setColorAt(0.30, QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(230 * min(1.15, energy + 0.25)))))
+        plasma.setColorAt(0.58, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(210 * min(1.15, energy + 0.15)))))
+        plasma.setColorAt(0.86, QColor(core_col.red(), core_col.green(), core_col.blue(), min(255, int(90 * energy))))
         plasma.setColorAt(1.0, QColor(core_col.red(), core_col.green(), core_col.blue(), 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(plasma))
-        p.drawEllipse(QPointF(pcx, pcy), core_r, core_r)
+        p.drawEllipse(QPointF(acx, acy), core_r, core_r)
 
-        # 6. Rotating 6-blade inner turbine / aperture ring
+        # 7. Rotating 6-blade inner mechanical turbine / aperture ring
         turb_r = ar * 0.49
         turb_rect = QRectF(acx - turb_r, acy - turb_r, turb_r * 2, turb_r * 2)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(165 * min(1.2, energy)))), 1.8))
+        p.setPen(QPen(QColor(18, 24, 32, 210), 3.0))
+        p.drawEllipse(QPointF(acx, acy), turb_r, turb_r)
+        p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(195 * min(1.2, energy)))), 1.8))
         for k in range(6):
             ang = (self._arc_spin + k * 60.0) % 360.0
-            p.drawArc(turb_rect, int(ang * 16), int(34 * 16))
+            p.drawArc(turb_rect, int(ang * 16), int(36 * 16))
 
-        # 7. Inner Mark-style triangular core frame
-        tri_r = ar * 0.27
-        tri_rot = -self._arc_spin * 0.25
+        # 8. Inner Mark-style triangular emitter core
+        tri_r = ar * 0.28
+        tri_rot = -self._arc_spin * 0.22
         tri_path = QPainterPath()
         for k in range(3):
             rad = math.radians(tri_rot + k * 120.0 - 90.0)
-            pt = QPointF(pcx + tri_r * math.cos(rad), pcy + tri_r * math.sin(rad))
+            pt = QPointF(acx + tri_r * math.cos(rad), acy + tri_r * math.sin(rad))
             if k == 0:
                 tri_path.moveTo(pt)
             else:
                 tri_path.lineTo(pt)
         tri_path.closeSubpath()
-        p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(185 * min(1.2, energy)))), 1.4))
-        p.setBrush(QBrush(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(45 * energy)))))
+        p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(225 * min(1.2, energy)))), 1.6))
+        p.setBrush(QBrush(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), min(255, int(90 * min(1.2, energy))))))
         p.drawPath(tri_path)
 
-        # 8. Live electric plasma micro-arcs
+        # 9. Live electric plasma micro-arcs
         if not muted and self._arc_arcs:
             p.setBrush(Qt.BrushStyle.NoBrush)
             for a0, span, r_frac in self._arc_arcs:
                 rr = ar * r_frac
-                arc_rect = QRectF(pcx - rr, pcy - rr, rr * 2, rr * 2)
-                p.setPen(QPen(QColor(acc_col.red(), acc_col.green(), acc_col.blue(), min(255, int(170 * min(1.3, energy)))), 1.2))
+                arc_rect = QRectF(acx - rr, acy - rr, rr * 2, rr * 2)
+                p.setPen(QPen(QColor(acc_col.red(), acc_col.green(), acc_col.blue(), min(255, int(195 * min(1.3, energy)))), 1.3))
                 p.drawArc(arc_rect, int((a0 + self._arc_spin * 1.4) * 16), int(span * 16))
 
-        # 9. Hover targeting brackets & click shockwaves
-        if hover > 0.03:
-            br = ar * (1.28 + (1.0 - hover) * 0.14)
-            p.setPen(QPen(QColor(core_col.red(), core_col.green(), core_col.blue(), int(200 * hover)), 1.6))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            b_rect = QRectF(acx - br, acy - br, br * 2, br * 2)
-            for q_ang in (32, 122, 212, 302):
-                p.drawArc(b_rect, int(q_ang * 16), int(26 * 16))
+        # 10. Subtle sapphire glass lens specular reflection (upper-left arc)
+        glass_r = ar * 0.86
+        glass_rect = QRectF(acx - glass_r, acy - glass_r, glass_r * 2, glass_r * 2)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 58), max(1.2, ar * 0.045), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(glass_rect, 118 * 16, 48 * 16)
 
+        # 11. Click shockwaves
         for sw in self._arc_shockwaves:
-            sw_r = ar * (0.6 + sw * 2.8)
-            sw_a = max(0, min(255, int(230 * (1.0 - sw))))
-            p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), sw_a), 2.2 * (1.0 - sw * 0.6)))
+            sw_r = ar * (0.6 + sw * 2.9)
+            sw_a = max(0, min(255, int(235 * (1.0 - sw))))
+            p.setPen(QPen(QColor(hot_col.red(), hot_col.green(), hot_col.blue(), sw_a), 2.4 * (1.0 - sw * 0.6)))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(QPointF(acx, acy), sw_r, sw_r)
 
     def _draw_standard_armor(self, p: QPainter, cx: float, cy: float, fw: float) -> float:
-        """Draw the theme-matched Iron Man wireframe and live Arc Reactor. Returns bottom Y."""
-        amp = self._amp_disp
-        armor_h = fw * 0.66 * (1.0 + amp * 0.018)
+        """Draw the static theme-matched Iron Man wireframe and live Arc Reactor. Returns bottom Y."""
+        armor_h = fw * 0.66
         armor_w = armor_h * (294.0 / 262.0)
         left = cx - armor_w * 0.5
         top = cy - armor_h * 0.52
@@ -2129,7 +3040,7 @@ class HudCanvas(QWidget):
 
         arc_cx = left + armor_w * 0.4955
         arc_cy = top + armor_h * 0.8286
-        arc_r = armor_h * 0.128
+        arc_r = armor_h * 0.148
         self._arc_geom = (arc_cx, arc_cy, arc_r)
         self._draw_arc_reactor(p, arc_cx, arc_cy, arc_r)
         return top + armor_h
@@ -2142,27 +3053,51 @@ class HudCanvas(QWidget):
         pm.fill(qcol(C.BG))
         bp = QPainter(pm)
         bp.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # grid dots
-        bp.setPen(QPen(qcol(C.PRI_GHO), 1))
+        # Very faint technical micro-grid (Image 1 background)
+        bp.setPen(QPen(qcol(C.PRI_GHO, 70), 0.75))
+        for x in range(0, W, 48):
+            bp.drawLine(x, 0, x, H)
+        for y in range(0, H, 48):
+            bp.drawLine(0, y, W, y)
+        bp.setPen(QPen(qcol(C.PRI_GHO, 175), 1.0))
         for x in range(0, W, 48):
             for y in range(0, H, 48):
                 bp.drawPoint(x, y)
-        # tick marks
-        cx, cy = W / 2, H / 2
+
+        # Faint radial sector bearing lines from the center
+        cx, cy = W / 2.0, H / 2.0
         fw = min(W, H)
-        t_out, t_in = fw * 0.497, fw * 0.474
-        bp.setPen(QPen(qcol(C.PRI, 140), 1))
-        for deg in range(0, 360, 10):
+        r_in, r_out = fw * 0.25, max(W, H) * 0.56
+        bp.setPen(QPen(qcol(C.PRI, 22), 0.9))
+        for deg in (0, 35, 90, 145, 180, 215, 270, 325):
             rad = math.radians(deg)
-            inn = t_in if deg % 30 == 0 else t_in + 6
             bp.drawLine(
-                QPointF(cx + t_out * math.cos(rad), cy - t_out * math.sin(rad)),
-                QPointF(cx + inn  * math.cos(rad), cy - inn  * math.sin(rad)),
+                QPointF(cx + r_in * math.cos(rad), cy + r_in * math.sin(rad)),
+                QPointF(cx + r_out * math.cos(rad), cy + r_out * math.sin(rad)),
             )
         bp.end()
         self._bg_cache = pm
         self._bg_cache_key = key
         return pm
+
+    def reactor_geometry(self) -> tuple[float, float, float]:
+        """Return (cx, cy, core_radius) in HudCanvas coordinates."""
+        W, H = float(self.width()), float(self.height())
+        cx, cy = W / 2.0, H / 2.0
+        fw = min(W, H)
+        R = max(56.0, fw * REACTOR_RADIUS_FRAC)
+        max_r = max(56.0, min(W, H) * 0.345)
+        return cx, cy, min(R, max_r)
+
+    def _sync_button_ring_geom(self) -> None:
+        ring = getattr(self, "_button_ring", None)
+        if ring is not None:
+            cx, cy, R = self.reactor_geometry()
+            ring.update_ring_geometry(cx, cy, R, self.rect())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_button_ring_geom()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -2171,76 +3106,43 @@ class HudCanvas(QWidget):
         W, H = self.width(), self.height()
         p.drawPixmap(0, 0, self._ensure_bg_cache(W, H))
 
-        cx, cy = W / 2, H / 2
+        cx, cy, R = self.reactor_geometry()
         fw = min(W, H)
 
-        r_face = fw * 0.31
-
-        # halo glow
-        for i in range(10):
-            r   = r_face * (1.8 - i * 0.08)
-            frc = 1.0 - i / 10
-            a   = max(0, min(255, int(self._halo * 0.085 * frc)))
-            col = qcol(C.MUTED_C if self.muted else C.PRI, a)
-            p.setPen(QPen(col, 1.5)); p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
-
-        # pulse rings
+        # Subtle sonar pulse rings radiating from the reactor
         for pr in self._pulses:
-            a   = max(0, int(230 * (1.0 - pr / (fw * 0.74))))
+            a = max(0, int(115 * (1.0 - pr / max(1.0, fw * 0.74))))
             col = qcol(C.MUTED_C if self.muted else C.PRI, a)
-            p.setPen(QPen(col, 1.5)); p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QRectF(cx - pr, cy - pr, pr * 2, pr * 2))
+            p.setPen(QPen(col, 1.1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QRectF(cx - pr, cy - pr, pr * 2.0, pr * 2.0))
 
-        # spinning arc rings
-        for idx, (r_frac, w_r, arc_l, gap) in enumerate(
-            [(0.48, 3, 115, 78), (0.40, 2, 78, 55), (0.32, 1, 56, 40)]
-        ):
-            ring_r = fw * r_frac
-            base   = self._rings[idx]
-            a_val  = max(0, min(255, int(self._halo * (1.0 - idx * 0.18))))
-            col    = qcol(C.MUTED_C if self.muted else C.PRI, a_val)
-            p.setPen(QPen(col, w_r)); p.setBrush(Qt.BrushStyle.NoBrush)
-            angle = base
-            rect  = QRectF(cx - ring_r, cy - ring_r, ring_r * 2, ring_r * 2)
-            while angle < base + 360:
-                p.drawArc(rect, int(angle * 16), int(arc_l * 16))
-                angle += arc_l + gap
+        # Central Arc-Reactor Core (Image 1 FLIGHT hub)
+        self._arc_geom = (cx, cy, R * 0.37)
+        self._reactor_core.paint_into(p, cx, cy, R, hud=self)
 
-        # scanners
-        sr = fw * 0.50
-        sa = min(255, int(self._halo * 1.5))
-        ex = 75 if self.speaking else 44
-        p.setPen(QPen(qcol(C.MUTED_C if self.muted else C.PRI, sa), 2.5))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        srect = QRectF(cx - sr, cy - sr, sr * 2, sr * 2)
-        p.drawArc(srect, int(self._scan * 16), int(ex * 16))
-        p.setPen(QPen(qcol(C.MUTED_C if self.muted else C.ACC, sa // 2), 1.5))
-        p.drawArc(srect, int(self._scan2 * 16), int(ex * 16))
-
-        # crosshair
-        ch_r, gap_h = fw * 0.51, fw * 0.16
-        p.setPen(QPen(qcol(C.MUTED_C if self.muted else C.PRI, int(self._halo * 0.5)), 1))
-        p.drawLine(QPointF(cx - ch_r, cy), QPointF(cx - gap_h, cy))
-        p.drawLine(QPointF(cx + gap_h, cy), QPointF(cx + ch_r, cy))
-        p.drawLine(QPointF(cx, cy - ch_r), QPointF(cx, cy - gap_h))
-        p.drawLine(QPointF(cx, cy + gap_h), QPointF(cx, cy + ch_r))
-
-        # standard view: theme-matched armor wireframe + live interactive Arc Reactor
-        armor_bottom = self._draw_standard_armor(p, cx, cy, fw)
-
-        # particles
+        # Particles
         p_col = C.MUTED_C if self.muted else C.PRI
         for pt in self._particles:
             a = max(0, min(255, int(pt[4] * 255)))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QBrush(qcol(p_col, a)))
-            p.drawEllipse(QPointF(pt[0], pt[1]), 2.5, 2.5)
+            p.drawEllipse(QPointF(pt[0], pt[1]), 2.2, 2.2)
 
-        p.setPen(QPen(col, 1))
-        p.setFont(self._name_font)
-        name_y = min(H - 26.0, armor_bottom + 6.0) if armor_bottom > 0 else cy
-        p.drawText(QRectF(0, name_y, W, 26), Qt.AlignmentFlag.AlignCenter, self._assistant_name)
+        # Draw leader ticks from reactor outer rim toward button ring
+        ring = getattr(self, "_button_ring", None)
+        if ring is not None and ring.isVisible():
+            r0 = R * 1.01
+            r1 = R * (REACTOR_BUTTON_RING_SCALE - 0.13)
+            if r1 > r0:
+                p.setPen(QPen(qcol(C.MUTED_C if self.muted else C.PRI, 85), 1.0))
+                for _k, _lbl, _tip, deg in ReactorButtonRing._ITEMS:
+                    rad = math.radians(deg)
+                    p.drawLine(
+                        QPointF(cx + r0 * math.cos(rad), cy + r0 * math.sin(rad)),
+                        QPointF(cx + r1 * math.cos(rad), cy + r1 * math.sin(rad)),
+                    )
+        p.end()
 
 class HudButton(QPushButton):
     """Chamfered outline button in the HUD style. Draws its own frame and
@@ -2331,12 +3233,20 @@ class TitleBar(QWidget):
         p.drawLine(QPointF(46, y1), QPointF(60, y2))
         p.drawLine(QPointF(W - 60, y2), QPointF(W - 46, y1))
         p.drawLine(QPointF(W - 46, y1), QPointF(W - 2, y1))
+        # Subtle Image-1 technical tick details
+        p.setPen(QPen(qcol(C.PRI, 130), 1.0))
+        for x in (10.0, 18.0, 26.0, 34.0):
+            p.drawLine(QPointF(x, y1 - 3.0), QPointF(x, y1))
+            p.drawLine(QPointF(W - x, y1 - 3.0), QPointF(W - x, y1))
+        p.drawLine(QPointF(60.0, y2), QPointF(72.0, y2))
+        p.drawLine(QPointF(W - 72.0, y2), QPointF(W - 60.0, y2))
         p.end()
 
 
+@_motion_overlay
 class StatsBox(QWidget):
-    """HUD-style system stats box: chamfered orange frame with
-    CPU / RAM / GPU / NET rows. Painted with live palette colours (C.PRI)
+    """HUD-style system stats box: chamfered frame with
+    CPU / RAM / GPU / NET rows and close button. Painted with live palette colours (C.PRI)
     so accent re-theming keeps working."""
 
     _ROWS = ("CPU", "RAM", "GPU", "NET")
@@ -2344,8 +3254,21 @@ class StatsBox(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._vals = {k: "--" for k in self._ROWS}
-        self.setFixedSize(190, 150)
+        self.on_close = None
+        self.setFixedSize(196, 156)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._close_btn = QPushButton("✕", self)
+        _style_angular_close_btn(self._close_btn, "Hide System Stats")
+        self._close_btn.setFixedSize(15, 15)
+        self._close_btn.move(self.width() - 24, 9)
+        self._close_btn.clicked.connect(self._close_clicked)
+
+    def _close_clicked(self) -> None:
+        if callable(self.on_close):
+            self.on_close()
+        else:
+            self.hide()
 
     def set_values(self, cpu: str, ram: str, gpu: str, net: str):
         new_vals = {"CPU": cpu, "RAM": ram, "GPU": gpu, "NET": net}
@@ -2360,40 +3283,23 @@ class StatsBox(QWidget):
         W, H = self.width(), self.height()
         col = qcol(C.PRI)
 
-        # chamfered frame
-        m, c = 4.0, 12.0
-        frame = QPainterPath()
-        frame.moveTo(m + c, m)
-        frame.lineTo(W - m - c, m)
-        frame.lineTo(W - m, m + c)
-        frame.lineTo(W - m, H - m - c)
-        frame.lineTo(W - m - c, H - m)
-        frame.lineTo(m + c, H - m)
-        frame.lineTo(m, H - m - c)
-        frame.lineTo(m, m + c)
-        frame.closeSubpath()
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(col, 2.2))
-        p.drawPath(frame)
+        _paint_hud_frame(p, QRectF(2, 2, W - 4, H - 4), cut=11.0, header_h=24.0, ticks=True, fan_side="left")
 
-        # small corner notches (inner chamfer accents)
-        p.setPen(QPen(col, 1.6))
-        n = 5.0
-        for (cx, cy, dx, dy) in ((m + c, m, -1, 1), (W - m - c, m, 1, 1),
-                                 (W - m - c, H - m, 1, -1), (m + c, H - m, -1, -1)):
-            p.drawLine(QPointF(cx, cy + dy * n), QPointF(cx + dx * n, cy + dy * n))
+        p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        p.setPen(QPen(col, 1))
+        p.drawText(QRectF(18, 5, W - 48, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "SYS // TELEMETRY")
 
         # rows
         font = QFont("Courier New", 10, QFont.Weight.Bold)
         p.setFont(font)
         p.setPen(QPen(col, 1))
-        top, bottom = 24.0, H - 24.0
+        top, bottom = 32.0, H - 14.0
         row_h = (bottom - top) / len(self._ROWS)
         for i, key in enumerate(self._ROWS):
             y = top + i * row_h
-            r_lab = QRectF(22, y, 44, row_h)
-            r_sep = QRectF(68, y, 12, row_h)
-            r_val = QRectF(84, y, W - 84 - 10, row_h)
+            r_lab = QRectF(20, y, 42, row_h)
+            r_sep = QRectF(64, y, 12, row_h)
+            r_val = QRectF(80, y, W - 80 - 12, row_h)
             al = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
             p.drawText(r_lab, al, key)
             p.drawText(r_sep, al, ":")
@@ -2424,7 +3330,7 @@ class MetricBar(QWidget):
 
         p.setBrush(QBrush(qcol(C.PANEL2)))
         p.setPen(QPen(qcol(C.BORDER_A), 1))
-        p.drawRoundedRect(QRectF(1, 1, W - 2, H - 2), 4, 4)
+        p.drawRect(QRectF(1, 1, W - 2, H - 2))
 
         bar_h   = 4
         bar_y   = H - bar_h - 5
@@ -2434,7 +3340,7 @@ class MetricBar(QWidget):
 
         p.setBrush(QBrush(qcol(C.BAR_BG)))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 2, 2)
+        p.drawRect(QRectF(bar_x, bar_y, bar_w, bar_h))
 
         if self._value > 85:
             bar_col = qcol(C.RED)
@@ -2445,7 +3351,7 @@ class MetricBar(QWidget):
 
         if fill_w > 0:
             p.setBrush(QBrush(bar_col))
-            p.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 2, 2)
+            p.drawRect(QRectF(bar_x, bar_y, fill_w, bar_h))
 
         p.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
         p.setPen(QPen(qcol(C.TEXT_DIM), 1))
@@ -2467,7 +3373,7 @@ class LogWidget(QTextEdit):
                 background: {C.PANEL};
                 color: {C.TEXT};
                 border: 1px solid {C.BORDER};
-                border-radius: 4px;
+                border-radius: 0px;
                 padding: 6px;
                 selection-background-color: {C.PRI_GHO};
             }}
@@ -2478,7 +3384,7 @@ class LogWidget(QTextEdit):
             }}
             QScrollBar::handle:vertical {{
                 background: {C.BORDER_B};
-                border-radius: 4px;
+                border-radius: 0px;
                 min-height: 20px;
             }}
         """)
@@ -2487,7 +3393,7 @@ class LogWidget(QTextEdit):
         self._text    = ""
         self._pos     = 0
         self._tag     = "sys"
-        self._ai_name_lc = "aura"   # updated when assistant name changes
+        self._ai_name_lc = "a.u.r.a"
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._sig.connect(self._enqueue)
@@ -2510,7 +3416,7 @@ class LogWidget(QTextEdit):
         tl = self._text.lower()
         _ai_pfx = f"{self._ai_name_lc}:"
         if   tl.startswith("you:"):                              self._tag = "you"
-        elif tl.startswith(_ai_pfx) or tl.startswith("aura:"): self._tag = "ai"
+        elif tl.startswith(_ai_pfx) or tl.startswith("aura:") or tl.startswith("a.u.r.a:"): self._tag = "ai"
         elif tl.startswith("file:"):                             self._tag = "file"
         elif "err" in tl:                                        self._tag = "err"
         else:                                                    self._tag = "sys"
@@ -2668,19 +3574,28 @@ class _DropCanvas(QWidget):
         pad  = 6
         rect = QRectF(pad, pad, W - pad * 2, H - pad * 2)
 
-        bg_col = qcol("#241000" if z._drag_over else ("#180d00" if z._hovering else C.PANEL))
+        bg_col = qcol("#1c0d00" if z._drag_over else ("#120800" if z._hovering else C.PANEL))
+        c = 8.0
+        box_path = QPainterPath()
+        box_path.moveTo(rect.left() + c, rect.top())
+        box_path.lineTo(rect.right(), rect.top())
+        box_path.lineTo(rect.right(), rect.bottom() - c)
+        box_path.lineTo(rect.right() - c, rect.bottom())
+        box_path.lineTo(rect.left(), rect.bottom())
+        box_path.lineTo(rect.left(), rect.top() + c)
+        box_path.closeSubpath()
         p.setBrush(QBrush(bg_col)); p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(rect, 6, 6)
+        p.drawPath(box_path)
 
         if z._current_file:   border_col = qcol(C.GREEN, 200)
         elif z._drag_over:    border_col = qcol(C.PRI, 230)
         elif z._hovering:     border_col = qcol(C.BORDER_B, 200)
         else:                 border_col = qcol(C.BORDER, 160)
 
-        pen = QPen(border_col, 1.5, Qt.PenStyle.DashLine)
+        pen = QPen(border_col, 1.3, Qt.PenStyle.DashLine)
         pen.setDashOffset(z._dash_offset)
         p.setPen(pen); p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(rect, 6, 6)
+        p.drawPath(box_path)
 
         if z._current_file:   self._paint_file(p, W, H)
         elif z._drag_over:    self._paint_drag_over(p, W, H)
@@ -2715,14 +3630,18 @@ class _DropCanvas(QWidget):
     def _paint_file(self, p, W, H):
         path = Path(self._z._current_file)
         cat  = _file_category(path)
-        icon, icon_col = _FILE_ICONS.get(cat, _FILE_ICONS["unknown"])
+        _icon, icon_col = _FILE_ICONS.get(cat, _FILE_ICONS["unknown"])
         size_str = _fmt_size(path.stat().st_size)
         ext_str  = path.suffix.upper().lstrip(".") or "FILE"
 
-        block_x, block_w = 10, 60
-        p.setFont(QFont("Segoe UI Emoji", 22) if _OS == "Windows" else QFont("Arial", 22))
+        block_x, block_w = 12, 54
+        badge_r = QRectF(block_x, (H - 36) / 2, block_w, 36)
+        p.setBrush(QBrush(qcol(icon_col, 24)))
+        p.setPen(QPen(qcol(icon_col, 190), 1.2))
+        p.drawRect(badge_r)
+        p.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         p.setPen(QPen(qcol(icon_col), 1))
-        p.drawText(QRectF(block_x, 0, block_w, H), Qt.AlignmentFlag.AlignCenter, icon)
+        p.drawText(badge_r, Qt.AlignmentFlag.AlignCenter, ext_str[:5])
 
         tx = block_x + block_w + 6
         tw = W - tx - 38
@@ -2766,18 +3685,12 @@ class _CameraPreview(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            _CameraPreview {{
-                background: rgba(0, 6, 10, 242);
-                border: 1px solid {C.PRI};
-                border-radius: 6px;
-            }}
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("_CameraPreview { background: transparent; border: none; }")
         self.setFixedWidth(self._W)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 5, 6, 6)
+        lay.setContentsMargins(9, 7, 9, 8)
         lay.setSpacing(4)
 
         hdr = QHBoxLayout()
@@ -2787,12 +3700,8 @@ class _CameraPreview(QWidget):
         hdr.addWidget(title)
         hdr.addStretch()
         close_btn = QPushButton("✕")
+        _style_angular_close_btn(close_btn, "Close preview")
         close_btn.setFixedSize(16, 16)
-        close_btn.setFont(QFont("Courier New", 8))
-        close_btn.setStyleSheet(
-            f"color: {C.TEXT_DIM}; background: transparent; border: none;"
-        )
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self.hide)
         hdr.addWidget(close_btn)
         lay.addLayout(hdr)
@@ -2807,6 +3716,12 @@ class _CameraPreview(QWidget):
         self._timer.timeout.connect(self.hide)
 
         self.hide()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_hud_frame(p, QRectF(self.rect()), cut=9.0, header_h=24.0)
+        p.end()
 
     def show_frame(self, img_bytes: bytes) -> None:
         px = QPixmap()
@@ -2878,25 +3793,19 @@ class _RoomWatchBox(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("RoomWatchBox")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            QWidget#RoomWatchBox {{
-                background: {C.DARK};
-                border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
-            }}
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("QWidget#RoomWatchBox { background: transparent; border: none; }")
         self.setFixedWidth(self._W)
         self.user_moved = False      # True once the user has dragged it somewhere
         self.on_close = None         # callable set by MainWindow
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setContentsMargins(9, 7, 9, 9)
         lay.setSpacing(5)
 
         hdr_w = _DragHeader(self)
         hdr = QHBoxLayout(hdr_w)
-        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setContentsMargins(0, 0, 0, 2)
         hdr.setSpacing(6)
 
         dot = QLabel("◈")
@@ -2918,16 +3827,8 @@ class _RoomWatchBox(QWidget):
         hdr.addWidget(live)
 
         close_btn = QPushButton("✕")
+        _style_angular_close_btn(close_btn, "Close room watch  [F8 to reopen]")
         close_btn.setFixedSize(16, 16)
-        close_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setToolTip("Close room watch  [F8 to reopen]")
-        close_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {C.TEXT_DIM}; border: none;
-            }}
-            QPushButton:hover {{ color: {C.MUTED_C}; }}
-        """)
         close_btn.clicked.connect(self._close_clicked)
         hdr.addWidget(close_btn)
         lay.addWidget(hdr_w)
@@ -2938,11 +3839,17 @@ class _RoomWatchBox(QWidget):
         self._img.setFixedSize(self._IMG_W, 150)
         self._img.setStyleSheet(
             f"background: #000000; color: {C.TEXT_DIM};"
-            f" border: 1px solid {C.BORDER}; border-radius: 3px;"
+            f" border: 1px solid {C.BORDER}; border-radius: 0px;"
         )
         lay.addWidget(self._img)
         self.adjustSize()
         self.hide()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_hud_frame(p, QRectF(self.rect()), cut=10.0, header_h=26.0, fan_side="right")
+        p.end()
 
     def _close_clicked(self) -> None:
         cb = self.on_close
@@ -3013,7 +3920,7 @@ class FaceLockOverlay(QWidget):
         self._preview.setFixedSize(320, 240)
         self._preview.setStyleSheet(
             f"background: #000000; color: {C.TEXT_DIM};"
-            f" border: 1px solid {C.BORDER_B}; border-radius: 6px;"
+            f" border: 1px solid {C.BORDER_B}; border-radius: 0px;"
         )
         outer.addWidget(self._preview, 0, _c)
 
@@ -3021,8 +3928,8 @@ class FaceLockOverlay(QWidget):
         self._bar.setFixedSize(320, 8)
         self._bar.setTextVisible(False)
         self._bar.setStyleSheet(f"""
-            QProgressBar {{ background: {C.PANEL}; border: 1px solid {C.BORDER}; border-radius: 3px; }}
-            QProgressBar::chunk {{ background: {C.PRI}; border-radius: 2px; }}
+            QProgressBar {{ background: {C.PANEL}; border: 1px solid {C.BORDER}; border-radius: 0px; }}
+            QProgressBar::chunk {{ background: {C.PRI}; border-radius: 0px; }}
         """)
         self._bar.hide()
         outer.addWidget(self._bar, 0, _c)
@@ -3035,7 +3942,7 @@ class FaceLockOverlay(QWidget):
         self._btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 0 12px;
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0 12px;
             }}
             QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B}; }}
         """)
@@ -3118,9 +4025,9 @@ class SetupOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             SetupOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: rgba(4, 4, 4, 246);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
 
@@ -3178,7 +4085,7 @@ class SetupOverlay(QWidget):
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                border: 1px solid {C.BORDER}; border-radius: 0px;
                 font: bold 18px "Courier New"; }}
             QPushButton:hover {{ color: {C.RED}; border-color: {C.RED}; }}
         """)
@@ -3223,7 +4130,7 @@ class SetupOverlay(QWidget):
             box.setFixedHeight(29)
             box.setStyleSheet(f"""
                 QComboBox {{ background: {C.PANEL2}; color: {C.TEXT};
-                    border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 7px; }}
+                    border: 1px solid {C.BORDER}; border-radius: 0px; padding: 3px 7px; }}
                 QComboBox QAbstractItemView {{ background: {C.PANEL};
                     color: {C.TEXT}; selection-background-color: {C.PRI_GHO}; }}
             """)
@@ -3244,7 +4151,7 @@ class SetupOverlay(QWidget):
                         QPushButton {{ background: {C.PRI if selected else C.PANEL2};
                             color: {C.BG if selected else C.TEXT_DIM};
                             border: 1px solid {C.PRI if selected else C.BORDER};
-                            border-radius: 3px; padding: 4px 6px; font-weight: bold; }}
+                            border-radius: 0px; padding: 4px 6px; font-weight: bold; }}
                         QPushButton:hover {{ border-color: {C.PRI}; color: {C.TEXT}; }}
                     """)
 
@@ -3281,7 +4188,7 @@ class SetupOverlay(QWidget):
         self._key_input.setFixedHeight(30)
         self._key_input.setStyleSheet(f"""
             QLineEdit {{ background: {C.PANEL2}; color: {C.TEXT};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 4px 8px; }}
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
         """)
         form_layout.addWidget(self._key_input)
@@ -3312,7 +4219,7 @@ class SetupOverlay(QWidget):
         self._deep_daily_budget.setFixedHeight(27)
         self._deep_daily_budget.setStyleSheet(
             f"QSpinBox {{ background: {C.PANEL2}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 6px; }}"
+            f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 3px 6px; }}"
         )
         form_layout.addWidget(self._deep_daily_budget)
 
@@ -3377,7 +4284,7 @@ class SetupOverlay(QWidget):
         self._refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh.setStyleSheet(f"""
             QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 8px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 2px 8px; }}
             QPushButton:hover {{ border-color: {C.PRI}; }}
         """)
         provider_row.addWidget(self._refresh)
@@ -3452,7 +4359,7 @@ class SetupOverlay(QWidget):
         )
         self._refresh_tts_voices_btn.setStyleSheet(f"""
             QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 8px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 2px 8px; }}
             QPushButton:hover {{ border-color: {C.PRI}; }}
         """)
         self._refresh_tts_voices_btn.clicked.connect(self._refresh_tts_voices)
@@ -3463,7 +4370,7 @@ class SetupOverlay(QWidget):
         self._test_voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._test_voice_btn.setStyleSheet(f"""
             QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 8px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 2px 8px; }}
             QPushButton:hover {{ border-color: {C.PRI}; }}
         """)
         self._test_voice_btn.clicked.connect(self._test_voice)
@@ -3546,7 +4453,7 @@ class SetupOverlay(QWidget):
         self._init_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+                border: 1px solid {C.PRI_DIM}; border-radius: 0px;
             }}
             QPushButton:hover {{
                 background: {C.PRI_GHO}; border: 1px solid {C.PRI};
@@ -3576,7 +4483,7 @@ class SetupOverlay(QWidget):
             ("tts", "VOICE SYNTHESIS  (TTS)"),
         ):
             frame = QFrame()
-            frame.setStyleSheet(f"QFrame {{ background: {C.PANEL2}; border: 1px solid {C.BORDER}; border-radius: 3px; }}")
+            frame.setStyleSheet(f"QFrame {{ background: {C.PANEL2}; border: 1px solid {C.BORDER}; border-radius: 0px; }}")
             row = QVBoxLayout(frame)
             row.setContentsMargins(10, 8, 10, 8)
             heading = QHBoxLayout()
@@ -3616,14 +4523,14 @@ class SetupOverlay(QWidget):
                 btn.setStyleSheet(f"""
                     QPushButton {{
                         background: {fg}; color: {bg};
-                        border: none; border-radius: 3px; font-weight: bold;
+                        border: none; border-radius: 0px; font-weight: bold;
                     }}
                 """)
             else:
                 btn.setStyleSheet(f"""
                     QPushButton {{
                         background: {C.PANEL2}; color: {C.TEXT_DIM};
-                        border: 1px solid {C.BORDER}; border-radius: 3px;
+                        border: 1px solid {C.BORDER}; border-radius: 0px;
                     }}
                     QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
                 """)
@@ -4244,10 +5151,9 @@ def _cu_rgba(hex_str: str, a: int) -> str:
 
 
 def _cu_font(size: float = 9.5, bold: bool = False, spacing: float = 0.0) -> QFont:
-    """Modern UI font stack (falls back gracefully on every OS)."""
+    """Technical condensed/monospaced HUD font stack (uses existing fonts in file)."""
     f = QFont()
-    f.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Inter", "SF Pro Text",
-                   "Helvetica Neue", "Roboto", "Arial"])
+    f.setFamilies(["Consolas", "Courier New"])
     f.setPointSizeF(size)
     f.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
     if spacing:
@@ -4256,15 +5162,15 @@ def _cu_font(size: float = 9.5, bold: bool = False, spacing: float = 0.0) -> QFo
 
 
 class _CuSwitch(QCheckBox):
-    """iOS-style toggle: label on the left, animated switch on the right.
+    """HUD toggle: mono label on the left, square-cornered switch on the right.
     Drop-in QCheckBox (isChecked / setChecked / toggled / setEnabled all work)."""
 
     def __init__(self, text: str = "", parent=None):
         super().__init__(text, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(32)
+        self.setFixedHeight(28)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFont(_cu_font(10))
+        self.setFont(QFont("Courier New", 9))
         self._t = 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(140)
@@ -4293,52 +5199,59 @@ class _CuSwitch(QCheckBox):
             self._t = 1.0 if on else 0.0
 
     def sizeHint(self):                                    # noqa: N802
-        return QSize(220, 32)
+        return QSize(220, 28)
 
     def hitButton(self, pos):                              # noqa: N802
         return self.rect().contains(pos)
+
+    @staticmethod
+    def _mix(a: QColor, b: QColor, t: float) -> QColor:
+        return QColor(
+            int(a.red()   + (b.red()   - a.red())   * t),
+            int(a.green() + (b.green() - a.green()) * t),
+            int(a.blue()  + (b.blue()  - a.blue())  * t),
+            int(a.alpha() + (b.alpha() - a.alpha()) * t),
+        )
 
     def paintEvent(self, _):                               # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         en = self.isEnabled()
         w, h = self.width(), self.height()
+        t = self._t
 
         p.setPen(qcol(C.TEXT if en else C.TEXT_DIM))
         p.setFont(self.font())
-        p.drawText(QRectF(0, 0, w - 54, h),
+        p.drawText(QRectF(0, 0, w - 52, h),
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                    self.text())
 
-        tw, th = 38.0, 22.0
+        tw, th = 36.0, 16.0
         track = QRectF(w - tw - 2, (h - th) / 2, tw, th)
-        off_c, on_c = QColor(C.TEXT_DIM), QColor(C.PRI)
-        off_c.setAlpha(70)
-        t = self._t
-        mix = QColor(
-            int(off_c.red()   + (on_c.red()   - off_c.red())   * t),
-            int(off_c.green() + (on_c.green() - off_c.green()) * t),
-            int(off_c.blue()  + (on_c.blue()  - off_c.blue())  * t),
-            int(off_c.alpha() + (255 - off_c.alpha()) * t),
-        )
+        pri = QColor(C.PRI)
+        edge = self._mix(QColor(C.BORDER_A), pri, t)
+        fill = self._mix(QColor(0, 0, 0, 150),
+                         QColor(pri.red(), pri.green(), pri.blue(), 70), t)
         if not en:
-            mix.setAlpha(int(mix.alpha() * 0.45))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(mix)
-        p.drawRoundedRect(track, th / 2, th / 2)
+            edge.setAlpha(int(edge.alpha() * 0.45))
+            fill.setAlpha(int(fill.alpha() * 0.45))
+        p.setBrush(fill)
+        p.setPen(QPen(edge, 1.0))
+        p.drawRect(track)
 
-        d = th - 6
-        x = track.x() + 3 + (tw - th) * t
-        knob = QColor("#ffffff") if t > 0.5 else QColor(C.TEXT_MED)
+        d = 10.0
+        x = track.x() + 3 + (tw - 6 - d) * t
+        knob = self._mix(QColor(C.TEXT_DIM), pri, t)
         if not en:
-            knob.setAlpha(120)
+            knob.setAlpha(110)
+        p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(knob)
-        p.drawEllipse(QRectF(x, track.y() + 3, d, d))
+        p.drawRect(QRectF(x, track.y() + 3, d, d))
 
         if self.hasFocus():
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(qcol(C.PRI, 150), 1))
-            p.drawRoundedRect(track.adjusted(-2, -2, 2, 2), th / 2 + 2, th / 2 + 2)
+            p.drawRect(track.adjusted(-2, -2, 2, 2))
 
 
 class _CuWheelGuard(QObject):
@@ -4356,53 +5269,147 @@ class _CuWheelGuard(QObject):
         return False
 
 
+def _cu_qss() -> str:
+    """Scoped HUD style sheet — same language as the Neural Map panel."""
+    pri, dim = C.PRI, C.BORDER_A
+    mono = '"Courier New"'
+    return f"""
+#cuRoot QWidget {{ background: transparent; }}
+#cuRoot QLabel {{ background: transparent; border: 0; color: {C.TEXT_MED};
+    font-family: {mono}; font-size: 9pt; }}
+#cuRoot QLabel#cuTitle {{ color: {pri}; font-size: 11pt; font-weight: bold; }}
+#cuRoot QLabel#cuDot {{ background: {pri}; border-radius: 0px; }}
+#cuRoot QLabel#cuBar {{ background: {pri}; border-radius: 0px; }}
+#cuRoot QLabel#cuSection {{ color: {C.TEXT_MED}; font-size: 8pt; font-weight: bold; }}
+#cuRoot QLabel#cuHint {{ color: {C.TEXT_DIM}; font-size: 8pt; }}
+#cuRoot QLabel#cuField {{ color: {C.TEXT_MED}; font-size: 8pt; }}
+#cuRoot QLabel#cuRowLabel {{ color: {C.TEXT}; }}
+#cuRoot QLabel#cuValue {{ color: {pri}; font-weight: bold; }}
+#cuRoot QLabel#cuStats {{ color: {C.TEXT_DIM}; font-size: 8pt;
+    background: {_cu_rgba('#000000', 130)}; border: 1px solid {C.BORDER};
+    border-radius: 0px; padding: 4px 6px; }}
+#cuRoot QFrame#cuSep {{ background: {_cu_rgba(pri, 34)}; border: 0; }}
+
+#cuRoot QPushButton {{ font-family: {mono}; font-size: 8pt; font-weight: bold;
+    color: {pri}; background: {_cu_rgba(pri, 16)}; border: 1px solid {dim};
+    border-radius: 0px; padding: 6px 10px; }}
+#cuRoot QPushButton:hover {{ background: {_cu_rgba(pri, 46)}; border-color: {pri}; color: {C.WHITE}; }}
+#cuRoot QPushButton:pressed {{ background: {_cu_rgba(pri, 80)}; }}
+#cuRoot QPushButton:checked {{ background: {_cu_rgba(pri, 50)}; border: 1px solid {pri}; color: {pri}; }}
+#cuRoot QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER};
+    background: transparent; }}
+#cuRoot QPushButton#cuPrimary {{ color: #040404; background: {pri}; border: 1px solid {pri}; }}
+#cuRoot QPushButton#cuPrimary:hover {{ background: {C.WHITE}; border-color: {C.WHITE}; color: #040404; }}
+#cuRoot QPushButton#cuPrimary:pressed {{ background: {C.TEXT_MED}; }}
+#cuRoot QPushButton#cuClose {{ color: {C.TEXT_DIM}; background: transparent; border: 1px solid {C.BORDER};
+    border-radius: 0px; padding: 0; font-size: 10pt; }}
+#cuRoot QPushButton#cuClose:hover {{ color: {C.MUTED_C}; border-color: {C.MUTED_C}; background: rgba(255,51,85,28); }}
+#cuRoot QPushButton#cuSmall {{ padding: 2px 8px; font-size: 7pt; }}
+#cuRoot QPushButton#cuDanger {{ color: #ff5555; background: {_cu_rgba('#ff5555', 14)};
+    border: 1px solid {_cu_rgba('#ff5555', 90)}; padding: 2px 8px; font-size: 7pt; }}
+#cuRoot QPushButton#cuDanger:hover {{ background: {_cu_rgba('#ff5555', 60)};
+    border-color: #ff5555; color: {C.WHITE}; }}
+
+#cuRoot QLineEdit, #cuRoot QSpinBox {{ background: {_cu_rgba('#000000', 150)}; color: {C.TEXT};
+    border: 1px solid {dim}; border-radius: 0px; padding: 4px 8px;
+    font-family: {mono}; font-size: 9pt;
+    selection-background-color: {pri}; selection-color: #000; }}
+#cuRoot QLineEdit:hover, #cuRoot QSpinBox:hover {{ border: 1px solid {_cu_rgba(pri, 170)}; }}
+#cuRoot QLineEdit:focus, #cuRoot QSpinBox:focus {{ border: 1px solid {pri};
+    background: {_cu_rgba(pri, 14)}; }}
+#cuRoot QSpinBox:disabled {{ color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; }}
+#cuRoot QSpinBox::up-button, #cuRoot QSpinBox::down-button {{ width: 0; border: 0; }}
+
+#cuRoot QSlider::groove:horizontal {{ height: 4px; background: {_cu_rgba(pri, 46)}; border-radius: 0px; }}
+#cuRoot QSlider::sub-page:horizontal {{ background: {pri}; border-radius: 0px; }}
+#cuRoot QSlider::handle:horizontal {{ width: 8px; height: 10px; margin: -4px 0;
+    background: #040404; border: 2px solid {pri}; border-radius: 0px; }}
+#cuRoot QSlider::handle:horizontal:hover {{ background: {pri}; }}
+#cuRoot QSlider::sub-page:horizontal:disabled {{ background: {_cu_rgba(pri, 70)}; }}
+#cuRoot QSlider::handle:horizontal:disabled {{ border: 2px solid {_cu_rgba(pri, 70)};
+    background: #040404; }}
+
+#cuRoot QScrollArea {{ background: transparent; border: 0; }}
+#cuRoot QWidget#cuBody {{ background: transparent; }}
+#cuRoot QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px 0; }}
+#cuRoot QScrollBar::handle:vertical {{ background: {_cu_rgba(pri, 110)}; border-radius: 0px; min-height: 28px; }}
+#cuRoot QScrollBar::handle:vertical:hover {{ background: {pri}; }}
+#cuRoot QScrollBar::add-line:vertical, #cuRoot QScrollBar::sub-line:vertical {{ height: 0; }}
+#cuRoot QScrollBar::add-page:vertical, #cuRoot QScrollBar::sub-page:vertical {{ background: transparent; }}
+"""
+
 
 @_motion_overlay
 class CustomizeOverlay(QWidget):
-    """Floating overlay — change assistant name, user name, UI colour and voice."""
+    """Floating overlay — change user name, UI colour and voice.
+    Styled as a chamfered HUD panel to match the Neural Map controls."""
 
-    saved = pyqtSignal(str, str, str, str, bool)   # assistant_name, user_name, ui_color, voice, local_voice
+    saved = pyqtSignal(str, str, str, bool)   # user_name, ui_color, voice, local_voice
     wake_settings_changed = pyqtSignal()
     configure_local_ai = pyqtSignal()
     open_permissions = pyqtSignal()
     _OW, _OH = 440, 760
+    _CUT = 18
 
-    def __init__(self, assistant_name="AURA", user_name="",
+    # ── chamfered glass frame (painted by hand, like _NmFrame) ───────────────
+    def paintEvent(self, _event):                          # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        c = float(self._CUT)
+        path = QPainterPath()
+        path.moveTo(r.left() + c, r.top())
+        path.lineTo(r.right(), r.top())
+        path.lineTo(r.right(), r.bottom() - c)
+        path.lineTo(r.right() - c, r.bottom())
+        path.lineTo(r.left(), r.bottom())
+        path.lineTo(r.left(), r.top() + c)
+        path.closeSubpath()
+
+        body = QLinearGradient(r.topLeft(), r.bottomLeft())
+        body.setColorAt(0.0, QColor(8, 6, 4, 246))
+        body.setColorAt(1.0, QColor(2, 2, 2, 252))
+        p.fillPath(path, body)
+
+        glow = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 110))
+        gc = QColor(C.PRI); gc.setAlpha(42)
+        ge = QColor(C.PRI); ge.setAlpha(0)
+        glow.setColorAt(0.0, gc)
+        glow.setColorAt(1.0, ge)
+        p.fillPath(path, glow)
+
+        edge = QColor(C.BORDER_A); edge.setAlpha(210)
+        p.setPen(QPen(edge, 1.0))
+        p.drawPath(path)
+
+        pri = QPen(QColor(C.PRI), 2.0)
+        pri.setCapStyle(Qt.PenCapStyle.FlatCap)
+        p.setPen(pri)
+        p.drawLine(QPointF(r.left(), r.top() + c), QPointF(r.left() + c, r.top()))
+        p.drawLine(QPointF(r.right(), r.bottom() - c), QPointF(r.right() - c, r.bottom()))
+        p.drawLine(QPointF(r.left() + c + 10, r.top()), QPointF(r.left() + c + 58, r.top()))
+        p.drawLine(QPointF(r.right() - c - 58, r.bottom()), QPointF(r.right() - c - 10, r.bottom()))
+
+        tick = QColor(C.PRI); tick.setAlpha(150)
+        p.setPen(QPen(tick, 1.0))
+        t = 6.0
+        p.drawLine(QPointF(r.right() - t, r.top()), QPointF(r.right(), r.top()))
+        p.drawLine(QPointF(r.right(), r.top()), QPointF(r.right(), r.top() + t))
+        p.drawLine(QPointF(r.left(), r.bottom() - t), QPointF(r.left(), r.bottom()))
+        p.drawLine(QPointF(r.left(), r.bottom()), QPointF(r.left() + t, r.bottom()))
+        p.end()
+
+    def __init__(self, user_name="",
                  ui_color=DEFAULT_UI_COLOR, voice="", local_voice=False, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        ACC = C.PRI
-        self.setStyleSheet(f"""
-            CustomizeOverlay {{
-                background: rgba(7, 7, 9, 250);
-                border: 1px solid {_cu_rgba(ACC, 90)};
-                border-radius: 14px;
-            }}
-            #cuCard {{
-                background: {_cu_rgba(ACC, 12)};
-                border: 1px solid {_cu_rgba(ACC, 34)};
-                border-radius: 10px;
-            }}
-            #cuSep {{ background: {_cu_rgba(ACC, 40)}; border: none; }}
-            #cuScroll, #cuBody {{ background: transparent; border: none; }}
-            #cuScroll QScrollBar:vertical {{
-                background: transparent; width: 6px; margin: 4px 1px;
-            }}
-            #cuScroll QScrollBar::handle:vertical {{
-                background: {_cu_rgba(ACC, 110)}; border-radius: 3px; min-height: 30px;
-            }}
-            #cuScroll QScrollBar::handle:vertical:hover {{ background: {ACC}; }}
-            #cuScroll QScrollBar::add-line:vertical,
-            #cuScroll QScrollBar::sub-line:vertical {{ height: 0; }}
-            #cuScroll QScrollBar::add-page:vertical,
-            #cuScroll QScrollBar::sub-page:vertical {{ background: transparent; }}
-        """)
+        self.setObjectName("cuRoot")
+        self.setStyleSheet(_cu_qss())
 
         # ── tiny builders ────────────────────────────────────────────────────
-        def _txt(text, size=9.5, bold=False, color=C.TEXT_MED, spacing=0.0, wrap=False):
+        def _txt(text, kind="", wrap=False):
             w = QLabel(text)
-            w.setFont(_cu_font(size, bold, spacing))
-            w.setStyleSheet(f"color: {color}; background: transparent;")
+            if kind:
+                w.setObjectName(kind)
             w.setWordWrap(wrap)
             return w
 
@@ -4413,80 +5420,40 @@ class CustomizeOverlay(QWidget):
             w.setStyleSheet(f"color: {color}; background: transparent;")
             return w
 
-        _input_css = (
-            f"QLineEdit {{ background: {_cu_rgba('#000000', 140)}; color: {C.TEXT}; "
-            f"border: 1px solid {_cu_rgba(ACC, 50)}; border-radius: 8px; "
-            f"padding: 0 12px; selection-background-color: {_cu_rgba(ACC, 120)}; }}"
-            f"QLineEdit:hover {{ border: 1px solid {_cu_rgba(ACC, 110)}; }}"
-            f"QLineEdit:focus {{ border: 1px solid {ACC}; }}"
-        )
-        _ghost_css = (
-            f"QPushButton {{ background: transparent; color: {C.TEXT_MED}; "
-            f"border: 1px solid {_cu_rgba(ACC, 60)}; border-radius: 8px; padding: 0 12px; }}"
-            f"QPushButton:hover {{ background: {_cu_rgba(ACC, 22)}; color: {C.TEXT}; "
-            f"border-color: {ACC}; }}"
-            f"QPushButton:pressed {{ background: {_cu_rgba(ACC, 40)}; }}"
-        )
-        _spin_css = (
-            f"QSpinBox {{ background: {_cu_rgba('#000000', 140)}; color: {C.TEXT}; "
-            f"border: 1px solid {_cu_rgba(ACC, 50)}; border-radius: 6px; padding: 3px 8px; }}"
-            f"QSpinBox:hover {{ border: 1px solid {_cu_rgba(ACC, 110)}; }}"
-            f"QSpinBox:focus {{ border: 1px solid {ACC}; }}"
-            f"QSpinBox:disabled {{ color: {C.TEXT_DIM}; border: 1px solid {_cu_rgba(ACC, 25)}; }}"
-            f"QSpinBox::up-button, QSpinBox::down-button {{ width: 0px; border: none; }}"
-        )
-        _slider_css = (
-            f"QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; "
-            f"background: {_cu_rgba(C.TEXT, 36)}; }}"
-            f"QSlider::sub-page:horizontal {{ background: {ACC}; border-radius: 2px; }}"
-            f"QSlider::handle:horizontal {{ background: #ffffff; width: 12px; height: 12px; "
-            f"margin: -6px 0; border-radius: 8px; border: 2px solid {ACC}; }}"
-            f"QSlider::handle:horizontal:hover {{ background: {ACC}; }}"
-            f"QSlider::sub-page:horizontal:disabled {{ background: {_cu_rgba(ACC, 70)}; }}"
-            f"QSlider::handle:horizontal:disabled {{ background: {_cu_rgba(C.TEXT, 90)}; "
-            f"border: 2px solid {_cu_rgba(ACC, 70)}; }}"
-        )
+        def _mono(w, size=9, bold=False):
+            w.setFont(QFont("Courier New", size, QFont.Weight.Bold if bold else QFont.Weight.Normal))
 
         root = QVBoxLayout(self)
+        c = self._CUT
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # ═════════════════════════ HEADER (pinned) ═════════════════════════
         header = QWidget()
-        header.setStyleSheet("background: transparent;")
-        hl = QHBoxLayout(header)
-        hl.setContentsMargins(22, 18, 16, 14)
-        hl.setSpacing(12)
-        badge = QLabel("⚙")
-        badge.setFixedSize(36, 36)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFont(_cu_font(14))
-        badge.setStyleSheet(
-            f"color: {ACC}; background: {_cu_rgba(ACC, 26)}; "
-            f"border: 1px solid {_cu_rgba(ACC, 70)}; border-radius: 10px;"
-        )
-        hl.addWidget(badge)
-        title_col = QVBoxLayout()
-        title_col.setSpacing(1)
-        title_col.addWidget(_txt("Customise Assistant", 13, True, C.TEXT))
-        title_col.addWidget(_txt("Personalise identity, voice, behaviour and theme", 8.5,
-                                 color=C.TEXT_DIM))
-        hl.addLayout(title_col, 1)
+        hv = QVBoxLayout(header)
+        hv.setContentsMargins(20, 20, 14, 6)
+        hv.setSpacing(8)
+        hl = QHBoxLayout()
+        hl.setSpacing(8)
+        dot = QLabel(); dot.setObjectName("cuDot"); dot.setFixedSize(8, 8)
+        title = QLabel("CUSTOMISE ASSISTANT"); title.setObjectName("cuTitle")
+        tf = QFont("Courier New", 11, QFont.Weight.Bold)
+        tf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 3)
+        title.setFont(tf)
+        hl.addWidget(dot)
+        hl.addWidget(title)
+        hl.addStretch(1)
         close_btn = QPushButton("✕")
-        close_btn.setFixedSize(30, 30)
+        close_btn.setObjectName("cuClose")
+        close_btn.setFixedSize(26, 26)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setToolTip("Close without saving")
-        close_btn.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: none; "
-            f"border-radius: 8px; font-size: 13px; }}"
-            f"QPushButton:hover {{ background: {_cu_rgba(ACC, 30)}; color: {C.TEXT}; }}"
-        )
         close_btn.clicked.connect(self._cancel)
         hl.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
+        hv.addLayout(hl)
+        sub = _txt("Personalise identity, voice, behaviour and theme", "cuStats", wrap=True)
+        hv.addWidget(sub)
         root.addWidget(header)
-
-        sep = QFrame(); sep.setObjectName("cuSep"); sep.setFixedHeight(1)
-        root.addWidget(sep)
 
         # ═════════════════════════ SCROLLING BODY ═════════════════════════
         scroll = QScrollArea()
@@ -4494,35 +5461,55 @@ class CustomizeOverlay(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.viewport().setAutoFillBackground(False)
         body = QWidget(); body.setObjectName("cuBody")
+        body.setAutoFillBackground(False)
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(20, 16, 14, 16)
-        lay.setSpacing(12)
+        lay.setContentsMargins(20, 6, 14, 12)
+        lay.setSpacing(8)
         scroll.setWidget(body)
         root.addWidget(scroll, 1)
         self._scroll = scroll
         guard = _CuWheelGuard(scroll.verticalScrollBar(), self)
         self._wheel_guard = guard
 
+        first_section = [True]
+
         def _section(title, hint=""):
+            if not first_section[0]:
+                lay.addSpacing(6)
+                sep = QFrame(); sep.setObjectName("cuSep"); sep.setFixedHeight(1)
+                lay.addWidget(sep)
+            first_section[0] = False
             card = QFrame(); card.setObjectName("cuCard")
+            card.setStyleSheet("QFrame#cuCard { background: transparent; border: none; }")
             v = QVBoxLayout(card)
-            v.setContentsMargins(16, 14, 16, 14)
+            v.setContentsMargins(0, 6, 0, 2)
             v.setSpacing(8)
-            v.addWidget(_txt(title.upper(), 8, True, ACC, spacing=1.4))
-            if hint:
-                v.addWidget(_txt(hint, 8.5, color=C.TEXT_DIM, wrap=True))
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(7)
+            bar = QLabel(); bar.setObjectName("cuBar"); bar.setFixedSize(3, 11)
+            label = QLabel(title.upper()); label.setObjectName("cuSection")
+            sf = QFont("Courier New", 8, QFont.Weight.Bold)
+            sf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 2)
+            label.setFont(sf)
+            row.addWidget(bar)
+            row.addWidget(label)
+            row.addStretch(1)
+            v.addLayout(row)
             lay.addWidget(card)
+            if hint:
+                v.addWidget(_txt(hint, "cuHint", wrap=True))
             return v
 
         def _field(v, label, widget):
-            v.addWidget(_txt(label, 9, color=C.TEXT_MED))
+            v.addWidget(_txt(label, "cuField"))
             v.addWidget(widget)
 
         def _row(v, label, widget):
             r = QHBoxLayout(); r.setSpacing(10)
-            r.addWidget(_txt(label, 10, color=C.TEXT))
+            r.addWidget(_txt(label, "cuRowLabel"))
             r.addStretch()
             r.addWidget(widget)
             v.addLayout(r)
@@ -4530,14 +5517,13 @@ class CustomizeOverlay(QWidget):
 
         def _slider_block(v, label, slider, value_lbl):
             top = QHBoxLayout()
-            top.addWidget(_txt(label, 10, color=C.TEXT))
+            top.addWidget(_txt(label, "cuRowLabel"))
             top.addStretch()
-            value_lbl.setFont(_cu_font(9.5, True))
-            value_lbl.setStyleSheet(f"color: {ACC}; background: transparent;")
+            value_lbl.setObjectName("cuValue")
             top.addWidget(value_lbl)
             v.addLayout(top)
-            slider.setFixedHeight(22)
-            slider.setStyleSheet(_slider_css)
+            slider.setFixedHeight(18)
+            slider.setCursor(Qt.CursorShape.PointingHandCursor)
             slider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             slider.installEventFilter(guard)
             v.addWidget(slider)
@@ -4545,10 +5531,16 @@ class CustomizeOverlay(QWidget):
         def _line_edit(text, placeholder=""):
             e = QLineEdit(text)
             e.setPlaceholderText(placeholder)
-            e.setFont(_cu_font(10))
-            e.setFixedHeight(36)
-            e.setStyleSheet(_input_css)
+            e.setFixedHeight(34)
             return e
+
+        def _button(text, height=34, name=""):
+            b = QPushButton(text)
+            if name:
+                b.setObjectName(name)
+            b.setFixedHeight(height)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            return b
 
         from memory.config_manager import (
             get_background_assistant_config,
@@ -4558,26 +5550,19 @@ class CustomizeOverlay(QWidget):
 
         # ── 1 · Identity ─────────────────────────────────────────────────────
         v = _section("Identity")
-        self._name_input = _line_edit(assistant_name, "Assistant name")
-        _field(v, "Assistant name", self._name_input)
         self._user_input = _line_edit(user_name, "e.g. Tony")
         _field(v, "Your name", self._user_input)
         v.addWidget(_txt("Leave blank to use the default form of address (sir / efendim).",
-                         8.5, color=C.TEXT_DIM, wrap=True))
+                         "cuHint", wrap=True))
 
-        local_ai_btn = QPushButton("🧠  Local AI / STT / TTS")
-        permissions_btn = QPushButton("🔒  Permissions")
+        local_ai_btn = _button("◈  LOCAL AI / STT / TTS")
+        permissions_btn = _button("▣  PERMISSIONS")
         for b, sig in ((local_ai_btn, self.configure_local_ai),
                        (permissions_btn, self.open_permissions)):
-            b.setFont(_cu_font(9.5, True))
-            b.setFixedHeight(36)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(_ghost_css)
             b.clicked.connect(sig.emit)
         qa = QHBoxLayout(); qa.setSpacing(8)
         qa.addWidget(local_ai_btn, 3)
         qa.addWidget(permissions_btn, 2)
-        v.addSpacing(2)
         v.addLayout(qa)
 
         # ── 1b · Gemini API Key ──────────────────────────────────────────────
@@ -4586,39 +5571,30 @@ class CustomizeOverlay(QWidget):
         self._gemini_key_input = QLineEdit(str(get_gemini_key() or ""))
         self._gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._gemini_key_input.setPlaceholderText("AIzaSy... (Gemini API Key)")
-        self._gemini_key_input.setFont(_cu_font(10))
-        self._gemini_key_input.setFixedHeight(36)
-        self._gemini_key_input.setStyleSheet(_input_css)
+        self._gemini_key_input.setFixedHeight(34)
 
         key_row = QHBoxLayout()
         key_row.setSpacing(6)
         key_row.addWidget(self._gemini_key_input, 1)
 
-        self._show_key_btn = QPushButton("👁")
-        self._show_key_btn.setFixedSize(36, 36)
-        self._show_key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._show_key_btn.setStyleSheet(_ghost_css)
+        self._show_key_btn = _button("◉", 34)
+        self._show_key_btn.setFixedWidth(36)
+        self._show_key_btn.setCheckable(True)
         self._show_key_btn.setToolTip("Show / Hide Key")
-        def _toggle_key_echo():
-            if self._gemini_key_input.echoMode() == QLineEdit.EchoMode.Password:
-                self._gemini_key_input.setEchoMode(QLineEdit.EchoMode.Normal)
-                self._show_key_btn.setStyleSheet(f"background: {C.PRI_GHO}; color: {C.PRI}; border: 1px solid {C.PRI}; border-radius: 3px;")
-            else:
-                self._gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-                self._show_key_btn.setStyleSheet(_ghost_css)
-        self._show_key_btn.clicked.connect(_toggle_key_echo)
+        def _toggle_key_echo(shown):
+            self._gemini_key_input.setEchoMode(
+                QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password)
+        self._show_key_btn.toggled.connect(_toggle_key_echo)
         key_row.addWidget(self._show_key_btn)
 
-        self._test_key_btn = QPushButton("TEST")
-        self._test_key_btn.setFixedHeight(36)
-        self._test_key_btn.setFont(_cu_font(8.5, True))
-        self._test_key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._test_key_btn.setStyleSheet(_ghost_css)
+        self._test_key_btn = _button("TEST", 34)
         self._test_key_lbl = QLabel("")
-        self._test_key_lbl.setFont(_cu_font(8, True))
+        self._test_key_lbl.setObjectName("cuHint")
+        self._test_key_lbl.setVisible(False)
 
         def _test_gemini_key():
             k = self._gemini_key_input.text().strip()
+            self._test_key_lbl.setVisible(True)
             if not k:
                 self._test_key_lbl.setText("Enter a key first")
                 self._test_key_lbl.setStyleSheet(f"color: {C.RED};")
@@ -4714,16 +5690,13 @@ class CustomizeOverlay(QWidget):
         self._background_vad_value.setText(
             f"{self._background_vad_sensitivity.value() * 10}%"
         )
-        v.addSpacing(2)
         _slider_block(v, "Voice sensitivity", self._background_vad_sensitivity,
                       self._background_vad_value)
 
         for spin in (self._background_auto_hide_minutes,
                      *self._background_timing_spins.values()):
             spin.setAlignment(Qt.AlignmentFlag.AlignRight)
-            spin.setFont(_cu_font(9.5))
-            spin.setFixedSize(96, 30)
-            spin.setStyleSheet(_spin_css)
+            spin.setFixedSize(104, 28)
             spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             spin.installEventFilter(guard)
 
@@ -4753,50 +5726,25 @@ class CustomizeOverlay(QWidget):
         v.addWidget(self._presence_allow_critical)
         v.addWidget(self._presence_auto_unlock)
 
+        v.addWidget(_txt("Unlock security", "cuField"))
         unlock_row = QHBoxLayout()
         unlock_row.setSpacing(6)
-        lbl_sec = QLabel("Unlock Security:")
-        lbl_sec.setFont(_cu_font(9.5, True))
-        lbl_sec.setStyleSheet(f"color: {C.TEXT_MED};")
-        unlock_row.addWidget(lbl_sec)
-
         self._presence_auth_type = presence_cfg.get("unlock_auth_type", "hello")
         self._auth_btns: dict[str, QPushButton] = {}
-        for auth_mode, auth_title in [("hello", "Windows Hello"), ("pin", "PIN"), ("password", "Password")]:
-            btn = QPushButton(auth_title)
+        for auth_mode, auth_title in [("hello", "WINDOWS HELLO"), ("pin", "PIN"), ("password", "PASSWORD")]:
+            btn = _button(auth_title, 28)
             btn.setCheckable(True)
             btn.setChecked(self._presence_auth_type == auth_mode)
-            btn.setFixedHeight(28)
-            btn.setFont(_cu_font(8.5, True))
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {C.PANEL}; color: {C.TEXT};
-                    border: 1px solid {C.BORDER}; border-radius: 4px; padding: 2px 8px;
-                }}
-                QPushButton:checked {{
-                    background: {C.PRI_DIM}; color: {C.WHITE};
-                    border: 1px solid {C.PRI};
-                }}
-            """)
             btn.clicked.connect(lambda _=False, m=auth_mode: self._on_auth_type_picked(m))
             self._auth_btns[auth_mode] = btn
-            unlock_row.addWidget(btn)
+            unlock_row.addWidget(btn, 1)
         v.addLayout(unlock_row)
 
         self._presence_credential_input = QLineEdit()
         self._presence_credential_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._presence_credential_input.setPlaceholderText("Enter Desktop PIN or Password")
         self._presence_credential_input.setText(presence_cfg.get("unlock_credential", ""))
-        self._presence_credential_input.setFixedHeight(28)
-        self._presence_credential_input.setFont(_cu_font(9))
-        self._presence_credential_input.setStyleSheet(f"""
-            QLineEdit {{
-                background: {C.PANEL2}; color: {C.WHITE};
-                border: 1px solid {C.BORDER}; border-radius: 4px; padding: 2px 8px;
-            }}
-            QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
-        """)
+        self._presence_credential_input.setFixedHeight(30)
         self._presence_credential_input.setVisible(self._presence_auth_type in ("pin", "password"))
         v.addWidget(self._presence_credential_input)
 
@@ -4816,31 +5764,15 @@ class CustomizeOverlay(QWidget):
 
         cm_row = QHBoxLayout()
         cm_row.setSpacing(6)
-        lbl_cm = QLabel(f"Database: {db_stats.get('display', '')}")
-        lbl_cm.setFont(_cu_font(8.5))
-        lbl_cm.setStyleSheet(f"color: {C.TEXT_DIM};")
+        lbl_cm = _txt(f"Database: {db_stats.get('display', '')}", "cuHint")
         self._cm_stats_lbl = lbl_cm
         cm_row.addWidget(lbl_cm, 1)
 
-        btn_purge_old = QPushButton("Prune >90d")
-        btn_purge_old.setFixedHeight(24)
-        btn_purge_old.setFont(_cu_font(8, True))
-        btn_purge_old.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_purge_old.setStyleSheet(f"""
-            QPushButton {{ background: {C.PANEL}; color: {C.TEXT}; border: 1px solid {C.BORDER}; border-radius: 3px; padding: 0 6px; }}
-            QPushButton:hover {{ background: {C.PRI_DIM}; color: {C.WHITE}; }}
-        """)
+        btn_purge_old = _button("PRUNE >90D", 24, "cuSmall")
         btn_purge_old.clicked.connect(self._on_prune_chat_history)
         cm_row.addWidget(btn_purge_old)
 
-        btn_delete_all = QPushButton("Clear All")
-        btn_delete_all.setFixedHeight(24)
-        btn_delete_all.setFont(_cu_font(8, True))
-        btn_delete_all.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_delete_all.setStyleSheet(f"""
-            QPushButton {{ background: {C.PANEL}; color: #ff5555; border: 1px solid {C.BORDER}; border-radius: 3px; padding: 0 6px; }}
-            QPushButton:hover {{ background: rgba(255, 85, 85, 50); }}
-        """)
+        btn_delete_all = _button("CLEAR ALL", 24, "cuDanger")
         btn_delete_all.clicked.connect(self._on_clear_all_chat_history)
         cm_row.addWidget(btn_delete_all)
         v.addLayout(cm_row)
@@ -4853,31 +5785,18 @@ class CustomizeOverlay(QWidget):
         self._clap_enabled.setChecked(clap_cfg.get("enabled", True))
         v.addWidget(self._clap_enabled)
 
-        self._reduce_motion = _CuSwitch("Reduce motion (Fast opening, skip animation)")
+        self._reduce_motion = _CuSwitch("Reduce motion (skip opening animation)")
         self._reduce_motion.setChecked(clap_cfg.get("reduce_motion", False))
         v.addWidget(self._reduce_motion)
-
-        clap_sens_row = QHBoxLayout()
-        clap_sens_row.setSpacing(8)
-        lbl_clap_sens = QLabel("Clap sensitivity")
-        lbl_clap_sens.setFont(_cu_font(9))
-        lbl_clap_sens.setStyleSheet(f"color: {C.TEXT};")
-        clap_sens_row.addWidget(lbl_clap_sens)
 
         self._clap_sens_slider = QSlider(Qt.Orientation.Horizontal)
         self._clap_sens_slider.setRange(10, 100)
         self._clap_sens_slider.setValue(int(clap_cfg.get("sensitivity", 0.65) * 100))
-        self._clap_sens_slider.setFixedHeight(20)
-        clap_sens_row.addWidget(self._clap_sens_slider, 1)
-
         self._clap_sens_val = QLabel(f"{int(clap_cfg.get('sensitivity', 0.65) * 100)}%")
-        self._clap_sens_val.setFont(_cu_font(8.5, True))
-        self._clap_sens_val.setStyleSheet(f"color: {C.PRI}; min-width: 38px;")
         self._clap_sens_slider.valueChanged.connect(
             lambda val: self._clap_sens_val.setText(f"{val}%")
         )
-        clap_sens_row.addWidget(self._clap_sens_val)
-        v.addLayout(clap_sens_row)
+        _slider_block(v, "Clap sensitivity", self._clap_sens_slider, self._clap_sens_val)
 
         # ── 5 · Assistant voice — Gemini prebuilt voices ────────────────────
         # Names are language-neutral proper nouns, so the row reads the same in
@@ -4888,18 +5807,15 @@ class CustomizeOverlay(QWidget):
         if self._sel_voice not in AVAILABLE_VOICES:
             self._sel_voice = DEFAULT_VOICE
         self._voice_btns: dict[str, QPushButton] = {}
-        voice_row = QHBoxLayout(); voice_row.setSpacing(6)
-        for _v in AVAILABLE_VOICES:
-            b = QPushButton(_v)
+        voice_grid = QGridLayout(); voice_grid.setSpacing(6)
+        for i, _v in enumerate(AVAILABLE_VOICES):
+            b = _button(str(_v).upper(), 28)
             b.setCheckable(True)
-            b.setFixedHeight(32)
-            b.setFont(_cu_font(9, True))
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             b.clicked.connect(lambda _=False, name=_v: self._on_voice_pick(name))
             self._voice_btns[_v] = b
-            voice_row.addWidget(b)
-        v.addLayout(voice_row)
+            voice_grid.addWidget(b, i // 4, i % 4)
+        v.addLayout(voice_grid)
         self._refresh_voice_btns()
 
         # ── JARVIS — fully offline local British voice ───────────────────────
@@ -4945,7 +5861,7 @@ class CustomizeOverlay(QWidget):
         self._jarvis_pick_combo.setFont(QFont("Courier New", 8))
         self._jarvis_pick_combo.setStyleSheet(
             f"QComboBox {{ background: {C.PANEL2}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 6px; }}"
+            f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 2px 6px; }}"
             f"QComboBox:hover {{ border-color: {C.BORDER_B}; }}"
             f"QComboBox QAbstractItemView {{ background: {C.PANEL2}; color: {C.TEXT}; }}"
         )
@@ -4957,7 +5873,7 @@ class CustomizeOverlay(QWidget):
         pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         pick_btn.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
         pick_btn.clicked.connect(self._pick_jarvis_voice)
@@ -4981,17 +5897,13 @@ class CustomizeOverlay(QWidget):
         self._wheel.hue_committed.connect(self._on_wheel_commit)
 
         self._swatch = QFrame()
-        self._swatch.setFixedSize(36, 36)
+        self._swatch.setFixedSize(34, 34)
         self._hex_input = _line_edit(self._sel_color, "#ff9224")
-        self._hex_input.setFont(_cu_font(10.5, True))
+        _mono(self._hex_input, 10, True)
         self._hex_input.setMaxLength(7)
         self._hex_input.textEdited.connect(self._on_hex_edited)
-        df_btn = QPushButton("Reset")
-        df_btn.setFixedHeight(36)
-        df_btn.setFont(_cu_font(9.5, True))
-        df_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        df_btn = _button("RESET", 34)
         df_btn.setToolTip("Restore the default accent colour")
-        df_btn.setStyleSheet(_ghost_css)
         df_btn.clicked.connect(lambda: self._set_color(DEFAULT_UI_COLOR))
         hex_row = QHBoxLayout(); hex_row.setSpacing(8)
         hex_row.addWidget(self._swatch)
@@ -5003,42 +5915,30 @@ class CustomizeOverlay(QWidget):
         lay.addStretch(1)
 
         # ═════════════════════════ FOOTER (pinned) ═════════════════════════
+        footer = QWidget()
+        fv = QVBoxLayout(footer)
+        fv.setContentsMargins(20, 0, 20, 26)
+        fv.setSpacing(12)
         sep2 = QFrame(); sep2.setObjectName("cuSep"); sep2.setFixedHeight(1)
-        root.addWidget(sep2)
-        footer = QWidget(); footer.setStyleSheet("background: transparent;")
-        fl = QHBoxLayout(footer)
-        fl.setContentsMargins(20, 14, 20, 16)
+        fv.addWidget(sep2)
+        fl = QHBoxLayout()
         fl.setSpacing(10)
 
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.setFixedHeight(40)
-        cancel_btn.setFont(_cu_font(10, True))
-        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel_btn.setStyleSheet(_ghost_css)
+        cancel_btn = _button("CANCEL", 38)
         cancel_btn.clicked.connect(self._cancel)
 
-        save_btn = QPushButton("Apply changes")
-        save_btn.setFixedHeight(40)
-        save_btn.setFont(_cu_font(10, True))
-        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn = _button("APPLY CHANGES", 38, "cuPrimary")
         save_btn.setDefault(True)
-        save_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {ACC}; color: #0a0a0a; border: none; border-radius: 8px;
-                padding: 0 18px;
-            }}
-            QPushButton:hover   {{ background: {QColor(ACC).lighter(115).name()}; }}
-            QPushButton:pressed {{ background: {QColor(ACC).darker(110).name()}; }}
-        """)
         save_btn.clicked.connect(self._save)
         fl.addWidget(cancel_btn, 2)
         fl.addWidget(save_btn, 3)
+        fv.addLayout(fl)
         root.addWidget(footer)
 
     def _sync_swatch(self):
         c = (self._sel_color or DEFAULT_UI_COLOR)
         self._swatch.setStyleSheet(
-            f"background: {c}; border: 2px solid {_cu_rgba(C.TEXT, 70)}; border-radius: 18px;"
+            f"background: {c}; border: 1px solid {C.BORDER_A}; border-radius: 0px;"
         )
 
     def _on_auth_type_picked(self, mode: str) -> None:
@@ -5088,26 +5988,9 @@ class CustomizeOverlay(QWidget):
         self._refresh_voice_btns()
 
     def _refresh_voice_btns(self):
-        """Highlight the selected voice pill; dim the rest."""
+        """Mark the selected voice pill (styled by the scoped :checked rule)."""
         for name, b in self._voice_btns.items():
-            on = (name == self._sel_voice)
-            b.setChecked(on)
-            if on:
-                b.setStyleSheet(f"""
-                    QPushButton {{ background: {_cu_rgba(C.PRI, 40)}; color: {C.PRI};
-                        border: 1px solid {C.PRI}; border-radius: 8px; }}
-                    QPushButton:disabled {{ color: {C.TEXT_DIM};
-                        border: 1px solid {_cu_rgba(C.PRI, 50)}; }}
-                """)
-            else:
-                b.setStyleSheet(f"""
-                    QPushButton {{ background: {_cu_rgba('#000000', 120)}; color: {C.TEXT_MED};
-                        border: 1px solid {_cu_rgba(C.PRI, 45)}; border-radius: 8px; }}
-                    QPushButton:hover {{ color: {C.TEXT}; border-color: {C.PRI};
-                        background: {_cu_rgba(C.PRI, 20)}; }}
-                    QPushButton:disabled {{ color: {C.TEXT_DIM};
-                        border: 1px solid {_cu_rgba(C.PRI, 25)}; }}
-                """)
+            b.setChecked(name == self._sel_voice)
 
     # ── JARVIS (local voice) toggle ──────────────────────────────────────────
     def _toggle_jarvis(self):
@@ -5124,18 +6007,18 @@ class CustomizeOverlay(QWidget):
         if self._jarvis_on:
             b.setStyleSheet(f"""
                 QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                    border: 1px solid {C.PRI}; border-radius: 3px; }}
+                    border: 1px solid {C.PRI}; border-radius: 0px; }}
             """)
         elif self._jarvis_voice_id:
             b.setStyleSheet(f"""
                 QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                    border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                    border: 1px solid {C.BORDER}; border-radius: 0px; }}
                 QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
             """)
         else:
             b.setStyleSheet(f"""
                 QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                    border: 1px solid {C.BORDER}; border-radius: 0px; }}
             """)
         for vb in self._voice_btns.values():
             vb.setEnabled(not self._jarvis_on)
@@ -5226,7 +6109,6 @@ class CustomizeOverlay(QWidget):
         self.hide()
 
     def _save(self):
-        name = self._name_input.text().strip() or "AURA"
         user = self._user_input.text().strip()
         from memory.config_manager import (
             save_background_assistant_config,
@@ -5297,7 +6179,7 @@ class CustomizeOverlay(QWidget):
                 model_router.start_refresh()
             except Exception:
                 pass
-        self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR,
+        self.saved.emit(user, self._sel_color or DEFAULT_UI_COLOR,
                          self._sel_voice, self._jarvis_on)
         self.wake_settings_changed.emit()
         self.hide()
@@ -5317,9 +6199,9 @@ class PermissionsOverlay(QWidget):
         self.setFixedWidth(420)
         self.setStyleSheet(f"""
             PermissionsOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: rgba(4, 4, 4, 246);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         root = QVBoxLayout(self)
@@ -5389,7 +6271,7 @@ class PermissionsOverlay(QWidget):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setStyleSheet(f"""
                 QPushButton {{ background: transparent; color: {C.PRI};
-                    border: 1px solid {C.BORDER}; border-radius: 3px; padding: 6px; }}
+                    border: 1px solid {C.BORDER}; border-radius: 0px; padding: 6px; }}
                 QPushButton:hover {{ border-color: {C.PRI}; }}
             """)
         self._refresh_grants()
@@ -5459,9 +6341,9 @@ class PluginManagerOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             PluginManagerOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: rgba(4, 4, 4, 246);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -5495,7 +6377,7 @@ class PluginManagerOverlay(QWidget):
         close_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                border: 1px solid {C.BORDER}; border-radius: 0px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
@@ -5523,7 +6405,7 @@ class PluginManagerOverlay(QWidget):
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                 }}
             """)
         else:
@@ -5539,7 +6421,7 @@ class PluginManagerOverlay(QWidget):
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    border: 1px solid {C.GREEN_D}; border-radius: 0px;
                 }}
                 QPushButton:hover {{ background: #002010; }}
             """)
@@ -5548,7 +6430,7 @@ class PluginManagerOverlay(QWidget):
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                 }}
                 QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
             """)
@@ -5568,14 +6450,11 @@ class PresenceHoloCard(_MoPanel):
         super().__init__(parent)
         self.setObjectName("PresenceHoloCard")
         self.setFixedWidth(460)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            QWidget#PresenceHoloCard {{
-                background: rgba(0, 6, 12, 246);
-                border: 1px solid {C.PRI};
-                border-radius: 8px;
-            }}
-        """)
+        self._hud_frame = True
+        self._hud_cut = 12.0
+        self._hud_header_h = 34.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("QWidget#PresenceHoloCard { background: transparent; border: none; }")
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.hide)
@@ -5606,7 +6485,7 @@ class PresenceHoloCard(_MoPanel):
                 color: {C.PRI};
                 background: rgba(255, 146, 36, 30);
                 border: 1px solid {C.PRI_DIM};
-                border-radius: 3px;
+                border-radius: 0px;
                 padding: 2px 6px;
             }}
         """)
@@ -5899,9 +6778,9 @@ class ConfirmBanner(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ConfirmBanner {{
-                background: rgba(14, 3, 0, 250);
+                background: rgba(8, 3, 2, 250);
                 border: 1px solid {C.ACC};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -5936,7 +6815,7 @@ class ConfirmBanner(_HudOverlay):
         yes.setCursor(Qt.CursorShape.PointingHandCursor)
         yes.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.ACC};
-                border: 1px solid {C.ACC}; border-radius: 3px; }}
+                border: 1px solid {C.ACC}; border-radius: 0px; }}
             QPushButton:hover {{ background: rgba(255,107,0,40); }}
         """)
         yes.clicked.connect(lambda: self.answered.emit(True))
@@ -5948,7 +6827,7 @@ class ConfirmBanner(_HudOverlay):
         no.setCursor(Qt.CursorShape.PointingHandCursor)
         no.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
         no.clicked.connect(lambda: self.answered.emit(False))
@@ -5975,9 +6854,9 @@ class AudioDeviceOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             AudioDeviceOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: rgba(4, 4, 4, 246);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -5997,7 +6876,7 @@ class AudioDeviceOverlay(_HudOverlay):
 
         _combo_css = (
             f"QComboBox {{ background: {C.PANEL2}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
+            f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 4px 8px; }}"
             f"QComboBox:hover {{ border-color: {C.BORDER_B}; }}"
             f"QComboBox QAbstractItemView {{ background: {C.PANEL2}; color: {C.TEXT}; "
             f"selection-background-color: {C.PRI_GHO}; border: 1px solid {C.BORDER}; }}"
@@ -6049,7 +6928,7 @@ class AudioDeviceOverlay(_HudOverlay):
         ok.setCursor(Qt.CursorShape.PointingHandCursor)
         ok.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px; }}
+                border: 1px solid {C.PRI_DIM}; border-radius: 0px; }}
             QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
         """)
         ok.clicked.connect(self._apply)
@@ -6061,7 +6940,7 @@ class AudioDeviceOverlay(_HudOverlay):
         cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
         cancel.clicked.connect(self.hide)
@@ -6095,9 +6974,9 @@ class MemoryOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             MemoryOverlay {{
-                background: rgba(0, 6, 10, 246);
+                background: rgba(4, 4, 4, 248);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         self.setFixedWidth(self._OW)
@@ -6183,7 +7062,7 @@ class MemoryOverlay(_HudOverlay):
             scroll.setWidgetResizable(True)
             scroll.setFixedHeight(min(420, 34 * len(rows) + 10))
             scroll.setStyleSheet(
-                f"QScrollArea {{ border: 1px solid {C.BORDER}; border-radius: 3px; "
+                f"QScrollArea {{ border: 1px solid {C.BORDER}; border-radius: 0px; "
                 f"background: transparent; }}"
             )
             inner = QWidget()
@@ -6212,7 +7091,7 @@ class MemoryOverlay(_HudOverlay):
                 rm.setToolTip("Forget this")
                 rm.setStyleSheet(f"""
                     QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                        border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                        border: 1px solid {C.BORDER}; border-radius: 0px; }}
                     QPushButton:hover {{ color: {C.RED}; border-color: {C.RED}; }}
                 """)
                 rm.clicked.connect(
@@ -6233,7 +7112,7 @@ class MemoryOverlay(_HudOverlay):
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
         close.clicked.connect(self.hide)
@@ -6268,9 +7147,9 @@ class PluginSettingsOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             PluginSettingsOverlay {{
-                background: rgba(0, 6, 10, 245);
+                background: rgba(4, 4, 4, 246);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         self._sections = sections or []
@@ -6282,7 +7161,7 @@ class PluginSettingsOverlay(QWidget):
         self._action_progress.connect(self._on_action_progress)
 
         self._fs = (f"QLineEdit {{ background: {C.PANEL2}; color: {C.TEXT}; "
-                    f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px; }}"
+                    f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 4px 8px; }}"
                     f"QLineEdit:focus {{ border: 1px solid {C.PRI}; }}")
 
         root = QVBoxLayout(self)
@@ -6324,7 +7203,7 @@ class PluginSettingsOverlay(QWidget):
             save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             save_btn.setStyleSheet(f"""
                 QPushButton {{ background: transparent; color: {C.PRI};
-                    border: 1px solid {C.PRI_DIM}; border-radius: 3px; }}
+                    border: 1px solid {C.PRI_DIM}; border-radius: 0px; }}
                 QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
             """)
             save_btn.clicked.connect(self._save_all)
@@ -6336,7 +7215,7 @@ class PluginSettingsOverlay(QWidget):
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                border: 1px solid {C.BORDER}; border-radius: 0px; }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
         close_btn.clicked.connect(self.hide)
@@ -6379,7 +7258,7 @@ class PluginSettingsOverlay(QWidget):
                 w.setFixedHeight(30)
                 w.setStyleSheet(
                     f"QComboBox {{ background: {C.PANEL2}; color: {C.TEXT}; "
-                    f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 2px 8px; }}"
+                    f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 2px 8px; }}"
                     f"QComboBox QAbstractItemView {{ background: {C.PANEL2}; color: {C.TEXT}; "
                     f"selection-background-color: {C.PRI_GHO}; }}")
                 if stored is not None:
@@ -6431,7 +7310,7 @@ class PluginSettingsOverlay(QWidget):
                 ab.setCursor(Qt.CursorShape.PointingHandCursor)
                 ab.setStyleSheet(f"""
                     QPushButton {{ background: #1f0e00; color: {C.PRI};
-                        border: 1px solid {C.PRI_DIM}; border-radius: 3px; }}
+                        border: 1px solid {C.PRI_DIM}; border-radius: 0px; }}
                     QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
                 """)
                 ab.clicked.connect(
@@ -6453,10 +7332,10 @@ class PluginSettingsOverlay(QWidget):
         btn.setText("ON" if on else "OFF")
         if on:
             btn.setStyleSheet(f"QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI}; "
-                              f"border: 1px solid {C.PRI}; border-radius: 3px; }}")
+                              f"border: 1px solid {C.PRI}; border-radius: 0px; }}")
         else:
             btn.setStyleSheet(f"QPushButton {{ background: transparent; color: {C.TEXT_MED}; "
-                              f"border: 1px solid {C.BORDER}; border-radius: 3px; }}")
+                              f"border: 1px solid {C.BORDER}; border-radius: 0px; }}")
 
     # ── data ──────────────────────────────────────────────────────────────────
     def _gather(self, ns: str) -> dict:
@@ -6576,9 +7455,9 @@ class ClipboardPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ClipboardPanel {{
-                background: rgba(0, 8, 14, 248);
+                background: rgba(4, 4, 4, 248);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         self.setFixedWidth(self._W)
@@ -6606,7 +7485,7 @@ class ClipboardPanel(QWidget):
         self._preview.setFont(QFont("Courier New", 8))
         self._preview.setStyleSheet(f"""
             color: {C.TEXT}; background: {C.PANEL2};
-            border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 6px;
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 4px 6px;
         """)
         self._preview.setWordWrap(False)
         self._preview.setFixedHeight(28)
@@ -6614,7 +7493,7 @@ class ClipboardPanel(QWidget):
 
         btn_row = QHBoxLayout(); btn_row.setSpacing(4)
         _bs = (f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED}; "
-               f"border: 1px solid {C.BORDER}; border-radius: 2px; }}"
+               f"border: 1px solid {C.BORDER}; border-radius: 0px; }}"
                f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B}; }}")
         for label, cmd_fmt in [
             ("TRANSLATE", "Translate this text to English: {text}"),
@@ -6776,14 +7655,8 @@ class WeatherWidget(_HudOverlay):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("WeatherWidget")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            QWidget#WeatherWidget {{
-                background: {C.DARK};
-                border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
-            }}
-        """)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("QWidget#WeatherWidget { background: transparent; border: none; }")
         self.setFixedWidth(self._W)
         self.user_moved = False         # True once the user has dragged it
         self.on_close   = None          # optional callable
@@ -6792,13 +7665,13 @@ class WeatherWidget(_HudOverlay):
         self._busy      = False
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 6, 10, 10)
+        lay.setContentsMargins(11, 8, 11, 11)
         lay.setSpacing(5)
 
         # ── header: drag handle + refresh + close ───────────────────────────
         hdr_w = _DragHeader(self)
         hdr = QHBoxLayout(hdr_w)
-        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setContentsMargins(0, 0, 0, 2)
         hdr.setSpacing(6)
 
         dot = QLabel("◈")
@@ -6814,13 +7687,14 @@ class WeatherWidget(_HudOverlay):
 
         def _hdr_btn(text: str, tip: str, hover: str) -> QPushButton:
             b = QPushButton(text)
-            b.setFixedSize(16, 16)
-            b.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+            b.setFixedSize(18, 18)
+            b.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip(tip)
             b.setStyleSheet(f"""
-                QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: none; }}
-                QPushButton:hover {{ color: {hover}; }}
+                QPushButton {{ background: transparent; color: {C.TEXT_DIM};
+                    border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px; }}
+                QPushButton:hover {{ color: {hover}; border-color: {hover}; }}
             """)
             return b
 
@@ -6828,7 +7702,8 @@ class WeatherWidget(_HudOverlay):
         refresh_btn.clicked.connect(lambda _=False: self._refresh(redetect=True))
         hdr.addWidget(refresh_btn)
 
-        close_btn = _hdr_btn("✕", "Close weather  [F9 to reopen]", C.MUTED_C)
+        close_btn = QPushButton("✕")
+        _style_angular_close_btn(close_btn, "Close weather  [F9 to reopen]")
         close_btn.clicked.connect(self._close_clicked)
         hdr.addWidget(close_btn)
         lay.addWidget(hdr_w)
@@ -6861,6 +7736,12 @@ class WeatherWidget(_HudOverlay):
         self.adjustSize()
         self.place_default()
         self.hide()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_hud_frame(p, QRectF(self.rect()), cut=10.0, header_h=28.0, fan_side="left")
+        p.end()
 
     # ── placement ────────────────────────────────────────────────────────────
     def place_default(self) -> None:
@@ -6978,7 +7859,7 @@ class NotificationToast(QFrame):
                 background: {C.DARK};
                 border: 1px solid {C.BORDER_B};
                 border-left: 3px solid {accent};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
             QLabel {{ color: {C.TEXT}; background: transparent; border: none; }}
             QPushButton {{
@@ -7132,7 +8013,7 @@ class NotificationDetailCard(QFrame):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         accent = _notification_color(notification.priority)
         self.setStyleSheet(f"""
-            QFrame {{ background: {C.DARK}; border: 1px solid {accent}; border-radius: 7px; }}
+            QFrame {{ background: {C.DARK}; border: 1px solid {accent}; border-radius: 0px; }}
             QLabel {{ color: {C.TEXT}; background: transparent; border: none; }}
             QPushButton {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
             QPushButton:hover {{ color: {C.PRI}; }}
@@ -7303,7 +8184,7 @@ class _NotificationRow(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setStyleSheet(f"""
-            QFrame {{ background: {C.DARK}; border: 1px solid {C.BORDER}; border-radius: 5px; }}
+            QFrame {{ background: {C.DARK}; border: 1px solid {C.BORDER}; border-radius: 0px; }}
             QLabel {{ color: {C.TEXT}; background: transparent; border: none; }}
             QPushButton {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
             QPushButton:hover {{ color: {C.PRI}; }}
@@ -7345,9 +8226,9 @@ class _NotificationRow(QFrame):
     def set_reading(self, active: bool) -> None:
         color = _notification_color(self.notification.priority) if active else C.BORDER
         self.setStyleSheet(f"""
-            QFrame {{ background: {C.DARK}; border: 1px solid {color}; border-radius: 5px; }}
+            QFrame {{ background: {C.DARK}; border: 1px solid {color}; border-radius: 0px; }}
             QLabel {{ color: {C.TEXT}; background: transparent; border: none; }}
-            QPushButton {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
+             QPushButton {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
         """)
 
 
@@ -7370,7 +8251,7 @@ class NotificationListPanel(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             QFrame#NotificationListPanel {{
-                background: {C.DARK}; border: 1px solid {C.BORDER_B}; border-radius: 7px;
+                background: {C.DARK}; border: 1px solid {C.BORDER_B}; border-radius: 0px;
             }}
         """)
         layout = QVBoxLayout(self)
@@ -7386,6 +8267,11 @@ class NotificationListPanel(QFrame):
         self.enabled.setChecked(bool(center.config.get("notifications_enabled", True)))
         self.enabled.toggled.connect(self.on_toggle)
         header.addWidget(self.enabled)
+        close_hdr = QPushButton("✕")
+        _style_angular_close_btn(close_hdr, "Close notifications")
+        close_hdr.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        close_hdr.clicked.connect(self._close)
+        header.addWidget(close_hdr)
         layout.addLayout(header)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -7458,34 +8344,79 @@ class OrchestrationMonitorWidget(QFrame):
         "completed": ("Completed", "#5ce6a0"),
         "waiting": ("Waiting", C.TEXT_DIM),
         "pending": ("Waiting", C.TEXT_DIM),
+        "paused": ("Paused", "#e6b74f"),
+        "awaiting_permission": ("Permission", "#e6b74f"),
         "failed": ("Failed", "#ff6b6b"),
         "cancelled": ("Cancelled", C.TEXT_DIM),
         "skipped": ("Skipped", C.TEXT_DIM),
     }
 
-    def __init__(self, on_cancel=None, parent=None):
+    def __init__(self, on_cancel=None, on_pause=None, on_resume=None, parent=None):
         super().__init__(parent)
         self._on_cancel = on_cancel
+        self._on_pause = on_pause
+        self._on_resume = on_resume
+        self._details_expanded = False
+        self._last_snapshot: dict = {"active_workers": 0, "queued_tasks": 0, "tasks": []}
         self.setObjectName("OrchestrationMonitorWidget")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             QFrame#OrchestrationMonitorWidget {{
-                background: {C.DARK}; border: 1px solid {C.BORDER_B}; border-radius: 7px;
+                background: {C.DARK}; border: 1px solid {C.BORDER_B}; border-radius: 0px;
             }}
         """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(5)
+
         header = QHBoxLayout()
         title = QLabel("TASK MONITOR")
         title.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         header.addWidget(title)
+        self._verif_badge = QLabel("IDLE")
+        self._verif_badge.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._verif_badge.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        header.addWidget(self._verif_badge)
         header.addStretch()
         self._counts = QLabel("ACTIVE: 0 | QUEUED: 0")
         self._counts.setFont(QFont("Courier New", 8))
         self._counts.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         header.addWidget(self._counts)
+        hdr_close = QPushButton("✕")
+        _style_angular_close_btn(hdr_close, "Close task monitor")
+        hdr_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        hdr_close.clicked.connect(self.hide)
+        header.addWidget(hdr_close)
         layout.addLayout(header)
+
+        self._objective = QLabel("Objective: Idle")
+        self._objective.setFont(QFont("Courier New", 8))
+        self._objective.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        layout.addWidget(self._objective)
+
+        self._meta_line = QLabel("Agents: none | Perm: clear | CPU/RAM: --")
+        self._meta_line.setFont(QFont("Courier New", 7))
+        self._meta_line.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        layout.addWidget(self._meta_line)
+
+        self._progress = QProgressBar()
+        self._progress.setFixedHeight(6)
+        self._progress.setTextVisible(False)
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._progress.setStyleSheet(f"""
+            QProgressBar {{
+                background: rgba(255, 146, 36, 0.12);
+                border: 1px solid {C.BORDER};
+                border-radius: 0px;
+            }}
+            QProgressBar::chunk {{
+                background: {C.PRI};
+                border-radius: 0px;
+            }}
+        """)
+        layout.addWidget(self._progress)
 
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -7494,28 +8425,102 @@ class OrchestrationMonitorWidget(QFrame):
         layout.addWidget(self._scroll, stretch=1)
 
         btns = QHBoxLayout()
+        self._pause_btn = QPushButton("PAUSE")
+        self._pause_btn.clicked.connect(self._handle_pause_resume)
         self._cancel_btn = QPushButton("CANCEL")
         self._cancel_btn.clicked.connect(
             lambda: self._on_cancel() if callable(self._on_cancel) else None
         )
+        self._details_btn = QPushButton("DETAILS")
+        self._details_btn.clicked.connect(self._toggle_details)
         close_btn = QPushButton("CLOSE")
         close_btn.clicked.connect(self.hide)
-        for btn in (self._cancel_btn, close_btn):
+        for btn in (self._pause_btn, self._cancel_btn, self._details_btn, close_btn):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setStyleSheet(
-                f"color: {C.TEXT_DIM}; background: transparent; border: 1px solid {C.BORDER}; padding: 5px;"
+                f"color: {C.TEXT_DIM}; background: transparent; border: 1px solid {C.BORDER}; padding: 4px 6px;"
             )
             btns.addWidget(btn)
         layout.addLayout(btns)
-        self.update_snapshot({"active_workers": 0, "queued_tasks": 0, "tasks": []})
+        self.update_snapshot(self._last_snapshot)
 
     def set_cancel_callback(self, cb) -> None:
         self._on_cancel = cb
 
+    def set_pause_callback(self, cb) -> None:
+        self._on_pause = cb
+
+    def set_resume_callback(self, cb) -> None:
+        self._on_resume = cb
+
+    def _handle_pause_resume(self) -> None:
+        st = str(self._last_snapshot.get("plan_status", "idle")).lower()
+        if st == "paused":
+            if callable(self._on_resume):
+                self._on_resume(self._last_snapshot.get("plan_id") or None)
+        else:
+            if callable(self._on_pause):
+                self._on_pause(self._last_snapshot.get("plan_id") or None)
+
+    def _toggle_details(self) -> None:
+        self._details_expanded = not self._details_expanded
+        self._details_btn.setText("COMPACT" if self._details_expanded else "DETAILS")
+        self.update_snapshot(self._last_snapshot)
+
     def update_snapshot(self, snapshot: dict) -> None:
-        active = int(snapshot.get("active_workers", 0))
-        queued = int(snapshot.get("queued_tasks", 0))
-        self._counts.setText(f"ACTIVE: {active} | QUEUED: {queued}")
+        self._last_snapshot = dict(snapshot or {})
+        active = int(self._last_snapshot.get("active_workers", 0))
+        queued = int(self._last_snapshot.get("queued_tasks", 0))
+        completed = int(self._last_snapshot.get("completed_tasks", 0))
+        failed = int(self._last_snapshot.get("failed_tasks", 0))
+        self._counts.setText(
+            f"RUN:{active} QUE:{queued} OK:{completed} ERR:{failed}"
+        )
+
+        plan_status = str(self._last_snapshot.get("plan_status", "idle")).lower()
+        verif = str(self._last_snapshot.get("verification_status", plan_status)).upper()
+        verif_color = {
+            "VERIFIED": "#5ce6a0",
+            "FAILED": "#ff6b6b",
+            "PARTIAL": "#e6b74f",
+            "PAUSED": "#e6b74f",
+            "PENDING": C.PRI,
+            "RUNNING": C.PRI,
+        }.get(verif, C.TEXT_DIM)
+        self._verif_badge.setText(f"[{verif}]")
+        self._verif_badge.setStyleSheet(f"color: {verif_color}; background: transparent;")
+        self._pause_btn.setText("RESUME" if plan_status == "paused" else "PAUSE")
+
+        obj = str(self._last_snapshot.get("objective") or "").strip()
+        if obj:
+            limit = 96 if self._details_expanded else 48
+            shown = obj if len(obj) <= limit else obj[: limit - 3] + "..."
+            self._objective.setText(f"Objective: {shown}")
+            self._objective.setWordWrap(self._details_expanded)
+        else:
+            self._objective.setText("Objective: Idle")
+
+        agents = self._last_snapshot.get("active_agents") or []
+        agents_str = ", ".join(str(a) for a in agents) if agents else "none"
+        perms = self._last_snapshot.get("permissions") or {}
+        pending_perms = perms.get("pending") or []
+        grants = perms.get("active_grants") or []
+        if pending_perms:
+            perm_str = f"awaiting({len(pending_perms)})"
+        elif grants:
+            perm_str = f"scoped({len(grants)})"
+        else:
+            perm_str = "clear"
+        res = self._last_snapshot.get("resources") or {}
+        if res:
+            res_str = f"CPU {res.get('cpu_percent', 0)}% | RAM {res.get('available_ram_mb', 0)}MB free"
+        else:
+            res_str = "nominal"
+        self._meta_line.setText(f"Agents: {agents_str} | Perm: {perm_str} | {res_str}")
+
+        pct = int(self._last_snapshot.get("progress_percent", 0))
+        self._progress.setValue(max(0, min(100, pct)))
+
         old = self._scroll.takeWidget()
         if old is not None:
             old.deleteLater()
@@ -7524,7 +8529,7 @@ class OrchestrationMonitorWidget(QFrame):
         vbox = QVBoxLayout(content)
         vbox.setContentsMargins(2, 2, 2, 2)
         vbox.setSpacing(4)
-        tasks = snapshot.get("tasks") or []
+        tasks = self._last_snapshot.get("tasks") or []
         if not tasks:
             empty = QLabel("No active tasks.")
             empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -7534,7 +8539,15 @@ class OrchestrationMonitorWidget(QFrame):
                 raw_st = str(t.get("status", "waiting")).lower()
                 label, color = self._STATUS_LABELS.get(raw_st, ("Waiting", C.TEXT_DIM))
                 desc = str(t.get("description") or t.get("tool") or "")
-                row = QLabel(f"[{label}] {desc[:48]}")
+                role = str(t.get("agent_role") or "")
+                if self._details_expanded:
+                    dur = t.get("duration", 0.0)
+                    retries = t.get("retries", 0)
+                    role_tag = f"[{role}] " if role else ""
+                    text = f"[{label}] {role_tag}{desc[:54]} ({dur}s, r={retries})"
+                else:
+                    text = f"[{label}] {desc[:48]}"
+                row = QLabel(text)
                 row.setFont(QFont("Courier New", 8))
                 row.setStyleSheet(f"color: {color}; background: transparent;")
                 vbox.addWidget(row)
@@ -7556,9 +8569,9 @@ class RemoteKeyOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             RemoteKeyOverlay {{
-                background: rgba(0, 4, 12, 0.95);
+                background: rgba(4, 4, 4, 0.96);
                 border: 1px solid {C.BORDER_B};
-                border-radius: 14px;
+                border-radius: 0px;
             }}
         """)
         self._expiry          = time.time() + expiry_secs
@@ -7590,7 +8603,7 @@ class RemoteKeyOverlay(QWidget):
         self._qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._qr_label.setFixedSize(176, 176)
         self._qr_label.setStyleSheet(
-            "background: white; border-radius: 10px; padding: 4px;"
+            "background: white; border-radius: 0px; padding: 4px;"
         )
         qr_row = QHBoxLayout()
         qr_row.addStretch()
@@ -7623,7 +8636,7 @@ class RemoteKeyOverlay(QWidget):
             color: {C.ACC};
             background: {C.PANEL2};
             border: 1px solid {C.BORDER_B};
-            border-radius: 8px;
+            border-radius: 0px;
             padding: 6px 4px;
             letter-spacing: 10px;
         """)
@@ -7644,7 +8657,7 @@ class RemoteKeyOverlay(QWidget):
         new_btn.setStyleSheet(f"""
             QPushButton {{
                 background: {C.PANEL}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 5px;
+                border: 1px solid {C.PRI_DIM}; border-radius: 0px;
             }}
             QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
         """)
@@ -7658,7 +8671,7 @@ class RemoteKeyOverlay(QWidget):
         close_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 5px;
+                border: 1px solid {C.BORDER}; border-radius: 0px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
         """)
@@ -7701,13 +8714,13 @@ class RemoteKeyOverlay(QWidget):
             self._qr_label.setText("pip install\nqrcode[pil]")
             self._qr_label.setFont(QFont("Courier New", 8))
             self._qr_label.setStyleSheet(
-                "color: #888; background: white; border-radius: 10px; padding: 4px;"
+                "color: #888; background: white; border-radius: 0px; padding: 4px;"
             )
         except Exception:
             self._qr_label.setText(url[:28])
             self._qr_label.setFont(QFont("Courier New", 7))
             self._qr_label.setStyleSheet(
-                f"color: {C.PRI}; background: white; border-radius: 10px; padding: 4px;"
+                f"color: {C.PRI}; background: white; border-radius: 0px; padding: 4px;"
             )
 
     def _tick(self):
@@ -7725,14 +8738,14 @@ class RemoteKeyOverlay(QWidget):
             color: {C.GREEN};
             background: rgba(34,197,94,0.08);
             border: 2px solid rgba(34,197,94,0.4);
-            border-radius: 8px;
+            border-radius: 0px;
             padding: 6px 4px;
             letter-spacing: 4px;
         """)
         self._qr_label.setText("✓")
         self._qr_label.setFont(QFont("Courier New", 54, QFont.Weight.Bold))
         self._qr_label.setStyleSheet(
-            "color: #00ff88; background: #001a0d; border-radius: 10px;"
+            "color: #00ff88; background: #001a0d; border-radius: 0px;"
         )
         self._timer_lbl.setText("Phone connected — AURA ready")
         self._timer_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
@@ -7755,7 +8768,7 @@ class RemoteKeyOverlay(QWidget):
                     color: {C.ACC};
                     background: {C.PANEL2};
                     border: 1px solid {C.BORDER_B};
-                    border-radius: 8px;
+                    border-radius: 0px;
                     padding: 6px 4px;
                     letter-spacing: 10px;
                 """)
@@ -8304,8 +9317,9 @@ def _parse_browser_command(text: str, ai_name: str) -> tuple[str, str, str, str]
         return ("close", "", "", "")
 
     name = re.escape((ai_name or "aura").strip().lower()) or "aura"
+    name_pat = rf"(?:{name}|a\.?u\.?r\.?a\.?)"
     where = (r"(?:\s+please)?\s+(?:in|inside|within|on|into|using)\s+(?:the\s+)?"
-             rf"(?:you(?:rself)?|{name}|your\s+(?:own\s+)?(?:browser|window|interface|screen|display)|"
+             rf"(?:you(?:rself)?|{name_pat}|your\s+(?:own\s+)?(?:browser|window|interface|screen|display)|"
              r"here|in-?app)(?:\s+(?:window|browser|screen))?(?:\s+please)?$")
     m = re.search(where, t, re.I)
     if not m:
@@ -8651,6 +9665,7 @@ class _EdgeView(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMinimumSize(200, 150)
         self._page = _EdgePage(self)
         self._started = False
@@ -8660,10 +9675,27 @@ class _EdgeView(QWidget):
         self._form_hwnd = 0
         self._u32 = None
         self._pending = ""
+        self._doc_scripts: list[str] = []
         self._url = QUrl()
         self._title = ""
         self._zoom = 1.0
         self._keep: list = []                              # keeps .NET event handlers alive
+
+    def add_document_script(self, script: str) -> None:
+        """Register a script to run as soon as each document is created."""
+        if not script or script in self._doc_scripts:
+            return
+        self._doc_scripts.append(script)
+        if self._core is not None:
+            try:
+                self._core.AddScriptToExecuteOnDocumentCreatedAsync(script)
+            except Exception as exc:
+                print(f"[Edge] document script registration failed: {exc}")
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C.DARK))
+        p.end()
 
     # -- QWebEngineView-like surface ---------------------------------------
     def page(self):
@@ -8825,14 +9857,16 @@ class _EdgeView(QWidget):
             self._form, self._wv = form, wv
             self._form_hwnd = int(form.Handle.ToInt64())
             self._u32.SetParent(self._form_hwnd, int(self.winId()))
-            form.Show()
             self._fit()
+            form.Show()
             wv.EnsureCoreWebView2Async(None)
         except Exception as exc:
             self.failed.emit(str(exc) or exc.__class__.__name__)
 
     def _on_init(self, sender, args) -> None:
         try:
+            if self._wv is None or self._form is None:
+                return
             if not args.IsSuccess:
                 self.failed.emit(str(args.InitializationException) or "initialisation failed")
                 return
@@ -8856,6 +9890,11 @@ class _EdgeView(QWidget):
                 core.IsDocumentPlayingAudioChanged += self._on_audio
             except Exception:
                 pass
+            for script in list(self._doc_scripts):
+                try:
+                    core.AddScriptToExecuteOnDocumentCreatedAsync(script)
+                except Exception as exc:
+                    print(f"[Edge] document script registration failed: {exc}")
             self._apply_mute()
             if self._zoom != 1.0:
                 self.setZoomFactor(self._zoom)
@@ -8931,15 +9970,17 @@ class _EdgeView(QWidget):
 
     def dispose(self) -> None:
         """App exit: release the engine."""
-        try:
-            if self._wv is not None:
-                self._wv.Dispose()
-            if self._form is not None:
-                self._form.Dispose()
-        except Exception:
-            pass
+        wv, form = self._wv, self._form
         self._core = self._wv = self._form = None
         self._form_hwnd = 0
+        self._doc_scripts.clear()
+        try:
+            if wv is not None:
+                wv.Dispose()
+            if form is not None:
+                form.Dispose()
+        except Exception:
+            pass
 
 
 class _FramelessEdges:
@@ -9012,13 +10053,13 @@ def _browser_stylesheet() -> str:
         QLabel#BrowserNoteText {{ color: {C.TEXT}; background: transparent; border: none; }}
         QLineEdit#BrowserUrl {{
             background: {C.DARK}; color: {C.TEXT};
-            border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 8px;
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 3px 8px;
             selection-background-color: {C.PRI_GHO};
         }}
         QLineEdit#BrowserUrl:focus {{ border: 1px solid {C.PRI}; }}
         QPushButton#BrowserBtn, QPushButton#BrowserTextBtn {{
             background: {C.PANEL}; color: {C.PRI};
-            border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+            border: 1px solid {C.PRI_DIM}; border-radius: 0px;
         }}
         QPushButton#BrowserTextBtn {{ padding: 0 10px; }}
         QPushButton#BrowserBtn:hover, QPushButton#BrowserTextBtn:hover {{
@@ -9156,10 +10197,11 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
     edge and corner, three times the size of the news / briefing panel by
     default (kept inside the screen), HUD-styled from the live palette."""
 
-    closed          = pyqtSignal()
-    audible_changed = pyqtSignal(bool)      # the page is making sound
-    backend_failed  = pyqtSignal(str)       # the Edge engine could not start
-    edge_requested  = pyqtSignal(str)       # user asked to play this page in the Edge engine
+    closed                  = pyqtSignal()
+    audible_changed         = pyqtSignal(bool)      # the page is making sound
+    backend_failed          = pyqtSignal(str)       # the Edge engine could not start
+    edge_requested          = pyqtSignal(str)       # user asked to play this page in the Edge engine
+    native_stream_requested = pyqtSignal(str)       # user asked to play this stream natively
 
     _EDGE = 7                               # invisible resize border, px
     _NEWS_W, _NEWS_H = 520, 280             # the briefing panel's largest size
@@ -9186,6 +10228,7 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         self._probe_state = 0                          # 0 not run · 1 running · 2 done
         self._probe_tries = 0
         self._warned: set[str] = set()
+        self._warned_stream_urls: set[str] = set()
         if backend == "edge":
             self._probe_state = 2               # Edge decodes H.264; nothing to probe
 
@@ -9354,6 +10397,14 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         self._note_edge.clicked.connect(self._request_edge)
         self._note_edge.hide()
         nl.addWidget(self._note_edge)
+        self._note_native = QPushButton("▶ PLAY NATIVE (HLS)")
+        self._note_native.setObjectName("BrowserTextBtn")
+        self._note_native.setFixedHeight(22)
+        self._note_native.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._note_native.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._note_native.clicked.connect(self._request_native_stream)
+        self._note_native.hide()
+        nl.addWidget(self._note_native)
         note_btn = QPushButton("OPEN IN PC BROWSER ↗")
         note_btn.setObjectName("BrowserTextBtn")
         note_btn.setFixedHeight(22)
@@ -9602,6 +10653,11 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         if u.isValid() and u.scheme() in ("http", "https"):
             self.edge_requested.emit(u.toString())
 
+    def _request_native_stream(self) -> None:
+        u = self.view.url()
+        if u.isValid() and u.scheme() in ("http", "https"):
+            self.native_stream_requested.emit(u.toString())
+
     def _open_external(self) -> None:
         """User-pressed escape hatch: this page in the PC's own browser."""
         u = self.view.url()
@@ -9650,6 +10706,19 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         self._check_notice()
 
     def _check_notice(self, host: str | None = None) -> None:
+        current_url = self.view.url().toString()
+        if is_stream_url(current_url):
+            if current_url not in self._warned_stream_urls:
+                self._warned_stream_urls.add(current_url)
+                self._note_text.setText(
+                    "Stream detected — play natively via yt-dlp + Qt Multimedia "
+                    "for reliable playback without loading the web player."
+                )
+                self._note_edge.hide()
+                self._note_native.show()
+                self._notice.show()
+            return
+        self._note_native.hide()
         if self._backend != "qt" or self._probe_state != 2:
             return
         host = (host if host is not None else self.view.url().host() or "").lower()
@@ -9713,6 +10782,689 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
                 self.showNormal()
         except Exception:
             pass
+        super().closeEvent(ev)
+        self.closed.emit()
+
+
+def _stream_stylesheet() -> str:
+    return f"""
+        QWidget#AuraStreamWin {{ background: {C.DARK}; }}
+        QFrame#StreamBody {{ background: {C.DARK}; border: 1px solid {C.BORDER_B}; }}
+        QWidget#StreamHdr {{ background: {C.DARK}; border-bottom: 1px solid {C.BORDER}; }}
+        QWidget#StreamBar {{ background: {C.DARK}; border-bottom: 1px solid {C.BORDER}; }}
+        QLabel#StreamBadge {{
+            color: {C.BG}; background: {C.PRI};
+            padding: 1px 6px; border: none;
+        }}
+        QLabel#StreamStatus {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
+        QPushButton#StreamBtn, QPushButton#StreamTextBtn {{
+            background: {C.PANEL}; color: {C.PRI};
+            border: 1px solid {C.PRI_DIM}; border-radius: 0px;
+        }}
+        QPushButton#StreamTextBtn {{ padding: 0 10px; }}
+        QPushButton#StreamBtn:hover, QPushButton#StreamTextBtn:hover {{
+            background: {C.PRI_GHO}; border: 1px solid {C.PRI};
+        }}
+        QPushButton#StreamClose {{ background: transparent; color: {C.TEXT_DIM}; border: none; }}
+        QPushButton#StreamClose:hover {{ color: {C.MUTED_C}; }}
+        QFrame#StreamOverlay {{ background: rgba(0, 0, 0, 225); border: none; }}
+        QLabel#StreamOverlayTitle {{ color: {C.PRI}; background: transparent; border: none; }}
+        QLabel#StreamOverlayDetail {{ color: {C.TEXT}; background: transparent; border: none; }}
+    """
+
+
+class _StreamResolveThread(QThread):
+    """Resolve a stream page into direct HLS/media URLs off the UI thread."""
+
+    resolved = pyqtSignal(int, object)
+    failed = pyqtSignal(int, str)
+
+    def __init__(self, request_id: int, url: str, parent=None):
+        super().__init__(parent)
+        self._request_id = int(request_id)
+        self._url = str(url or "")
+
+    def run(self) -> None:
+        try:
+            info = extract_stream_urls(self._url)
+            self.resolved.emit(self._request_id, info)
+        except Exception as exc:
+            self.failed.emit(self._request_id, str(exc) or exc.__class__.__name__)
+
+
+class _StreamHeader(QWidget):
+    """Draggable title bar for NativeStreamWindow."""
+
+    def __init__(self, win: "NativeStreamWindow"):
+        super().__init__(win._body)
+        self._win = win
+        self._off = None
+        self.setObjectName("StreamHdr")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(30)
+
+    def _movable(self) -> bool:
+        return not (self._win.isFullScreen() or self._win.isMaximized())
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self._movable():
+            h = self._win.windowHandle()
+            try:
+                if h is not None and h.startSystemMove():
+                    ev.accept()
+                    return
+            except Exception:
+                pass
+            self._off = ev.globalPosition().toPoint() - self._win.frameGeometry().topLeft()
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if (ev.buttons() & Qt.MouseButton.LeftButton) and self._off is not None and self._movable():
+            self._win.move(ev.globalPosition().toPoint() - self._off)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._off = None
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._win.toggle_maximize()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
+
+
+class NativeStreamWindow(_FramelessEdges, QWidget):
+    """Lightweight native Qt Multimedia player for OSIRIS live feeds & HLS streams.
+
+    Resolves YouTube and live stream pages via yt-dlp on a worker thread, then
+    plays the resulting HLS/media URLs directly with QMediaPlayer (avoiding
+    Chromium page overhead and QtWebEngine codec gaps on no-GPU machines).
+    """
+
+    closed = pyqtSignal()
+    audible_changed = pyqtSignal(bool)
+    browser_fallback_requested = pyqtSignal(str)
+
+    _EDGE = 7
+    _DEFAULT_W, _DEFAULT_H = 840, 500
+
+    def __init__(self, main: QWidget):
+        super().__init__(main, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self._main = main
+        self.setObjectName("AuraStreamWin")
+        self.setWindowTitle("A.U.R.A Live Stream")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(420, 280)
+
+        self._placed = False
+        self._closed = False
+        self._pre_fs_max = False
+        self._request_id = 0
+        self._source_url = ""
+        self._stream_title = ""
+        self._is_live = False
+        self._split = False
+        self._muted = False
+        self._playing = False
+        self._retries = 0
+        self._worker: _StreamResolveThread | None = None
+        self._retired_workers: set[_StreamResolveThread] = set()
+
+        self._build_ui()
+        self._apply_style()
+
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(1000)
+        self._sync_timer.timeout.connect(self._sync_split_audio)
+
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self.reload)
+
+    def _build_ui(self) -> None:
+        E = self._EDGE
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(E, E, E, E)
+        outer.setSpacing(0)
+
+        self._body = QFrame(self)
+        self._body.setObjectName("StreamBody")
+        self._body.setCursor(Qt.CursorShape.ArrowCursor)
+        outer.addWidget(self._body)
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(1, 1, 1, 1)
+        body.setSpacing(0)
+
+        self._hdr = _StreamHeader(self)
+        hl = QHBoxLayout(self._hdr)
+        hl.setContentsMargins(10, 0, 6, 0)
+        hl.setSpacing(8)
+        dot = QLabel("◈")
+        dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
+        dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(dot)
+        self._tag = QLabel("NATIVE STREAM")
+        self._tag.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1px; border: none;")
+        self._tag.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(self._tag)
+        self._title = QLabel("")
+        self._title.setFont(QFont("Courier New", 8))
+        self._title.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
+        self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(self._title, 1)
+
+        self._max_btn = QPushButton("▢")
+        self._max_btn.setObjectName("StreamClose")
+        self._max_btn.setFixedSize(22, 22)
+        self._max_btn.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        self._max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._max_btn.setToolTip("Maximise / restore")
+        self._max_btn.clicked.connect(self.toggle_maximize)
+        hl.addWidget(self._max_btn)
+
+        close = QPushButton("✕")
+        close.setObjectName("StreamClose")
+        close.setFixedSize(22, 22)
+        close.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setToolTip("Close (stops playback)")
+        close.clicked.connect(self.close)
+        hl.addWidget(close)
+        body.addWidget(self._hdr)
+
+        self._bar = QWidget(self._body)
+        self._bar.setObjectName("StreamBar")
+        self._bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bl = QHBoxLayout(self._bar)
+        bl.setContentsMargins(8, 5, 8, 5)
+        bl.setSpacing(6)
+
+        self._live_badge = QLabel("HLS")
+        self._live_badge.setObjectName("StreamBadge")
+        self._live_badge.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        bl.addWidget(self._live_badge)
+
+        self._status = QLabel("Ready")
+        self._status.setObjectName("StreamStatus")
+        self._status.setFont(QFont("Courier New", 8))
+        self._status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        bl.addWidget(self._status, 1)
+
+        def _btn(txt: str, tip: str, fn) -> QPushButton:
+            b = QPushButton(txt)
+            b.setObjectName("StreamBtn")
+            b.setFixedSize(28, 24)
+            b.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            return b
+
+        self._reload_btn = _btn("⟳", "Reconnect / refresh stream (F5)", self.reload)
+        self._mute_btn = _btn("🔊", "Mute / unmute (M)", self.toggle_mute)
+        self._fs_btn = _btn("⛶", "Fullscreen (F11 / Double-click)", self.toggle_fullscreen)
+        self._browser_btn = _btn("↗", "Open page in browser", self._open_in_browser)
+        for w in (self._reload_btn, self._mute_btn, self._fs_btn, self._browser_btn):
+            bl.addWidget(w)
+        body.addWidget(self._bar)
+
+        self._stage = QWidget(self._body)
+        self._stage.setStyleSheet("background: #000000; border: none;")
+        stage_lay = QVBoxLayout(self._stage)
+        stage_lay.setContentsMargins(0, 0, 0, 0)
+        stage_lay.setSpacing(0)
+
+        self._scene = None
+        self._video_item = None
+        self._view = None
+        self._player = None
+        self._audio_out = None
+        self._audio_player = None
+        self._split_audio_out = None
+
+        if HAVE_VIDEO:
+            self._scene = QGraphicsScene(self)
+            self._video_item = QGraphicsVideoItem()
+            self._scene.addItem(self._video_item)
+            self._view = QGraphicsView(self._scene, self._stage)
+            self._view.setStyleSheet("background: #000000; border: none;")
+            self._view.setFrameShape(QGraphicsView.Shape.NoFrame)
+            self._view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self._view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            self._view.viewport().installEventFilter(self)
+            stage_lay.addWidget(self._view, 1)
+
+            self._audio_out = QAudioOutput(self)
+            self._player = QMediaPlayer(self)
+            self._player.setVideoOutput(self._video_item)
+            self._player.setAudioOutput(self._audio_out)
+            self._video_item.nativeSizeChanged.connect(self._fit_video)
+            self._player.playbackStateChanged.connect(self._on_playback_state)
+            self._player.mediaStatusChanged.connect(self._on_media_status)
+            self._player.errorOccurred.connect(self._on_player_error)
+
+            self._split_audio_out = QAudioOutput(self)
+            self._audio_player = QMediaPlayer(self)
+            self._audio_player.setAudioOutput(self._split_audio_out)
+            self._audio_player.errorOccurred.connect(self._on_split_audio_error)
+        else:
+            miss = QLabel("Qt Multimedia playback is unavailable in this PyQt6 install.")
+            miss.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            miss.setStyleSheet(f"color: {C.TEXT_DIM}; background: #000000;")
+            stage_lay.addWidget(miss, 1)
+
+        self._overlay = QFrame(self._stage)
+        self._overlay.setObjectName("StreamOverlay")
+        ol = QVBoxLayout(self._overlay)
+        ol.setContentsMargins(24, 18, 24, 18)
+        ol.setSpacing(10)
+        ol.addStretch(1)
+        self._ov_title = QLabel("RESOLVING STREAM…")
+        self._ov_title.setObjectName("StreamOverlayTitle")
+        self._ov_title.setFont(QFont("Courier New", 10, QFont.Weight.Bold))
+        self._ov_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ol.addWidget(self._ov_title)
+        self._ov_detail = QLabel("")
+        self._ov_detail.setObjectName("StreamOverlayDetail")
+        self._ov_detail.setFont(QFont("Courier New", 8))
+        self._ov_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._ov_detail.setWordWrap(True)
+        ol.addWidget(self._ov_detail)
+
+        ov_btns = QHBoxLayout()
+        ov_btns.setSpacing(8)
+        ov_btns.addStretch(1)
+        self._ov_retry = QPushButton("RETRY")
+        self._ov_retry.setObjectName("StreamTextBtn")
+        self._ov_retry.setFixedHeight(24)
+        self._ov_retry.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._ov_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ov_retry.clicked.connect(self.reload)
+        self._ov_retry.hide()
+        ov_btns.addWidget(self._ov_retry)
+        self._ov_browser = QPushButton("OPEN IN BROWSER ↗")
+        self._ov_browser.setObjectName("StreamTextBtn")
+        self._ov_browser.setFixedHeight(24)
+        self._ov_browser.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._ov_browser.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ov_browser.clicked.connect(self._open_in_browser)
+        self._ov_browser.hide()
+        ov_btns.addWidget(self._ov_browser)
+        ov_btns.addStretch(1)
+        ol.addLayout(ov_btns)
+        ol.addStretch(1)
+        self._overlay.hide()
+
+        body.addWidget(self._stage, 1)
+
+        for seq, fn in (
+            ("M", self.toggle_mute),
+            ("F5", self.reload),
+            ("Ctrl+R", self.reload),
+            ("F11", self.toggle_fullscreen),
+            ("Escape", self._exit_fullscreen),
+        ):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+
+    def _apply_style(self) -> None:
+        self.setStyleSheet(_stream_stylesheet())
+
+    def _place(self) -> None:
+        try:
+            screen = self._main.screen() or QApplication.primaryScreen()
+            area = screen.availableGeometry()
+        except Exception:
+            area = QApplication.primaryScreen().availableGeometry()
+        w = min(self._DEFAULT_W, int(area.width() * 0.88))
+        h = min(self._DEFAULT_H, int(area.height() * 0.86))
+        w, h = max(w, self.minimumWidth()), max(h, self.minimumHeight())
+        c = self._main.frameGeometry().center()
+        x = max(area.left(), min(c.x() - w // 2, area.right() - w + 1))
+        y = max(area.top(), min(c.y() - h // 2, area.bottom() - h + 1))
+        self.setGeometry(x, y, w, h)
+
+    def present(self) -> None:
+        if not self._placed:
+            self._place()
+            self._placed = True
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _refresh_title(self) -> None:
+        fm = self._title.fontMetrics()
+        label = self._stream_title or self._source_url
+        self._title.setText(fm.elidedText(
+            f"—  {label}" if label else "",
+            Qt.TextElideMode.ElideRight, max(40, self._title.width()),
+        ))
+
+    def _sync_overlay(self) -> None:
+        if hasattr(self, "_overlay") and hasattr(self, "_stage"):
+            self._overlay.setGeometry(self._stage.rect())
+            if self._overlay.isVisible():
+                self._overlay.raise_()
+
+    def _show_overlay(self, title: str, detail: str = "", *, error: bool = False) -> None:
+        self._ov_title.setText(title)
+        self._ov_detail.setText(detail)
+        self._ov_retry.setVisible(error)
+        self._ov_browser.setVisible(error and bool(self._source_url))
+        self._sync_overlay()
+        self._overlay.show()
+        self._overlay.raise_()
+
+    def _hide_overlay(self) -> None:
+        self._overlay.hide()
+
+    def open_stream(self, url: str, label: str = "", *, muted: bool | None = None) -> None:
+        target = str(url or "").strip()
+        if not target:
+            return
+        self._closed = False
+        self._source_url = target
+        self._stream_title = str(label or "").strip()
+        self._is_live = False
+        self._retries = 0
+        if muted is not None:
+            self._muted = bool(muted)
+        self._sync_mute_ui()
+        self._refresh_title()
+        self.present()
+
+        if not HAVE_VIDEO or self._player is None:
+            self._status.setText("Qt Multimedia unavailable")
+            self._show_overlay(
+                "PLAYBACK UNAVAILABLE",
+                "Qt Multimedia is not available in this PyQt6 installation.",
+                error=True,
+            )
+            return
+
+        self._stop_media()
+        self._retry_timer.stop()
+        self._request_id += 1
+        req_id = self._request_id
+        self._live_badge.setText("HLS")
+        self._status.setText("Extracting live HLS URL via yt-dlp…")
+        self._show_overlay("RESOLVING LIVE STREAM…", "Extracting native HLS stream via yt-dlp")
+
+        if self._worker is not None and self._worker.isRunning():
+            self._retired_workers.add(self._worker)
+        worker = _StreamResolveThread(req_id, target, self)
+        worker.resolved.connect(self._on_resolved)
+        worker.failed.connect(self._on_resolve_failed)
+        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
+        self._worker = worker
+        worker.start()
+
+    def _on_worker_finished(self, worker: _StreamResolveThread) -> None:
+        self._retired_workers.discard(worker)
+        if self._worker is worker:
+            self._worker = None
+
+    def reload(self) -> None:
+        if self._source_url and not self._closed:
+            self.open_stream(self._source_url, self._stream_title, muted=self._muted)
+
+    def _stop_media(self) -> None:
+        self._sync_timer.stop()
+        self._playing = False
+        self._split = False
+        for p in (self._player, self._audio_player):
+            if p is not None:
+                try:
+                    p.stop()
+                    p.setSource(QUrl())
+                except Exception:
+                    pass
+        self._emit_audible()
+
+    def _on_resolved(self, request_id: int, info: StreamInfo) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        if not HAVE_VIDEO or self._player is None:
+            return
+        self._stream_title = info.title or self._stream_title or self._source_url
+        self._is_live = bool(info.is_live)
+        self._split = bool(info.is_split)
+        self._live_badge.setText("LIVE · HLS" if self._is_live else "NATIVE")
+        self._refresh_title()
+        self._status.setText("Connecting to stream…")
+        self._show_overlay("BUFFERING STREAM…", self._stream_title)
+
+        self._apply_mute()
+        self._player.setSource(QUrl(info.video_url))
+        if self._split and self._audio_player is not None:
+            self._audio_player.setSource(QUrl(info.audio_url))
+        self._player.play()
+        if self._split and self._audio_player is not None:
+            self._audio_player.play()
+            self._sync_timer.start()
+
+    def _on_resolve_failed(self, request_id: int, reason: str) -> None:
+        if self._closed or request_id != self._request_id:
+            return
+        self._status.setText("Extraction failed")
+        self._show_overlay(
+            "COULD NOT EXTRACT STREAM",
+            reason[:240] or "yt-dlp could not resolve a playable stream URL.",
+            error=True,
+        )
+
+    def _on_playback_state(self, state) -> None:
+        if self._closed or self._player is None:
+            return
+        self._playing = (state == QMediaPlayer.PlaybackState.PlayingState)
+        self._emit_audible()
+        if self._playing and self._player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
+            self._retries = 0
+            self._hide_overlay()
+            self._status.setText("Playing live HLS" if self._is_live else "Playing")
+
+    def _on_media_status(self, status) -> None:
+        if self._closed or self._player is None:
+            return
+        MS = QMediaPlayer.MediaStatus
+        if status in (MS.LoadedMedia, MS.BufferedMedia):
+            if self._playing:
+                self._retries = 0
+                self._hide_overlay()
+                self._status.setText("Playing live HLS" if self._is_live else "Playing")
+            if self._split and self._audio_player is not None and self._playing:
+                if self._audio_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    self._audio_player.play()
+        elif status == MS.BufferingMedia:
+            self._status.setText("Buffering…")
+            if self._split and self._audio_player is not None:
+                if self._audio_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                    self._audio_player.pause()
+        elif status == MS.EndOfMedia:
+            if self._is_live and self._retries < 2:
+                self._retries += 1
+                self._status.setText("Stream ended — reconnecting…")
+                self._retry_timer.start(2000)
+            else:
+                self._playing = False
+                self._emit_audible()
+                self._status.setText("Stream ended")
+                self._show_overlay("STREAM ENDED", self._stream_title, error=True)
+
+    def _on_player_error(self, _err, msg: str) -> None:
+        if self._closed:
+            return
+        detail = (msg or "").strip() or (self._player.errorString() if self._player else "")
+        if self._is_live and self._retries < 2:
+            self._retries += 1
+            self._status.setText("Stream interrupted — reconnecting…")
+            self._show_overlay("RECONNECTING LIVE STREAM…", detail[:200])
+            self._retry_timer.start(2000)
+            return
+        self._stop_media()
+        self._status.setText("Playback error")
+        self._show_overlay(
+            "STREAM PLAYBACK ERROR",
+            detail[:240] or "Qt Multimedia could not play this stream.",
+            error=True,
+        )
+
+    def _on_split_audio_error(self, _err, msg: str) -> None:
+        if not self._closed and msg:
+            print(f"[Stream] Split audio warning: {msg}")
+
+    def _sync_split_audio(self) -> None:
+        if not (self._split and self._player and self._audio_player):
+            return
+        try:
+            PS = QMediaPlayer.PlaybackState
+            if self._player.playbackState() != PS.PlayingState:
+                return
+            if self._player.mediaStatus() == QMediaPlayer.MediaStatus.BufferingMedia:
+                if self._audio_player.playbackState() == PS.PlayingState:
+                    self._audio_player.pause()
+                return
+            if self._audio_player.playbackState() != PS.PlayingState:
+                self._audio_player.play()
+                return
+            if self._player.isSeekable() and self._audio_player.isSeekable():
+                drift = self._audio_player.position() - self._player.position()
+                if abs(drift) > 450:
+                    self._audio_player.setPosition(self._player.position())
+        except Exception:
+            pass
+
+    def _fit_video(self, *_a) -> None:
+        if not (self._video_item and self._view and self._scene):
+            return
+        try:
+            view = self._view.viewport().size()
+            if view.width() <= 0 or view.height() <= 0:
+                return
+            native = self._video_item.nativeSize()
+            if native.isEmpty():
+                w, h = float(view.width()), float(view.height())
+            else:
+                scale = min(view.width() / native.width(),
+                            view.height() / native.height())
+                w, h = native.width() * scale, native.height() * scale
+            self._video_item.setSize(QSizeF(w, h))
+            self._scene.setSceneRect(0, 0, w, h)
+            self._view.centerOn(self._video_item)
+        except Exception:
+            pass
+
+    def _sync_mute_ui(self) -> None:
+        self._mute_btn.setText("🔇" if self._muted else "🔊")
+
+    def _apply_mute(self) -> None:
+        if self._audio_out is not None:
+            self._audio_out.setMuted(True if self._split else self._muted)
+        if self._split_audio_out is not None:
+            self._split_audio_out.setMuted(self._muted)
+        self._sync_mute_ui()
+        self._emit_audible()
+
+    def _emit_audible(self) -> None:
+        self.audible_changed.emit(bool(self._playing and not self._muted))
+
+    def toggle_mute(self) -> None:
+        self._muted = not self._muted
+        self._apply_mute()
+
+    def _open_in_browser(self) -> None:
+        if not self._source_url:
+            return
+        self.browser_fallback_requested.emit(self._source_url)
+
+    def _set_chrome(self, on: bool) -> None:
+        self._hdr.setVisible(on)
+        self._bar.setVisible(on)
+        m = self._EDGE if on else 0
+        self.layout().setContentsMargins(m, m, m, m)
+
+    def toggle_maximize(self) -> None:
+        if self.isFullScreen():
+            return
+        if self.isMaximized():
+            self.showNormal()
+            self._max_btn.setText("▢")
+        else:
+            self.showMaximized()
+            self._max_btn.setText("❐")
+
+    def toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self._exit_fullscreen()
+        else:
+            self._pre_fs_max = self.isMaximized()
+            self._set_chrome(False)
+            self.showFullScreen()
+
+    def _exit_fullscreen(self) -> None:
+        if not self.isFullScreen():
+            return
+        self._set_chrome(True)
+        if self._pre_fs_max:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    def eventFilter(self, watched, event):
+        if self._view is not None and watched is self._view.viewport():
+            et = event.type()
+            if et == QEvent.Type.Resize:
+                self._fit_video()
+            elif et == QEvent.Type.MouseButtonDblClick:
+                self.toggle_fullscreen()
+                return True
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._refresh_title()
+        self._sync_overlay()
+        self._fit_video()
+
+    def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._request_id += 1
+        self._retry_timer.stop()
+        self._stop_media()
+        for w in list(self._retired_workers) + ([self._worker] if self._worker is not None else []):
+            try:
+                if w is not None and w.isRunning():
+                    w.wait(1200)
+            except Exception:
+                pass
+
+    def closeEvent(self, ev):
+        self._closed = True
+        self._request_id += 1
+        self._retry_timer.stop()
+        self._stop_media()
+        if self.isFullScreen():
+            self._set_chrome(True)
+            self.showNormal()
         super().closeEvent(ev)
         self.closed.emit()
 
@@ -10097,6 +11849,7 @@ class _FxDragHeader(QWidget):
     def mouseMoveEvent(self, event):
         if (self._drag_offset is not None
                 and event.buttons() & Qt.MouseButton.LeftButton):
+            self._panel.user_moved = True
             self._panel.move_clamped(
                 event.globalPosition().toPoint() - self._drag_offset
             )
@@ -10336,7 +12089,7 @@ class _FxGraphCanvas(QWidget):
             tooltip = QRectF(box_x, box_y, box_w, box_h)
             painter.setPen(QPen(qcol(C.PRI, 190), 1))
             painter.setBrush(QBrush(qcol(C.DARK, 246)))
-            painter.drawRoundedRect(tooltip, 3, 3)
+            painter.drawRect(tooltip)
             painter.setPen(qcol(C.TEXT))
             painter.drawText(tooltip.adjusted(7, 4, -7, -4),
                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -10394,7 +12147,7 @@ class _FxGraphCanvas(QWidget):
         super().leaveEvent(event)
 
 
-class FxGraphPanel(QWidget):
+class FxGraphPanel(_FramelessEdges, QWidget):
     closed = pyqtSignal()
 
     def __init__(self, main, size: QSize):
@@ -10402,34 +12155,31 @@ class FxGraphPanel(QWidget):
         self._main = main
         self._closed = False
         self.has_data = False
+        self.user_moved = False
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
         self._set_up_ui()
         self.resize(size)
         self.setMinimumSize(280, 160)
 
     def _set_up_ui(self) -> None:
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(2, 2, 2, 2)
+        outer.setContentsMargins(6, 5, 6, 6)
         outer.setSpacing(2)
 
         header = _FxDragHeader(self)
         header.setFixedHeight(25)
         header.setStyleSheet("background: transparent;")
         header_row = QHBoxLayout(header)
-        header_row.setContentsMargins(8, 0, 5, 0)
+        header_row.setContentsMargins(8, 0, 4, 0)
         header_row.setSpacing(5)
-        title = QLabel("USD / INR")
-        title.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        title = QLabel("◈  USD / INR")
+        title.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
         header_row.addWidget(title)
         header_row.addStretch()
-        close = QPushButton("×")
-        close.setFixedSize(20, 20)
-        close.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(
-            f"QPushButton {{ color: {C.TEXT_DIM}; background: transparent; "
-            f"border: none; }} QPushButton:hover {{ color: {C.PRI}; }}"
-        )
+        close = QPushButton("✕")
+        _style_angular_close_btn(close, "Close USD / INR chart")
         close.clicked.connect(self.close)
         header_row.addWidget(close)
         outer.addWidget(header)
@@ -10486,7 +12236,7 @@ class FxGraphPanel(QWidget):
             button.setStyleSheet(
                 f"QPushButton {{ color: {C.BG if active else C.PRI}; "
                 f"background: {C.PRI if active else 'transparent'}; "
-                f"border: 1px solid {C.PRI}; border-radius: 2px; padding: 0; }}"
+                f"border: 1px solid {C.PRI}; border-radius: 0px; padding: 0; }}"
                 f"QPushButton:hover {{ background: {C.PRI_GHO}; }}"
             )
 
@@ -10572,21 +12322,7 @@ class FxGraphPanel(QWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width, height = float(self.width()), float(self.height())
-        margin, cut = 1.5, 11.0
-        frame = QPainterPath()
-        frame.moveTo(margin + cut, margin)
-        frame.lineTo(width - margin - cut, margin)
-        frame.lineTo(width - margin, margin + cut)
-        frame.lineTo(width - margin, height - margin - cut)
-        frame.lineTo(width - margin - cut, height - margin)
-        frame.lineTo(margin + cut, height - margin)
-        frame.lineTo(margin, height - margin - cut)
-        frame.lineTo(margin, margin + cut)
-        frame.closeSubpath()
-        painter.setBrush(QBrush(qcol(C.DARK, 247)))
-        painter.setPen(QPen(qcol(C.PRI), 2))
-        painter.drawPath(frame)
+        _paint_hud_frame(painter, QRectF(self.rect()), cut=11.0, header_h=30.0, fan_side="right")
         painter.end()
 
     def closeEvent(self, event):
@@ -10619,6 +12355,7 @@ class _NewsVideoHeader(QWidget):
     def mouseMoveEvent(self, event):
         if (event.buttons() & Qt.MouseButton.LeftButton
                 and self._drag_offset is not None):
+            self._panel.user_moved = True
             self._panel.move_clamped(
                 event.globalPosition().toPoint() - self._drag_offset
             )
@@ -10631,10 +12368,10 @@ class _NewsVideoHeader(QWidget):
         super().mouseReleaseEvent(event)
 
 
-class NewsVideoPanel(QWidget):
+class NewsVideoPanel(_FramelessEdges, QWidget):
     CHANNEL_HANDLE = "@RepublicWorld"
     CHANNEL_ID: str | None = None
-    _DEFAULT_W, _DEFAULT_H = 720, 420
+    _DEFAULT_W, _DEFAULT_H = 560, 340
 
     closed = pyqtSignal()
 
@@ -10650,11 +12387,14 @@ class NewsVideoPanel(QWidget):
         self._closed = False
         self._main_minimized = False
         self._user_unmuted = False
+        self.user_moved = False
         self._speaking = bool(getattr(main.hud, "speaking", False))
         self._current_title = ""
         self.setObjectName("NewsVideoPanel")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(320, 210)
         self._place_over_news(news_panel)
 
         outer = QVBoxLayout(self)
@@ -10687,14 +12427,18 @@ class NewsVideoPanel(QWidget):
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
         )
         header_layout.addWidget(self._title, 1)
-        close_button = QPushButton("×")
-        close_button.setFixedSize(24, 24)
-        close_button.setFont(QFont("Courier New", 12, QFont.Weight.Bold))
-        close_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_button.setStyleSheet(f"""
-            QPushButton {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
-            QPushButton:hover {{ color: {C.MUTED_C}; }}
-        """)
+
+        self._unmute_button = QPushButton("UNMUTE")
+        self._unmute_button.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        self._unmute_button.setFixedHeight(18)
+        self._unmute_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._unmute_button.setToolTip("Toggle Live TV audio")
+        self._unmute_button.clicked.connect(self._toggle_audio)
+        self._sync_unmute_button()
+        header_layout.addWidget(self._unmute_button)
+
+        close_button = QPushButton("✕")
+        _style_angular_close_btn(close_button, "Close Live TV")
         close_button.clicked.connect(self.close)
         header_layout.addWidget(close_button)
         outer.addWidget(self._header)
@@ -10703,26 +12447,13 @@ class NewsVideoPanel(QWidget):
         if self._using_edge:
             self._profile = None
             self._view = _EdgeView(self)
+            self._view.add_document_script(self._PLAYER_JS)
             self._page = self._view.page()
             self._view.failed.connect(self._on_edge_failed)
             self._view.loadFinished.connect(self._on_page_load_finished)
         else:
             self._create_qt_view()
         outer.addWidget(self._view, 1)
-
-        self._unmute_button = QPushButton("UNMUTE", self._view)
-        self._unmute_button.setFont(QFont("Courier New", 10, QFont.Weight.Bold))
-        self._unmute_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._unmute_button.setStyleSheet(f"""
-            QPushButton {{
-                color: {C.BG}; background: {C.PRI};
-                border: 1px solid {C.PRI}; border-radius: 3px;
-                padding: 8px 18px;
-            }}
-            QPushButton:hover {{ background: {C.ACC2}; border-color: {C.ACC2}; }}
-        """)
-        self._unmute_button.clicked.connect(self._unmute)
-        self._unmute_button.raise_()
 
         self._candidate_timer = QTimer(self)
         self._candidate_timer.setSingleShot(True)
@@ -10735,15 +12466,13 @@ class NewsVideoPanel(QWidget):
         self._poll_timer.setInterval(500)
         self._poll_timer.timeout.connect(self._poll_player)
 
+        self.setMask(_hud_frame_region(self.rect(), cut=12.0))
         self.show()
         self.raise_()
-        # Page load + renderer start-up are the heavy part. Begin them once the
-        # window has finished gliding in (a child timer, so it dies with the
-        # panel) rather than in the same tick as its open animation.
         self._first_play_timer = QTimer(self)
         self._first_play_timer.setSingleShot(True)
         self._first_play_timer.timeout.connect(self._first_play)
-        self._first_play_timer.start((_MO_WIN_IN_MS + 80) if _MOTION_ON else 0)
+        self._first_play_timer.start(0)
 
     def _first_play(self) -> None:
         if not self._closed:
@@ -10752,6 +12481,7 @@ class NewsVideoPanel(QWidget):
     def _create_qt_view(self) -> None:
         self._profile = QWebEngineProfile("aura_news_video", self)
         self._page = _BrowserPage(self._profile, self)
+        self._page.setBackgroundColor(QColor("#000000"))
         self._profile.setHttpUserAgent(re.sub(
             r"\s*QtWebEngine/[\d.]+", "", self._profile.httpUserAgent()
         ))
@@ -10785,12 +12515,7 @@ class NewsVideoPanel(QWidget):
         self._using_edge = False
         self._create_qt_view()
         self._outer_layout.insertWidget(1, self._view, 1)
-        self._unmute_button.setParent(self._view)
-        if self._user_unmuted:
-            self._unmute_button.hide()
-        else:
-            self._unmute_button.show()
-        self._unmute_button.raise_()
+        self._sync_unmute_button()
         old_view.deleteLater()
         self._play_next()
 
@@ -10808,20 +12533,65 @@ class NewsVideoPanel(QWidget):
         self._apply_audio_state()
 
     def _place_over_news(self, news_panel: QWidget) -> None:
+        cw = self._main.centralWidget()
+        main_pos = self._main.mapToGlobal(QPoint(0, 0))
+        cw_pos = cw.mapToGlobal(QPoint(0, 0)) if cw is not None else main_pos
+        cw_w = cw.width() if cw is not None else self._main.width()
+        cw_h = cw.height() if cw is not None else self._main.height()
+
+        top_y = 102
+        try:
+            top_y = self._main._title_bar.height() + self._main._header_w.height() + 10
+        except Exception:
+            pass
         weather = getattr(self._main, "_weather_widget", None)
         if weather is not None and weather.isVisible():
-            anchor = weather.mapToGlobal(QPoint(weather.width() + 10, 0))
+            top_y = max(top_y, weather.y() + weather.height() + 10)
+
+        reactor_left = cw_w // 2 - 220
+        hud = getattr(self._main, "hud", None)
+        if hud is not None:
+            try:
+                cx, _cy, R = hud.reactor_geometry()
+                hud_off = hud.mapTo(cw, QPoint(0, 0)) if cw is not None else QPoint(0, 0)
+                reactor_left = int(hud_off.x() + cx - R * (REACTOR_BUTTON_RING_SCALE + 0.22))
+            except Exception:
+                pass
+
+        bottom_lim = cw_h - 174
+        stats = getattr(self._main, "_stats_box", None)
+        if stats is not None and stats.isVisible() and cw is not None:
+            try:
+                bottom_lim = min(bottom_lim, stats.mapTo(cw, QPoint(0, 0)).y() - 10)
+            except Exception:
+                pass
+
+        avail_w = max(320, reactor_left - 28)
+        avail_h = max(210, bottom_lim - top_y)
+        width = min(self._DEFAULT_W, avail_w)
+        if avail_h >= 390:
+            height = min(self._DEFAULT_H, max(220, int((avail_h - 10) * 0.54)))
         else:
-            anchor = self._main.mapToGlobal(QPoint(12, 64))
+            height = min(self._DEFAULT_H, avail_h)
+        anchor = QPoint(cw_pos.x() + 16, cw_pos.y() + top_y)
+
         screen = QApplication.screenAt(anchor) or self._main.screen()
         if screen is None:
             screen = QApplication.primaryScreen()
         area = screen.availableGeometry()
-        width = min(self._DEFAULT_W, area.width())
-        height = min(self._DEFAULT_H, area.height())
+        width = min(width, area.width())
+        height = min(height, area.height())
         x = max(area.left(), min(anchor.x(), area.right() - width + 1))
         y = max(area.top(), min(anchor.y(), area.bottom() - height + 1))
         self.setGeometry(x, y, width, height)
+
+    def reposition(self) -> None:
+        if self._closed:
+            return
+        if self.user_moved:
+            self.move_clamped(self.pos())
+        else:
+            self._place_over_news(None)
 
     def move_clamped(self, point: QPoint) -> None:
         screen = QApplication.screenAt(self.frameGeometry().center())
@@ -10834,33 +12604,14 @@ class NewsVideoPanel(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "_unmute_button") and self._view is not None:
-            self._unmute_button.adjustSize()
-            self._unmute_button.move(
-                (self._view.width() - self._unmute_button.width()) // 2,
-                (self._view.height() - self._unmute_button.height()) // 2,
-            )
-            self._unmute_button.raise_()
+        self.setMask(_hud_frame_region(self.rect(), cut=12.0))
         self._refresh_title()
 
     def paintEvent(self, _event):
         painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(C.DARK))
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        width, height = float(self.width()), float(self.height())
-        margin, cut = 1.5, 12.0
-        frame = QPainterPath()
-        frame.moveTo(margin + cut, margin)
-        frame.lineTo(width - margin - cut, margin)
-        frame.lineTo(width - margin, margin + cut)
-        frame.lineTo(width - margin, height - margin - cut)
-        frame.lineTo(width - margin - cut, height - margin)
-        frame.lineTo(margin + cut, height - margin)
-        frame.lineTo(margin, height - margin - cut)
-        frame.lineTo(margin, margin + cut)
-        frame.closeSubpath()
-        painter.setBrush(QBrush(qcol(C.DARK, 246)))
-        painter.setPen(QPen(qcol(C.PRI), 2))
-        painter.drawPath(frame)
+        _paint_hud_frame(painter, QRectF(self.rect()), cut=12.0, header_h=38.0, fan_side="left")
         painter.end()
 
     def _set_title(self, title: str) -> None:
@@ -10893,9 +12644,9 @@ class NewsVideoPanel(QWidget):
   window.__auraUserAudio = '';
   window.__auraState = {error: '', playing: false, ended: false};
 
-  var css = document.createElement('style');
-  css.textContent =
-    'html,body{overflow:hidden!important;background:#000!important}' +
+  var cssText =
+    'html,body,ytd-app{overflow:hidden!important;background:#000!important}' +
+    '#page-manager{margin:0!important}' +
     'ytd-masthead,#masthead-container,#secondary,#below,#comments,#related,' +
     'ytd-miniplayer,tp-yt-iron-overlay-backdrop,ytd-consent-bump-v2-lightbox,' +
     'ytd-mealbar-promo-renderer,.ytp-ce-element,.ytp-endscreen-content,' +
@@ -10907,7 +12658,16 @@ class NewsVideoPanel(QWidget):
     'video.html5-main-video{width:100%!important;height:100%!important;' +
     'left:0!important;top:0!important;object-fit:contain!important}' +
     '.ytp-chrome-bottom{width:calc(100vw - 24px)!important;left:12px!important}';
-  (document.head || document.documentElement).appendChild(css);
+  function installCss() {
+    var root = document.head || document.documentElement;
+    if (!root) { setTimeout(installCss, 10); return; }
+    if (document.getElementById('__auraPlayerCss')) return;
+    var css = document.createElement('style');
+    css.id = '__auraPlayerCss';
+    css.textContent = cssText;
+    root.appendChild(css);
+  }
+  installCss();
 
   // The player's own speaker button / volume slider / "m" key used to be
   // undone by tick() within half a second (it forced the page back to the
@@ -11095,9 +12855,10 @@ class NewsVideoPanel(QWidget):
         native = result.get("userAudio")
         if native == "on" and not self._user_unmuted:
             self._user_unmuted = True
-            self._unmute_button.hide()
+            self._sync_unmute_button()
         elif native == "off" and self._user_unmuted:
             self._user_unmuted = False
+            self._sync_unmute_button()
         if sequence != self._candidate_seq:
             return
         if result.get("error") or result.get("ended"):
@@ -11107,11 +12868,43 @@ class NewsVideoPanel(QWidget):
         elif result.get("playing"):
             self._candidate_timer.stop()
 
+    def _sync_unmute_button(self) -> None:
+        btn = getattr(self, "_unmute_button", None)
+        if btn is None:
+            return
+        if self._user_unmuted:
+            btn.setText("MUTE")
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    color: {C.PRI}; background: transparent;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
+                    padding: 0px 7px;
+                }}
+                QPushButton:hover {{ border-color: {C.PRI}; background: {C.PRI_GHO}; }}
+            """)
+        else:
+            btn.setText("UNMUTE")
+            btn.setStyleSheet(f"""
+                QPushButton {{
+                    color: {C.BG}; background: {C.PRI};
+                    border: 1px solid {C.PRI}; border-radius: 0px;
+                    padding: 0px 7px;
+                }}
+                QPushButton:hover {{ background: {C.ACC2}; border-color: {C.ACC2}; }}
+            """)
+
+    def _toggle_audio(self) -> None:
+        if self._closed:
+            return
+        self._user_unmuted = not self._user_unmuted
+        self._sync_unmute_button()
+        self._apply_audio_state()
+
     def _unmute(self) -> None:
         if self._closed:
             return
         self._user_unmuted = True
-        self._unmute_button.hide()
+        self._sync_unmute_button()
         self._apply_audio_state()
 
     def set_speaking(self, speaking: bool) -> None:
@@ -11941,8 +13734,8 @@ class _NmFrame(_MoPanel):
         path.closeSubpath()
 
         body = _NmGrad(r.topLeft(), r.bottomLeft())
-        body.setColorAt(0.0, QColor(11, 19, 25, 244))
-        body.setColorAt(1.0, QColor(3, 7, 10, 250))
+        body.setColorAt(0.0, QColor(8, 6, 4, 244))
+        body.setColorAt(1.0, QColor(2, 2, 2, 250))
         p.fillPath(path, body)
 
         glow = _NmGrad(r.topLeft(), QPointF(r.left(), r.top() + 90))
@@ -11995,28 +13788,28 @@ def _neural_qss() -> str:
 #nmRoot QLabel {{ background: transparent; border: 0; color: {C.TEXT_MED};
     font-family: {mono}; font-size: 8pt; }}
 #nmRoot QLabel#nmTitle {{ color: {pri}; }}
-#nmRoot QLabel#nmDot {{ background: {pri}; border-radius: 4px; }}
-#nmRoot QLabel#nmBar {{ background: {pri}; border-radius: 1px; }}
+#nmRoot QLabel#nmDot {{ background: {pri}; border-radius: 0px; }}
+#nmRoot QLabel#nmBar {{ background: {pri}; border-radius: 0px; }}
 #nmRoot QLabel#nmSection {{ color: {C.TEXT_MED}; }}
 #nmRoot QLabel#nmHint {{ color: {C.TEXT_DIM}; font-size: 7pt; }}
 #nmRoot QLabel#nmRowLabel {{ color: {C.TEXT}; }}
 #nmRoot QLabel#nmRowValue {{ color: {pri}; font-weight: bold; }}
 #nmRoot QLabel#nmStats {{ color: {C.TEXT_DIM}; font-size: 7pt;
     background: {_nm_rgba('#000000', 130)}; border: 1px solid {C.BORDER};
-    border-radius: 3px; padding: 4px 6px; }}
+    border-radius: 0px; padding: 4px 6px; }}
 #nmRoot QLabel#nmInspector {{ color: {C.TEXT_MED}; background: {_nm_rgba(pri, 18)};
-    border: 0; border-left: 2px solid {pri}; border-radius: 3px; padding: 8px 10px; }}
+    border: 0; border-left: 2px solid {pri}; border-radius: 0px; padding: 8px 10px; }}
 #nmRoot QLabel#nmProgress {{ color: {pri}; font-size: 7pt; }}
 
 #nmRoot QPushButton {{ font-family: {mono}; font-size: 8pt; font-weight: bold;
     color: {pri}; background: {_nm_rgba(pri, 16)}; border: 1px solid {dim};
-    border-radius: 4px; padding: 6px 10px; }}
+    border-radius: 0px; padding: 6px 10px; }}
 #nmRoot QPushButton:hover {{ background: {_nm_rgba(pri, 46)}; border-color: {pri}; color: {C.WHITE}; }}
 #nmRoot QPushButton:pressed {{ background: {_nm_rgba(pri, 80)}; }}
 #nmRoot QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER};
     background: transparent; }}
-#nmRoot QPushButton#nmPrimary {{ color: #060a0d; background: {pri}; border: 1px solid {pri}; }}
-#nmRoot QPushButton#nmPrimary:hover {{ background: {C.WHITE}; border-color: {C.WHITE}; color: #060a0d; }}
+#nmRoot QPushButton#nmPrimary {{ color: #040404; background: {pri}; border: 1px solid {pri}; }}
+#nmRoot QPushButton#nmPrimary:hover {{ background: {C.WHITE}; border-color: {C.WHITE}; color: #040404; }}
 #nmRoot QPushButton#nmPrimary:pressed {{ background: {C.TEXT_MED}; }}
 #nmRoot QPushButton#nmPrimary:disabled {{ color: {C.TEXT_DIM}; background: {_nm_rgba(pri, 10)};
     border: 1px solid {C.BORDER}; }}
@@ -12026,37 +13819,37 @@ def _neural_qss() -> str:
 #nmRoot QPushButton#nmTrayHead {{ color: {pri}; background: transparent; border: 0;
     text-align: left; padding: 2px 0; font-size: 9pt; }}
 #nmRoot QPushButton#nmTrayHead:hover {{ color: {C.WHITE}; background: transparent; }}
-#nmRoot QPushButton#nmChip {{ background: transparent; border: 0; border-radius: 3px;
+#nmRoot QPushButton#nmChip {{ background: transparent; border: 0; border-radius: 0px;
     text-align: left; padding: 4px 6px; font-weight: normal; }}
 #nmRoot QPushButton#nmChip:hover {{ background: {_nm_rgba('#ffffff', 20)}; }}
 #nmRoot QPushButton#nmTool {{ padding: 0; font-size: 9pt; color: {pri};
-    background: {_nm_rgba('#05090c', 235)}; border: 1px solid {dim}; border-radius: 4px; }}
+    background: {_nm_rgba('#050505', 235)}; border: 1px solid {dim}; border-radius: 0px; }}
 #nmRoot QPushButton#nmTool:hover {{ background: {_nm_rgba(pri, 60)}; border-color: {pri}; color: {C.WHITE}; }}
 
 #nmRoot QLineEdit {{ background: {_nm_rgba('#000000', 150)}; color: {C.TEXT};
-    border: 1px solid {dim}; border-radius: 4px; padding: 6px 8px;
+    border: 1px solid {dim}; border-radius: 0px; padding: 6px 8px;
     font-family: {mono}; font-size: 8pt; selection-background-color: {pri}; selection-color: #000; }}
 #nmRoot QLineEdit:focus {{ border: 1px solid {pri}; background: {_nm_rgba(pri, 14)}; }}
 
 #nmRoot QComboBox {{ background: {_nm_rgba('#000000', 150)}; color: {C.TEXT};
-    border: 1px solid {dim}; border-radius: 4px; padding: 5px 30px 5px 8px;
+    border: 1px solid {dim}; border-radius: 0px; padding: 5px 30px 5px 8px;
     font-family: {mono}; font-size: 8pt; font-weight: bold; }}
 #nmRoot QComboBox:hover, #nmRoot QComboBox:on {{ border-color: {pri}; }}
 #nmRoot QComboBox::drop-down {{ border: 0; width: 26px; }}
 #nmRoot QComboBox::down-arrow {{ image: none; width: 0; height: 0; }}
-#nmRoot QComboBox QAbstractItemView {{ background: #070d12; color: {C.TEXT};
+#nmRoot QComboBox QAbstractItemView {{ background: #050505; color: {C.TEXT};
     border: 1px solid {pri}; outline: 0; padding: 2px; font-family: {mono};
     selection-background-color: {_nm_rgba(pri, 80)}; selection-color: {C.WHITE}; }}
 
-#nmRoot QSlider::groove:horizontal {{ height: 4px; background: {_nm_rgba(pri, 46)}; border-radius: 2px; }}
-#nmRoot QSlider::sub-page:horizontal {{ background: {pri}; border-radius: 2px; }}
-#nmRoot QSlider::handle:horizontal {{ width: 8px; height: 8px; margin: -5px 0;
-    background: #070d12; border: 2px solid {pri}; border-radius: 6px; }}
+#nmRoot QSlider::groove:horizontal {{ height: 4px; background: {_nm_rgba(pri, 46)}; border-radius: 0px; }}
+#nmRoot QSlider::sub-page:horizontal {{ background: {pri}; border-radius: 0px; }}
+#nmRoot QSlider::handle:horizontal {{ width: 8px; height: 10px; margin: -4px 0;
+    background: #040404; border: 2px solid {pri}; border-radius: 0px; }}
 #nmRoot QSlider::handle:horizontal:hover {{ background: {pri}; }}
 
 #nmRoot QCheckBox {{ color: {C.TEXT_MED}; spacing: 8px; font-family: {mono}; font-size: 8pt; }}
 #nmRoot QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid {dim};
-    border-radius: 3px; background: {_nm_rgba('#000000', 150)}; }}
+    border-radius: 0px; background: {_nm_rgba('#000000', 150)}; }}
 #nmRoot QCheckBox::indicator:hover {{ border-color: {pri}; }}
 #nmRoot QCheckBox::indicator:checked {{ border-color: {pri};
     background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
@@ -12066,7 +13859,7 @@ def _neural_qss() -> str:
 #nmRoot QScrollArea {{ background: transparent; border: 0; }}
 #nmRoot QWidget#nmInner {{ background: transparent; }}
 #nmRoot QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px 0; }}
-#nmRoot QScrollBar::handle:vertical {{ background: {_nm_rgba(pri, 110)}; border-radius: 3px; min-height: 28px; }}
+#nmRoot QScrollBar::handle:vertical {{ background: {_nm_rgba(pri, 110)}; border-radius: 0px; min-height: 28px; }}
 #nmRoot QScrollBar::handle:vertical:hover {{ background: {pri}; }}
 #nmRoot QScrollBar::add-line:vertical, #nmRoot QScrollBar::sub-line:vertical {{ height: 0; }}
 #nmRoot QScrollBar::add-page:vertical, #nmRoot QScrollBar::sub-page:vertical {{ background: transparent; }}
@@ -12695,6 +14488,158 @@ class NeuralMapView(QWidget):
         super().closeEvent(event)
 
 
+class _NeuralWinHeader(QWidget):
+    """Draggable title bar for the standalone resizable Neural Map window."""
+
+    def __init__(self, win: "_NeuralMapWindow"):
+        super().__init__(win)
+        self._win = win
+        self._off = None
+        self.setFixedHeight(28)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setStyleSheet(f"background: {C.BG}; border-bottom: 1px solid {C.BORDER};")
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and not (self._win.isFullScreen() or self._win.isMaximized()):
+            h = self._win.windowHandle()
+            try:
+                if h is not None and h.startSystemMove():
+                    ev.accept()
+                    return
+            except Exception:
+                pass
+            self._off = ev.globalPosition().toPoint() - self._win.frameGeometry().topLeft()
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if (ev.buttons() & Qt.MouseButton.LeftButton) and self._off is not None:
+            self._win.move(ev.globalPosition().toPoint() - self._off)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._off = None
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._win.toggle_maximize()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
+
+
+class _NeuralMapWindow(_FramelessEdges, QWidget):
+    """Resizable, closable HUD window hosting the existing NeuralMapView."""
+
+    closed_sig = pyqtSignal()
+
+    def __init__(self, view: NeuralMapView, parent_win=None):
+        super().__init__(parent_win, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self._main = parent_win
+        self._view = view
+        self._placed = False
+        self.setObjectName("NeuralMapWindow")
+        self.setWindowTitle("A.U.R.A — Neural Map")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(720, 480)
+        self.setStyleSheet(f"QWidget#NeuralMapWindow {{ background: {C.BG}; border: 1px solid {C.PRI}; }}")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(0)
+
+        hdr = _NeuralWinHeader(self)
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(10, 0, 6, 0)
+        hl.setSpacing(8)
+        dot = QLabel("◈")
+        dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
+        hl.addWidget(dot)
+        ttl = QLabel("NEURAL MAP // DRIVE TOPOLOGY")
+        ttl.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        ttl.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px; border: none;")
+        hl.addWidget(ttl)
+        hl.addStretch(1)
+
+        self._max_btn = QPushButton("▢")
+        self._max_btn.setFixedSize(20, 18)
+        self._max_btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        self._max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._max_btn.setToolTip("Maximise / restore")
+        self._max_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; border-radius: 0px; }}"
+            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; }}"
+        )
+        self._max_btn.clicked.connect(self.toggle_maximize)
+        hl.addWidget(self._max_btn)
+
+        close_btn = QPushButton("✕")
+        _style_angular_close_btn(close_btn, "Close Neural Map")
+        close_btn.clicked.connect(self.close)
+        hl.addWidget(close_btn)
+        outer.addWidget(hdr)
+
+        view.setParent(self)
+        outer.addWidget(view, 1)
+
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self._grip.setStyleSheet("background: transparent;")
+        self._grip.raise_()
+
+    def toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+            self._max_btn.setText("▢")
+        else:
+            self.showMaximized()
+            self._max_btn.setText("❐")
+
+    def present(self) -> None:
+        if not self._placed:
+            self._placed = True
+            try:
+                screen = (self._main.screen() if self._main else None) or QApplication.primaryScreen()
+                area = screen.availableGeometry()
+            except Exception:
+                area = QRect(0, 0, 1280, 800)
+            w = max(self.minimumWidth(), int(area.width() * 0.84))
+            h = max(self.minimumHeight(), int(area.height() * 0.82))
+            self.setGeometry(
+                area.left() + (area.width() - w) // 2,
+                area.top() + (area.height() - h) // 2,
+                w, h,
+            )
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if hasattr(self, "_grip"):
+            self._grip.move(max(0, self.width() - 16), max(0, self.height() - 16))
+            self._grip.raise_()
+
+    def closeEvent(self, ev):
+        if _Motion.quitting:
+            self._view.cancel_scan()
+            self._view.set_active(False)
+            super().closeEvent(ev)
+            return
+        ev.ignore()
+        self.hide()
+        self._view.set_active(False)
+        self.closed_sig.emit()
+
+
 # ═══════ NEURAL MAP MODE – END ═══════
 
 
@@ -13231,8 +15176,8 @@ class _OrbPanel(QWidget):
         path.closeSubpath()
 
         body = QLinearGradient(r.topLeft(), r.bottomLeft())
-        body.setColorAt(0.0, QColor(9, 13, 18, 242))
-        body.setColorAt(1.0, QColor(3, 5, 8, 246))
+        body.setColorAt(0.0, QColor(8, 6, 4, 242))
+        body.setColorAt(1.0, QColor(2, 2, 2, 246))
         p.fillPath(path, QBrush(body))
 
         glow = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 110))
@@ -13284,7 +15229,7 @@ class _OrbHeader(QWidget):
         super().__init__(parent)
         self.setFixedHeight(34)
         self._level_fn = level_fn
-        self._name = "AURA"
+        self._name = "A.U.R.A"
         self._state = "LISTENING"
         self._label = "LISTENING"
         self._t = 0.0
@@ -13303,7 +15248,7 @@ class _OrbHeader(QWidget):
         self._reserve += button.width() + 6
 
     def set_name(self, name: str) -> None:
-        self._name = str(name or "AURA").upper()
+        self._name = "A.U.R.A"
         self.update()
 
     def set_state(self, state: str, label: str) -> None:
@@ -13374,7 +15319,7 @@ class _OrbHeader(QWidget):
             v = max(0.0, min(1.0, v))
             h = max(2.0, v * maxh)
             p.setBrush(QBrush(qcol(col, 110 + int(120 * v))))
-            p.drawRoundedRect(QRectF(x0 + i * (bw + gap), cy - h / 2.0, bw, h), 1.2, 1.2)
+            p.drawRect(QRectF(x0 + i * (bw + gap), cy - h / 2.0, bw, h))
 
         rule = QLinearGradient(0.0, 0.0, W, 0.0)
         rule.setColorAt(0.0, qcol(col, 150))
@@ -13454,7 +15399,7 @@ class FloatingOrbOverlay(QWidget):
         self.reply = QTextBrowser()
         self.reply.setFrameShape(QFrame.Shape.NoFrame)
         self.reply.setOpenLinks(False)
-        self.reply.setFont(QFont("Segoe UI", 10))
+        self.reply.setFont(QFont("Consolas", 10))
         self.reply.setPlaceholderText("Listening…")
         self.reply.setMinimumHeight(40)
         self.reply.document().setDefaultStyleSheet(
@@ -13468,7 +15413,7 @@ class FloatingOrbOverlay(QWidget):
             }}
             QScrollBar:vertical {{ width: 6px; background: transparent; margin: 2px; }}
             QScrollBar::handle:vertical {{
-                background: {C.PRI_DIM}; border-radius: 3px; min-height: 24px;
+                background: {C.PRI_DIM}; border-radius: 0px; min-height: 24px;
             }}
             QScrollBar::handle:vertical:hover {{ background: {C.PRI}; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
@@ -13480,7 +15425,7 @@ class FloatingOrbOverlay(QWidget):
 
         self.transcript = QLabel()
         self.transcript.setWordWrap(True)
-        self.transcript.setFont(QFont("Segoe UI", 9))
+        self.transcript.setFont(QFont("Consolas", 9))
         self.transcript.setStyleSheet(
             f"QLabel {{ color: {C.ACC2}; background: transparent; }}"
         )
@@ -13496,7 +15441,7 @@ class FloatingOrbOverlay(QWidget):
         self.text_input.setStyleSheet(f"""
             QLineEdit {{
                 color: {C.WHITE}; background: rgba(0, 0, 0, 140);
-                border: 1px solid {C.BORDER_A}; border-radius: 3px; padding: 3px 8px;
+                border: 1px solid {C.BORDER_A}; border-radius: 0px; padding: 3px 8px;
                 selection-background-color: {C.PRI_DIM};
             }}
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
@@ -13724,7 +15669,7 @@ class FloatingOrbOverlay(QWidget):
         for i in range(1, 9):
             alpha = int(34 * (1.0 - i / 9.0) ** 2)
             p.setPen(QPen(qcol(accent, alpha), 1.6))
-            p.drawRoundedRect(pr.adjusted(-i, -i, i, i), 4 + i, 4 + i)
+            p.drawRect(pr.adjusted(-i, -i, i, i))
             p.drawEllipse(center, radius + i, radius + i)
         p.end()
 
@@ -13767,6 +15712,7 @@ class MainWindow(QMainWindow):
     _system_panel_sig = pyqtSignal(str)
     _system_state_sig = pyqtSignal(str, object)
     _browser_cmd_sig = pyqtSignal(str, str, str, str)   # (action, url, fallback, label)
+    _stream_cmd_sig  = pyqtSignal(str, str, str)        # (action, url, label)
     _cad_viewer_command_sig = pyqtSignal(str)
     _cad_progress_sig = pyqtSignal(str, int, str, bool)
     _cad_cancel_sig = pyqtSignal()
@@ -13784,16 +15730,25 @@ class MainWindow(QMainWindow):
     _background_dismiss_sig = pyqtSignal(str)
     _background_wake_sig = pyqtSignal()
     _background_settings_sig = pyqtSignal()
+    _startup_news_sig = pyqtSignal(str)
 
     def __init__(self, face_path: str, background_mode: bool = False):
         super().__init__()
         self._face_path = face_path
         self._background_mode = bool(background_mode)
         self._news_video_panel = None
+        self._news_video_user_closed = False
         self._agenda_panel = None
         self._calendar_dialog = None
         self._news_shutting_down = False
+        self._default_workspace_launched = False
+        self._startup_news_placeholder = "Loading today's top world news headlines…\n"
         self._fx_graph_panel = None
+        self._fx_graph_user_closed = False
+        self._fx_pinned = False
+        self._content_panel_user_closed = False
+        self._earth_user_closed = False
+        self._weather_user_closed = False
         self._fx_graph_request_id = 0
         self._fx_graph_cancel = None
         self._fx_graph_saw_speaking = False
@@ -13811,10 +15766,10 @@ class MainWindow(QMainWindow):
         # Load customization from config
         _cfg = _read_full_config()
         # NEURAL: restore the selected HUD page and drive before widgets are built.
-        self._assistant_name: str = (_cfg.get("assistant_name") or "AURA").strip()
+        self._assistant_name: str = "A.U.R.A"
         self._hud_mode = "neural" if _cfg.get("hud_mode") == "neural" else "standard"
         self._neural_drive = str(_cfg.get("neural_drive") or (_neural_drives()[0] if _neural_drives() else ""))
-        _display = self._assistant_name.upper()
+        _display = self._assistant_name
         self._background_orb = FloatingOrbOverlay(face_path, _display)
 
         # Kayıtlı UI rengini panel/stylesheet'ler kurulmadan ÖNCE uygula
@@ -13880,12 +15835,12 @@ class MainWindow(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        self._left_panel = self._build_left_panel()
-        body.addWidget(self._left_panel, stretch=0)
-
-        # Center column: HUD + resizable content panel via QSplitter
+        # Center column: full-width HUD + resizable quiz splitter
         self.hud = HudCanvas(face_path, _display)
         self.hud.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._button_ring = ReactorButtonRing(self.hud)
+        self.hud._button_ring = self._button_ring
+        self._button_ring.toggled_panel.connect(self._on_reactor_button)
         self._content_panel = self._build_content_panel()
         self._content_panel.installEventFilter(self)
         self._quiz_panel = self._build_quiz_panel()
@@ -13933,6 +15888,8 @@ class MainWindow(QMainWindow):
         self._edge_broken = False        # the Edge engine failed to start once
         self._edge_last = None           # what the Edge window was asked to open
         self._browser_auto_muted = False # did the browser close the mic, or the user?
+        self._stream_win = None          # native Qt Multimedia live stream window
+        self._stream_auto_muted = False  # did the live stream close the mic?
         self._br_last_cmd = None         # de-duplicates an echoed command
         self._br_last_t = 0.0
         self._br_buf = ""                # spoken command arriving in pieces
@@ -13940,16 +15897,23 @@ class MainWindow(QMainWindow):
         self._video_on = False           # plain flag: safe to read from plugin threads
         self._video_cont = self._build_video_surface()
 
-        # Stack: 0 = animated HUD, 1 = live camera, 2 = video
+        # Stack: 0 = animated HUD, 1 = live camera, 2 = video, 3 = neural slot
         self._hud_cam_stack = QStackedWidget()
         self._hud_cam_stack.addWidget(self.hud)
         self._hud_cam_stack.addWidget(_cam_cont)
         self._hud_cam_stack.addWidget(self._video_cont)
-        # NEURAL: append page 3 without shifting standard/camera/video indexes.
+        # NEURAL: dedicated resizable, closable Neural Map window; keep index 3
+        # populated with a stub so legacy stack indexes stay unchanged.
         self._neural_view = NeuralMapView(self.hud, _display, self._neural_drive)
-        self._neural_view.mode_back.connect(lambda: self._set_hud_mode("standard"))
         self._neural_view._drive_box.currentTextChanged.connect(self._save_neural_drive)
-        self._hud_cam_stack.addWidget(self._neural_view)
+        self._neural_stack_stub = QWidget()
+        self._hud_cam_stack.addWidget(self._neural_stack_stub)
+        self._neural_win = _NeuralMapWindow(self._neural_view, self)
+        self._neural_view.mode_back.connect(lambda: self._set_hud_mode("standard"))
+        self._neural_win.closed_sig.connect(lambda: self._set_hud_mode("standard"))
+        self._neural_win.installEventFilter(self)
+        self._neural_overlay = _NeuralMapOverlay(self._neural_view, self._neural_view)
+        self._neural_view.attach_overlay(self._neural_overlay)
 
         self._center_split = QSplitter(Qt.Orientation.Vertical)
         self._center_split.setStyleSheet(f"""
@@ -13976,15 +15940,16 @@ class MainWindow(QMainWindow):
         self._cad_progress_timer.setInterval(18000)
         self._cad_progress_timer.timeout.connect(self._cad_progress_heartbeat)
 
-        self._right_panel = self._build_right_panel()
-        body.addWidget(self._right_panel, stretch=0)
-
         root.addLayout(body, stretch=1)
 
-        # NEURAL: window-wide layer for the map — created before the floating
-        # widgets below so they stay on top of it.
-        self._neural_overlay = _NeuralMapOverlay(central, self._neural_view)
-        self._neural_view.attach_overlay(self._neural_overlay)
+        # Corner HUD cards float over the full-width radial HUD canvas
+        self._left_panel = self._build_left_panel()
+        self._left_panel.setParent(central)
+        self._stats_box.on_close = self._toggle_stats_box
+        self._stats_box.installEventFilter(self)
+        self._right_panel = self._build_right_panel()
+        self._right_panel.setParent(central)
+        self._fx_manual_open = False
 
         # Quick-access drawer (floating overlay, built after central widget layout is done)
         self._quick_drawer = self._build_quick_drawer()
@@ -14025,6 +15990,7 @@ class MainWindow(QMainWindow):
             self._background_dismiss_sig.emit
         )
         self._browser_cmd_sig.connect(self._on_browser_cmd)
+        self._stream_cmd_sig.connect(self._on_stream_cmd)
         self._cad_viewer_command_sig.connect(self._run_cad_viewer_command)
         self._cad_progress_sig.connect(self._show_cad_progress)
         self._cad_cancel_sig.connect(self._cancel_cad_progress_job)
@@ -14035,6 +16001,8 @@ class MainWindow(QMainWindow):
         self._presence_card_sig.connect(self._show_presence_card)
         # [AURA-FEATURE: cinematic-opening]
         self._cinematic_opening = CinematicOpeningOverlay(self.centralWidget())
+        self._cinematic_opening.finished.connect(self._ensure_default_workspace)
+        self._startup_news_sig.connect(self._on_startup_news_ready)
         _install_browser_guard()
         _set_browser_swallow_cb(
             lambda _u: self._log_sig.emit("SYS: Kept the page inside the in-app browser."))
@@ -14082,6 +16050,7 @@ class MainWindow(QMainWindow):
         self._room_box = _RoomWatchBox(self.centralWidget())
         self._room_box.on_close = self._room_close
         self._room_box.on_move = self._position_earth_box
+        self._room_box.installEventFilter(self)
         # God's Eye cover state: while the maximised God's Eye is up, the floating
         # panels (news video, USD/INR graph, long-response box) sit behind it.
         self._earth_cover_on = False          # True while God's Eye is maximised + visible
@@ -14090,6 +16059,10 @@ class MainWindow(QMainWindow):
         if EarthWidget is not None:
             self._earth_box = EarthWidget(self.centralWidget())
             self._earth_box.on_close = self._earth_close
+            self._earth_box.setStyleSheet(
+                f"QWidget#EarthWidget {{ background: {C.DARK}; "
+                f"border: 1px solid {C.PRI}; border-radius: 0px; }}"
+            )
             if not self._background_mode:
                 self._earth_box.show()
                 self._position_earth_box()
@@ -14144,6 +16117,7 @@ class MainWindow(QMainWindow):
         self._weather_widget = WeatherWidget(self.centralWidget())
         self._weather_widget._TOP = (self._title_bar.height()
                                      + self._header_w.height() + 12)
+        self._weather_widget.installEventFilter(self)
         if not self._background_mode:
             self._weather_widget.open_widget()
         self._notification_center = NotificationCenter()
@@ -14191,6 +16165,7 @@ class MainWindow(QMainWindow):
             self._notification_unavailable_sig.emit
         )
         self._notification_toasts.on_dismiss = lambda _notification_id: None
+        self._weather_widget.on_close = lambda: setattr(self, "_weather_user_closed", True)
         self._weather_widget.on_move = self._notification_toasts.reposition
         if (
             not self._background_mode
@@ -14219,6 +16194,11 @@ class MainWindow(QMainWindow):
         self._set_hud_mode(self._hud_mode, persist=False)
         self._mini_orb = MiniOrbWidget(self)
         self._edge_resizer = _EdgeResizer(self)
+        self._position_corner_panels()
+        self.hud._sync_button_ring_geom()
+        self._sync_reactor_buttons()
+        QTimer.singleShot(0, self._position_corner_panels)
+        QTimer.singleShot(0, self._sync_reactor_buttons)
         QTimer.singleShot(0, self._validate_existing_desktop_shortcut)
 
     def _publish_model_router_notice(self, message: str) -> None:
@@ -14495,6 +16475,7 @@ class MainWindow(QMainWindow):
             self._position_room_box()
             if self._earth_box is not None and self._earth_box.isVisible():
                 self._position_earth_box()
+        self._sync_reactor_buttons()
 
     def _on_room_lost(self) -> None:
         self._room_box.hide()
@@ -14502,6 +16483,7 @@ class MainWindow(QMainWindow):
             self._position_earth_box()
         if self._face_mode in ("prep", "lock", "enroll", "reenroll"):
             self._face_fail_open("camera lost")
+        self._sync_reactor_buttons()
 
     def _room_close(self) -> None:
         """✕ pressed: hide the box and let go of the camera."""
@@ -14513,6 +16495,7 @@ class MainWindow(QMainWindow):
             self._position_earth_box()
         if self._cam_relay:
             self.stop_camera_stream()
+        self._sync_reactor_buttons()
 
     def _toggle_room_watch(self) -> None:
         if self._face_mode in _FACE_COVER:
@@ -14522,6 +16505,7 @@ class MainWindow(QMainWindow):
         else:
             self._room_enabled = True
             self._room_start()
+        self._sync_reactor_buttons()
 
     # --- Face unlock ---------------------------------------------------------
     def _face_init(self) -> None:
@@ -14547,6 +16531,7 @@ class MainWindow(QMainWindow):
         if self._face_mode == "pending":
             self._face_mode = "off"
             self._face_gate.set()
+            QTimer.singleShot(0, self._ensure_default_workspace)
 
     def _face_lock_widgets(self) -> list:
         return [w for w in (getattr(self, "_right_panel", None),
@@ -14566,6 +16551,11 @@ class MainWindow(QMainWindow):
                     self._face_prev_enabled[w] = w.isEnabled()
                     w.setEnabled(False)
             self._room_box.hide()
+            for attr in ("_news_video_panel", "_fx_graph_panel"):
+                panel = getattr(self, attr, None)
+                if panel is not None and not getattr(panel, "_closed", True) and panel.isVisible():
+                    panel.hide()
+                    setattr(self, f"_face_parked{attr}", True)
             ov.setGeometry(self.centralWidget().rect())
             ov.show()
             ov.raise_()
@@ -14575,6 +16565,14 @@ class MainWindow(QMainWindow):
             for w, was in self._face_prev_enabled.items():
                 w.setEnabled(was)
             self._face_prev_enabled = {}
+            for attr in ("_news_video_panel", "_fx_graph_panel"):
+                parked_key = f"_face_parked{attr}"
+                if getattr(self, parked_key, False):
+                    setattr(self, parked_key, False)
+                    panel = getattr(self, attr, None)
+                    if panel is not None and not getattr(panel, "_closed", True):
+                        panel.show()
+                        panel.raise_()
 
     def _on_face_cam(self, ok: bool) -> None:
         """First camera check result (main thread)."""
@@ -14586,6 +16584,7 @@ class MainWindow(QMainWindow):
         if not ok or not self._face_cfg.get("enabled", True):
             self._face_mode = "off"
             self._face_gate.set()
+            QTimer.singleShot(0, self._ensure_default_workspace)
             return
         self._face_begin("auto")
 
@@ -14635,6 +16634,7 @@ class MainWindow(QMainWindow):
         self._face_cover(False)
         self._face_gate.set()
         self._log.append_log(f"SYS: Face unlock skipped — {reason}.")
+        QTimer.singleShot(0, self._ensure_default_workspace)
 
     def _face_unlock_ui(self, text: str) -> None:
         self._face_mode = "unlocking"
@@ -14645,6 +16645,7 @@ class MainWindow(QMainWindow):
         self._face_mode = "unlocked"
         self._face_cover(False)
         self._face_gate.set()
+        QTimer.singleShot(0, self._ensure_default_workspace)
 
     def _face_action(self) -> None:
         """The overlay's button (meaning depends on the current mode)."""
@@ -14777,7 +16778,7 @@ class MainWindow(QMainWindow):
             self._face_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    border: 1px solid {C.GREEN_D}; border-radius: 0px;
                     text-align: left; padding: 0 8px;
                 }}
                 QPushButton:hover {{ background: #002010; }}
@@ -14787,7 +16788,7 @@ class MainWindow(QMainWindow):
             self._face_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                     text-align: left; padding: 0 8px;
                 }}
                 QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
@@ -14846,17 +16847,12 @@ class MainWindow(QMainWindow):
             return
         width = min(470, max(360, cw.width() - 24))
         height = min(470, max(300, cw.height() - 24))
-        anchor = weather
-        if (getattr(self, "_hud_mode", "standard") == "neural"
-                and getattr(self, "_neural_view", None) is not None):
-            neural = self._neural_view
-            anchor = neural._panel if neural._panel.isVisible() else neural._drive_tray
-            top_left = anchor.mapToGlobal(QPoint(0, anchor.height() + 8))
-            local = cw.mapFromGlobal(top_left)
-            x, y = local.x(), local.y()
-        else:
+        if weather.isVisible():
             x = weather.x()
             y = weather.y() + weather.height() + 8
+        else:
+            x = 16
+            y = self._title_bar.height() + self._header_w.height() + 12
         x = min(max(0, x), max(0, cw.width() - width))
         if y + height > cw.height():
             y = max(0, cw.height() - height - 8)
@@ -15009,6 +17005,7 @@ class MainWindow(QMainWindow):
             b.move(max(0, cw.width() - b.width() - 16), top)
 
     def _earth_close(self) -> None:
+        self._earth_user_closed = True
         b = getattr(self, "_earth_box", None)
         if b is not None:
             b.hide()
@@ -15018,8 +17015,10 @@ class MainWindow(QMainWindow):
         if b is None:
             return
         if b.isVisible():
+            self._earth_user_closed = True
             b.hide()
         else:
+            self._earth_user_closed = False
             b.show()
             if b._maximized:
                 b.sync_parent_geometry()
@@ -15053,7 +17052,12 @@ class MainWindow(QMainWindow):
         if b.user_moved:
             b.move_clamped(b.pos())
         else:
-            b._position_compact()
+            room = getattr(self, "_room_box", None)
+            if room is not None and room.isVisible():
+                b._position_compact()
+            else:
+                top = self._title_bar.height() + self._header_w.height() + 10
+                b.move_clamped(QPoint(max(0, cw.width() - b.width() - 16), top))
 
     def _set_idle_timers_paused(self, paused: bool) -> None:
         if paused:
@@ -15078,10 +17082,44 @@ class MainWindow(QMainWindow):
             if getattr(self, "_earth_cover_timer", None) is not None and not self._earth_cover_timer.isActive():
                 self._earth_cover_timer.start()
 
+    def _leave_background_mode(self) -> None:
+        """Transition out of background mode once the main window is shown."""
+        if not getattr(self, "_background_mode", False):
+            return
+        self._background_mode = False
+        if (
+            getattr(self, "_earth_box", None) is not None
+            and not self._earth_box.isVisible()
+            and not getattr(self, "_earth_user_closed", False)
+        ):
+            self._earth_box.show()
+            self._position_earth_box()
+        if getattr(self, "_room_enabled", False) and getattr(self, "_room_thread", None) is None:
+            self._room_start()
+        if (
+            hasattr(self, "_weather_widget")
+            and not self._weather_widget.isVisible()
+            and not getattr(self, "_weather_user_closed", False)
+        ):
+            self._weather_widget.open_widget()
+        if hasattr(self, "_model_router") and _read_full_config().get("gemini_api_key"):
+            self._model_router.start_refresh()
+        if (
+            hasattr(self, "_notification_center")
+            and get_notifications_config()["notifications_enabled"]
+        ):
+            self._notification_center.start()
+
     def showEvent(self, e):
         super().showEvent(e)
+        self._leave_background_mode()
         self._set_idle_timers_paused(False)
+        orb = getattr(self, "_background_orb", None)
+        if orb is not None and orb.isVisible() and not orb._hiding:
+            orb.hide_animated()
         self._background_shown_sig.emit()
+        if not self._background_mode:
+            QTimer.singleShot(180, self._ensure_default_workspace)
 
     def changeEvent(self, e):
         super().changeEvent(e)
@@ -15097,13 +17135,17 @@ class MainWindow(QMainWindow):
                 if minimized:
                     mini.show_mini()
                     news_video = getattr(self, "_news_video_panel", None)
-                    if news_video is not None:
+                    if news_video is not None and not getattr(news_video, "_closed", True):
                         news_video.pause_for_minimize()
+                    fx_panel = getattr(self, "_fx_graph_panel", None)
+                    if fx_panel is not None and not getattr(fx_panel, "_closed", True):
+                        fx_panel.hide()
                 else:
                     mini.hide_mini()
                     news_video = getattr(self, "_news_video_panel", None)
-                    if news_video is not None:
+                    if news_video is not None and not getattr(news_video, "_closed", True):
                         news_video.resume_after_minimize()
+                    QTimer.singleShot(80, self._restore_workspace_panels)
 
     def closeEvent(self, e):
         # [AURA-FEATURE: presence-awareness]
@@ -15125,6 +17167,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             self._close_news_video()
             self._close_fx_graph(force=True)
+            self._default_workspace_launched = False
             self._set_idle_timers_paused(True)
             self._background_hidden_sig.emit()
             self.hide()
@@ -15154,7 +17197,7 @@ class MainWindow(QMainWindow):
         self._open_seq.cancel()
         self._close_news_video()
         self._close_fx_graph(force=True)
-        for _bw in (self._browser_win, self._edge_win):
+        for _bw in (self._browser_win, self._edge_win, self._stream_win):
             try:
                 if _bw is not None:
                     _bw.shutdown()
@@ -15190,6 +17233,8 @@ class MainWindow(QMainWindow):
             worker = getattr(self._neural_view, "_worker", None)
             if worker is not None and worker.isRunning():
                 worker.wait(1500)
+            if getattr(self, "_neural_win", None) is not None:
+                self._neural_win.close()
         except Exception as exc:
             print(f"[Neural] Shutdown cleanup failed: {exc}")
         super().closeEvent(e)
@@ -15221,8 +17266,56 @@ class MainWindow(QMainWindow):
             w.audible_changed.connect(self._on_browser_audible)
             w.closed.connect(self._on_browser_closed)
             w.edge_requested.connect(self._on_edge_requested)
+            w.native_stream_requested.connect(self._on_native_stream_from_browser)
             self._browser_win = w
         return self._browser_win
+
+    def _ensure_stream_window(self) -> NativeStreamWindow:
+        if self._stream_win is None:
+            w = NativeStreamWindow(self)
+            w.audible_changed.connect(self._on_stream_audible)
+            w.closed.connect(self._on_stream_closed)
+            w.browser_fallback_requested.connect(self._on_stream_browser_fallback)
+            self._stream_win = w
+        return self._stream_win
+
+    def _on_stream_browser_fallback(self, url: str) -> None:
+        if self._stream_win is not None and self._stream_win.isVisible():
+            self._stream_win.close()
+        self._open_in("edge" if self._wants_edge(url) else "qt", url, "", url)
+
+    def _on_stream_cmd(self, action: str, url: str, label: str) -> None:
+        if action == "close":
+            if self._stream_win is not None and self._stream_win.isVisible():
+                self._stream_win.close()
+                self._log.append_log("SYS: Live stream closed.")
+            return
+        win = self._ensure_stream_window()
+        win.open_stream(url, label)
+        self._log.append_log(f"SYS: Playing stream natively inside {self._assistant_name}.")
+
+    def _on_native_stream_from_browser(self, url: str) -> None:
+        for w in (self._browser_win, self._edge_win):
+            if w is not None and w.isVisible():
+                w.close()
+        self._on_stream_cmd("open", url, "")
+
+    def _on_stream_audible(self, audible: bool) -> None:
+        if audible and not self._muted:
+            self._stream_auto_muted = True
+            self._set_muted(
+                True,
+                "The live stream is playing sound — silence it, close it, "
+                "or press F4 to talk. Typing still works.",
+            )
+        elif not audible and self._stream_auto_muted:
+            self._stream_auto_muted = False
+            self._set_muted(False, "The live stream is quiet again.")
+
+    def _on_stream_closed(self) -> None:
+        if self._stream_auto_muted:
+            self._stream_auto_muted = False
+            self._set_muted(False, "The live stream was closed.")
 
     def _wants_edge(self, url: str) -> bool:
         """Sites this build of Chromium cannot play go to the Edge engine."""
@@ -15954,11 +18047,145 @@ class MainWindow(QMainWindow):
         else:
             self.showFullScreen()
 
+    def _position_corner_panels(self) -> None:
+        cw = self.centralWidget()
+        if cw is None:
+            return
+        header_bottom = 0
+        if hasattr(self, "_title_bar") and hasattr(self, "_header_w"):
+            header_bottom = self._title_bar.height() + self._header_w.height() + 8
+        lp = getattr(self, "_left_panel", None)
+        if lp is not None:
+            sb = getattr(self, "_stats_box", None)
+            lp.adjustSize()
+            lw = min(_LEFT_W, max(172, lp.sizeHint().width() or _LEFT_W))
+            lh = max(126, lp.sizeHint().height() or 146)
+            ly = max(header_bottom, cw.height() - lh - 10)
+            lp.setGeometry(10, ly, lw, lh)
+            vis = bool(sb is not None and sb.isVisible())
+            lp.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not vis)
+            if vis:
+                lp.show()
+                lp.raise_()
+        rp = getattr(self, "_right_panel", None)
+        if rp is not None:
+            rp.adjustSize()
+            rw = _RIGHT_W
+            rh = max(130, rp.sizeHint().height() or 170)
+            rx = max(0, cw.width() - rw - 10)
+            ry = max(header_bottom, cw.height() - rh - 10)
+            rp.setGeometry(rx, ry, rw, rh)
+            rp.raise_()
+
+    def _toggle_stats_box(self) -> None:
+        sb = getattr(self, "_stats_box", None)
+        lp = getattr(self, "_left_panel", None)
+        if sb is None:
+            return
+        show = not sb.isVisible()
+        sb.setVisible(show)
+        if lp is not None:
+            lp.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not show)
+            if show:
+                lp.show()
+                lp.raise_()
+                self._position_corner_panels()
+        self._sync_reactor_buttons()
+
+    def _toggle_news_panel(self) -> None:
+        cp = getattr(self, "_content_panel", None)
+        if cp is None:
+            return
+        if cp.isVisible():
+            self._content_panel_user_closed = True
+            cp.hide()
+        else:
+            self._content_panel_user_closed = False
+            if not self._content_display.toPlainText().strip():
+                self._content_title_lbl.setText("NEWS BRIEFING")
+                self._content_ts_lbl.setText(time.strftime("%H:%M:%S"))
+                self._content_display.setPlainText(
+                    "No briefing or response loaded yet.\n"
+                    "Ask A.U.R.A for today's news or run a query."
+                )
+            self._position_content_panel()
+            cp.show()
+            cp.raise_()
+        self._sync_reactor_buttons()
+
+    def _toggle_news_video(self) -> None:
+        existing = getattr(self, "_news_video_panel", None)
+        if existing is not None and not getattr(existing, "_closed", True):
+            self._news_video_user_closed = True
+            self._close_news_video()
+        else:
+            self._news_video_user_closed = False
+            self._open_news_video()
+        self._sync_reactor_buttons()
+
+    def _toggle_fx_graph_panel(self) -> None:
+        existing = getattr(self, "_fx_graph_panel", None)
+        if existing is not None and not getattr(existing, "_closed", True):
+            self._fx_user_closed_mark()
+            self._fx_manual_open = False
+            self._close_fx_graph(force=True)
+        else:
+            self._fx_graph_user_closed = False
+            self._fx_pinned = True
+            self._start_fx_graph()
+            self._fx_manual_open = True
+        self._sync_reactor_buttons()
+
+    def _on_reactor_button(self, key: str) -> None:
+        dispatch = {
+            "weather": self._toggle_weather_widget,
+            "news":    self._toggle_news_panel,
+            "livetv":  self._toggle_news_video,
+            "room":    self._toggle_room_watch,
+            "godseye": self._toggle_earth_widget,
+            "usdinr":  self._toggle_fx_graph_panel,
+            "stats":   self._toggle_stats_box,
+            "neural":  self._toggle_hud_mode,
+        }
+        fn = dispatch.get(key)
+        if callable(fn):
+            fn()
+        self._sync_reactor_buttons()
+
+    def _sync_reactor_buttons(self) -> None:
+        ring = getattr(self, "_button_ring", None)
+        if ring is None:
+            return
+        w_vis = bool(getattr(self, "_weather_widget", None) and self._weather_widget.isVisible())
+        n_vis = bool(getattr(self, "_content_panel", None) and self._content_panel.isVisible())
+        tv_vis = bool(getattr(self, "_news_video_panel", None) and not getattr(self._news_video_panel, "_closed", True))
+        rm_vis = bool(
+            (getattr(self, "_room_box", None) and self._room_box.isVisible())
+            or (getattr(self, "_room_enabled", False) and getattr(self, "_room_live", False))
+        )
+        ge_vis = bool(getattr(self, "_earth_box", None) and self._earth_box.isVisible())
+        fx_vis = bool(getattr(self, "_fx_graph_panel", None) and not getattr(self._fx_graph_panel, "_closed", True))
+        st_vis = bool(getattr(self, "_stats_box", None) and self._stats_box.isVisible())
+        nm_vis = bool(getattr(self, "_neural_win", None) and self._neural_win.isVisible())
+        ring.set_active_states({
+            "weather": w_vis,
+            "news":    n_vis,
+            "livetv":  tv_vis,
+            "room":    rm_vis,
+            "godseye": ge_vis,
+            "usdinr":  fx_vis,
+            "stats":   st_vis,
+            "neural":  nm_vis,
+        })
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         cw = self.centralWidget()
         if cw is None:
             return
+        self._position_corner_panels()
+        if hasattr(self, "hud"):
+            self.hud._sync_button_ring_geom()
         overlay = getattr(self, "_overlay", None)
         if overlay and overlay.isVisible():
             ow, oh = 460, 390
@@ -16028,6 +18255,15 @@ class MainWindow(QMainWindow):
         # Content panel — reposition if open
         if hasattr(self, '_content_panel') and self._content_panel.isVisible():
             self._position_content_panel()
+        news_video = getattr(self, "_news_video_panel", None)
+        if news_video is not None and not getattr(news_video, "_closed", True) and news_video.isVisible():
+            news_video.reposition()
+        fx_panel = getattr(self, "_fx_graph_panel", None)
+        if (fx_panel is not None and not getattr(fx_panel, "_closed", True)
+                and fx_panel.isVisible() and not getattr(fx_panel, "user_moved", False)):
+            placement = self._fx_graph_placement(fx_panel.size())
+            if placement is not None:
+                fx_panel.setGeometry(placement)
         if hasattr(self, "_cad_progress_panel") and self._cad_progress_panel.isVisible():
             self._position_cad_progress_panel()
         if hasattr(self, "_cad_question_panel") and self._cad_question_panel.isVisible():
@@ -16059,7 +18295,7 @@ class MainWindow(QMainWindow):
     def _build_header(self) -> QWidget:
         w = QWidget()
         w.setFixedHeight(54)
-        w.setStyleSheet(f"background: {C.DARK};")
+        w.setStyleSheet(f"background: {C.BG}; border-bottom: 1px solid {C.BORDER};")
         lay = QHBoxLayout(w)
         lay.setContentsMargins(16, 0, 16, 0)
         lay.setSpacing(8)
@@ -16071,31 +18307,30 @@ class MainWindow(QMainWindow):
         tl.setContentsMargins(70, 0, 70, 0)
         self._title_lbl = QLabel(_disp)
         self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        _tf = QFont("Courier New", 15, QFont.Weight.Bold)
+        _tf = QFont("Consolas", 15, QFont.Weight.Bold)
         _tf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 3)
         self._title_lbl.setFont(_tf)
         self._title_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         tl.addWidget(self._title_lbl)
         lay.addWidget(title_bar)
 
-        # NEURAL: compact mode selector lives in the existing title bar row.
-        self._standard_mode_btn = QPushButton("STANDARD")
-        self._neural_mode_btn = QPushButton("NEURAL")
+        # NEURAL: layout-swap header toggle is replaced by the NEURAL reactor button;
+        # keep the legacy attributes (hidden) so existing callers/tests do not break.
+        self._standard_mode_btn = QPushButton("STANDARD", w)
+        self._neural_mode_btn = QPushButton("NEURAL", w)
         self._hud_mode_buttons = (self._standard_mode_btn, self._neural_mode_btn)
         for button in self._hud_mode_buttons:
             button.setCheckable(True)
             button.setFixedHeight(24)
             button.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            lay.addWidget(button)
+            button.hide()
         self._standard_mode_btn.clicked.connect(lambda: self._set_hud_mode("standard"))
         self._neural_mode_btn.clicked.connect(lambda: self._set_hud_mode("neural"))
 
         # Subtitle / clock / date are no longer shown in the header, but the
         # labels are kept (hidden) because other code updates them.
-        _sub_text = ("Autonomous User Responsive Agent"
-                     if _disp in ("AURA", "A.U.R.A")
-                     else "Personal AI Assistant")
+        _sub_text = "Autonomous User Responsive Agent"
         self._sub_lbl = QLabel(_sub_text, w)
         self._sub_lbl.setFont(QFont("Courier New", 7))
         self._sub_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
@@ -16134,7 +18369,7 @@ class MainWindow(QMainWindow):
             self._update_btn = CheckUpdatesButton()
             lay.addWidget(self._update_btn)
 
-        # ── settings button (unchanged, just moved to the far right) ────────
+        # ── settings button (angular HUD styling) ───────────────────────────
         self._drawer_btn = QPushButton("⚙")
         self._drawer_btn.setFixedSize(26, 26)
         self._drawer_btn.setFont(QFont("Courier New", 11))
@@ -16142,11 +18377,11 @@ class MainWindow(QMainWindow):
         self._drawer_btn.setToolTip("Settings & Controls")
         self._drawer_btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.TEXT_DIM};
-                border: none; border-radius: 4px;
+                background: {C.DARK}; color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER}; border-radius: 0px;
             }}
-            QPushButton:hover {{ color: {C.PRI}; }}
-            QPushButton:checked {{ color: {C.PRI}; background: {C.PRI_GHO}; }}
+            QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; }}
+            QPushButton:checked {{ color: {C.PRI}; background: {C.PRI_GHO}; border-color: {C.PRI}; }}
         """)
         self._drawer_btn.setCheckable(True)
         self._drawer_btn.clicked.connect(self._toggle_drawer)
@@ -16167,9 +18402,10 @@ class MainWindow(QMainWindow):
         except Exception as _exc:  # noqa: BLE001 — never fatal
             print(f"[Updater] Controller init failed: {_exc}")
 
-    # NEURAL: page 3 is the only new stack page; standard remains page 0.
+    # HUD layout is always the radial reactor core (page 0); Neural Map opens
+    # in its dedicated resizable window rather than swapping the main layout.
     def _hud_home_index(self) -> int:
-        return 3 if getattr(self, "_hud_mode", "standard") == "neural" else 0
+        return 0
 
     def _save_neural_drive(self, drive: str):
         self._neural_drive = str(drive or self._neural_drive)
@@ -16189,21 +18425,27 @@ class MainWindow(QMainWindow):
             button.setStyleSheet(
                 f"QPushButton {{ background: {C.PRI_GHO if on else C.PANEL2}; "
                 f"color: {C.PRI if on else C.TEXT_DIM}; border: 1px solid "
-                f"{C.PRI if on else C.BORDER}; border-radius: 3px; padding: 2px 5px; }}"
+                f"{C.PRI if on else C.BORDER}; border-radius: 0px; padding: 2px 5px; }}"
                 f"QPushButton:hover {{ color: {C.TEXT}; border-color: {C.PRI}; }}"
             )
 
     def _set_hud_mode(self, mode: str, persist: bool = True):
-        # NEURAL: never disturb camera/video pages while changing the preference.
+        # NEURAL: route external/internal "neural" calls to the Neural Map window
+        # instead of replacing the central HUD layout.
         self._hud_mode = "neural" if mode == "neural" else "standard"
         self._refresh_hud_mode_buttons()
-        if self._hud_mode == "neural":
-            self._ensure_maximised()
         current = self._hud_cam_stack.currentIndex() if hasattr(self, "_hud_cam_stack") else -1
         if current in (0, 3) or current < 0:
-            self._hud_cam_stack.setCurrentIndex(self._hud_home_index())
+            self._hud_cam_stack.setCurrentIndex(0)
+        nwin = getattr(self, "_neural_win", None)
         if hasattr(self, "_neural_view"):
             self._neural_view.set_active(self._hud_mode == "neural")
+        if nwin is not None:
+            if self._hud_mode == "neural":
+                if not (getattr(self, "_background_mode", False) and not self.isVisible()):
+                    nwin.present()
+            elif nwin.isVisible():
+                nwin.hide()
         if persist:
             try:
                 data = _read_full_config()
@@ -16212,6 +18454,7 @@ class MainWindow(QMainWindow):
                 API_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
             except Exception as exc:
                 print(f"[Neural] Mode preference could not be saved: {exc}")
+        self._sync_reactor_buttons()
 
     def _ensure_maximised(self):
         """The neural map needs the whole screen: keep the window maximised."""
@@ -16223,7 +18466,9 @@ class MainWindow(QMainWindow):
             self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
 
     def _toggle_hud_mode(self):
-        self._set_hud_mode("standard" if self._hud_mode == "neural" else "neural")
+        nwin = getattr(self, "_neural_win", None)
+        currently_open = bool(nwin is not None and nwin.isVisible()) or (self._hud_mode == "neural" and nwin is None)
+        self._set_hud_mode("standard" if currently_open else "neural")
 
 
 
@@ -16270,14 +18515,12 @@ class MainWindow(QMainWindow):
 
     def _build_left_panel(self) -> QWidget:
         w = QWidget()
-        w.setFixedWidth(_LEFT_W)
-        w.setStyleSheet(f"background: {C.DARK};")
+        w.setObjectName("LeftStatsContainer")
+        w.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        w.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 10, 8, 10)
-        lay.setSpacing(6)
-
-        # Push the stats box to the bottom-left corner.
-        lay.addStretch(1)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
 
         self._stats_box = StatsBox()
         lay.addWidget(self._stats_box, 0,
@@ -16286,17 +18529,19 @@ class MainWindow(QMainWindow):
         return w
 
     def _build_right_panel(self) -> QWidget:
-        w = QWidget()
+        w = _MoPanel()
+        w._hud_frame = True
+        w.setObjectName("CommandPod")
         w.setFixedWidth(_RIGHT_W)
-        w.setStyleSheet(f"background: {C.DARK};")
+        w.setStyleSheet("QWidget#CommandPod { background: transparent; border: none; }")
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 8, 8, 6)
-        lay.setSpacing(2)
+        lay.setContentsMargins(10, 10, 10, 8)
+        lay.setSpacing(4)
 
         def _sec(txt):
             l = QLabel(f"▸ {txt}")
             l.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
-            l.setStyleSheet(f"color: {C.TEXT_MED};")
+            l.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
             l.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             return l
 
@@ -16306,12 +18551,7 @@ class MainWindow(QMainWindow):
         # keeping the instance alive means none of that code needs to change.
         self._log = LogWidget()
 
-        # Push the whole FILE UPLOAD / COMMAND INPUT cluster down to the
-        # bottom of the panel, close to the bottom-right corner, instead of
-        # letting it spread out to fill the available vertical space.
-        lay.addStretch(1)
-
-        lay.addWidget(_sec("FILE UPLOAD"))
+        lay.addWidget(_sec("FILE UPLOAD // COMMAND"))
         self._drop_zone = FileDropZone()
         self._drop_zone.file_selected.connect(self._on_file_selected)
         lay.addWidget(self._drop_zone)
@@ -16323,7 +18563,6 @@ class MainWindow(QMainWindow):
         self._file_hint.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         lay.addWidget(self._file_hint)
 
-        lay.addWidget(_sec(""))
         lay.addLayout(self._build_input_row())
 
         return w
@@ -16333,7 +18572,7 @@ class MainWindow(QMainWindow):
         _BTN_STYLE_PRI = f"""
             QPushButton {{
                 background: #1f0e00; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+                border: 1px solid {C.PRI_DIM}; border-radius: 0px;
                 text-align: left; padding: 0 8px;
             }}
             QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
@@ -16341,21 +18580,16 @@ class MainWindow(QMainWindow):
         _BTN_STYLE_DIM = f"""
             QPushButton {{
                 background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                border: 1px solid {C.BORDER}; border-radius: 0px;
                 text-align: left; padding: 0 8px;
             }}
             QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B}; }}
         """
 
         w = _MoPanel(self.centralWidget())
+        w._hud_frame = True
         w.setObjectName("QuickDrawer")
-        w.setStyleSheet(f"""
-            QWidget#QuickDrawer {{
-                background: {C.DARK};
-                border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
-            }}
-        """)
+        w.setStyleSheet("QWidget#QuickDrawer { background: transparent; border: none; }")
         w.hide()
 
         lay = QVBoxLayout(w)
@@ -16376,16 +18610,7 @@ class MainWindow(QMainWindow):
         hdr_row.addStretch()
 
         close_btn = QPushButton("✕")
-        close_btn.setFixedSize(16, 16)
-        close_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {C.TEXT_DIM};
-                border: none;
-            }}
-            QPushButton:hover {{ color: {C.MUTED_C}; }}
-        """)
+        _style_angular_close_btn(close_btn, "Close Controls")
         close_btn.clicked.connect(self._close_drawer)
         hdr_row.addWidget(close_btn)
         lay.addWidget(hdr_w)
@@ -16579,17 +18804,48 @@ class MainWindow(QMainWindow):
         self._quick_drawer.setGeometry(x, y, _W, h)
 
     def _position_content_panel(self):
-        """Floating overlay, like the SETTINGS drawer: anchored near the
-        bottom of the HUD/center area rather than filling the window."""
-        if not hasattr(self, '_content_panel'):
+        """Position the News/Briefing panel in the upper HUD arc clear of the
+        central reactor core and button ring (while respecting user drag/resize)."""
+        w = getattr(self, "_content_panel", None)
+        cw = self.centralWidget()
+        if w is None or cw is None:
             return
+        header_top = 8
+        if hasattr(self, "_title_bar") and hasattr(self, "_header_w"):
+            header_top = self._title_bar.height() + self._header_w.height() + 8
+        if getattr(w, "user_moved", False) or getattr(w, "_user_resized", False):
+            pw = max(w.minimumWidth(), min(w.width(), max(280, cw.width() - 20)))
+            ph = max(w.minimumHeight(), min(w.height(), max(140, cw.height() - header_top - 12)))
+            nx = max(8, min(w.x(), max(8, cw.width() - pw - 8)))
+            ny = max(header_top, min(w.y(), max(header_top, cw.height() - ph - 8)))
+            w.setGeometry(nx, ny, pw, ph)
+            return
+
         cs = self._center_split
-        origin = cs.mapTo(self.centralWidget(), cs.rect().topLeft())
-        pw = min(max(cs.width() - 48, 280), 520)
-        ph = min(max(cs.height() - 60, 160), 280)
-        x = origin.x() + (cs.width() - pw) // 2
-        y = origin.y() + cs.height() - ph - 18
-        self._content_panel.setGeometry(x, y, pw, ph)
+        hud = getattr(self, "hud", None)
+        # Keep horizontally clear of Weather (left) and Room Watch / OSIRIS (right)
+        left_lim = 262
+        right_lim = max(left_lim + 300, cw.width() - 296)
+        avail_w = max(300, right_lim - left_lim - 16)
+        pw = min(480, avail_w)
+        x = max(8, left_lim + (right_lim - left_lim - pw) // 2)
+
+        ring_top = cs.height() // 3
+        if hud is not None:
+            _cx, cy, R = hud.reactor_geometry()
+            hud_y0 = hud.mapTo(cw, QPoint(0, 0)).y()
+            pod_r = max(21.0, min(31.0, R * 0.145))
+            ring_top = hud_y0 + cy - R * REACTOR_BUTTON_RING_SCALE - pod_r - 12
+
+        top_room = int(ring_top - header_top)
+        if top_room >= 124:
+            ph = min(220, top_room)
+            y = header_top
+        else:
+            # Tight viewport fallback: dock upper-left/center cleanly without covering reactor hub
+            ph = min(200, max(136, int(cw.height() * 0.25)))
+            y = header_top
+        w.setGeometry(x, y, pw, ph)
 
     def _position_cad_progress_panel(self):
         panel = getattr(self, "_cad_progress_panel", None)
@@ -16631,7 +18887,7 @@ class MainWindow(QMainWindow):
         self._input.setStyleSheet(f"""
             QLineEdit {{
                 background: {C.PANEL2}; color: {C.WHITE};
-                border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 7px;
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 3px 7px;
             }}
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
         """)
@@ -16645,7 +18901,7 @@ class MainWindow(QMainWindow):
         send.setStyleSheet(f"""
             QPushButton {{
                 background: {C.PANEL}; color: {C.PRI};
-                border: 1px solid {C.PRI_DIM}; border-radius: 3px;
+                border: 1px solid {C.PRI_DIM}; border-radius: 0px;
             }}
             QPushButton:hover {{ background: {C.PRI_GHO}; border: 1px solid {C.PRI}; }}
         """)
@@ -16660,17 +18916,17 @@ class MainWindow(QMainWindow):
             QFrame#CadBuildProgress {{
                 background: {C.DARK};
                 border: 1px solid {C.PRI_DIM};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
             QLabel {{ background: transparent; border: none; }}
             QProgressBar {{
                 background: {C.PANEL};
                 border: 1px solid {C.BORDER};
-                border-radius: 3px;
+                border-radius: 0px;
             }}
             QProgressBar::chunk {{
                 background: {C.PRI};
-                border-radius: 2px;
+                border-radius: 0px;
             }}
         """)
         layout = QVBoxLayout(panel)
@@ -16694,7 +18950,7 @@ class MainWindow(QMainWindow):
         self._cad_progress_cancel_btn.setStyleSheet(f"""
             QPushButton {{
                 color: {C.TEXT_DIM}; background: transparent;
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                border: 1px solid {C.BORDER}; border-radius: 0px;
             }}
             QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI_DIM}; }}
             QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}
@@ -16729,7 +18985,7 @@ class MainWindow(QMainWindow):
             QFrame#CadQuestionPanel {{
                 background: {C.DARK};
                 border: 1px solid {C.PRI_DIM};
-                border-radius: 7px;
+                border-radius: 0px;
             }}
             QLabel {{ background: transparent; border: none; }}
         """)
@@ -16744,20 +19000,14 @@ class MainWindow(QMainWindow):
         header.addWidget(self._cad_question_title)
         header.addStretch()
         close = QPushButton("✕")
-        close.setFixedSize(22, 22)
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(
-            f"QPushButton {{ color: {C.TEXT_DIM}; background: transparent; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; }}"
-            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI_DIM}; }}"
-        )
+        _style_angular_close_btn(close, "Dismiss question")
         close.clicked.connect(self._hide_cad_question)
         header.addWidget(close)
         layout.addLayout(header)
 
         self._cad_question_text = QLabel("")
         self._cad_question_text.setWordWrap(True)
-        self._cad_question_text.setFont(QFont("Segoe UI", 10))
+        self._cad_question_text.setFont(QFont("Consolas", 10))
         self._cad_question_text.setStyleSheet(f"color: {C.WHITE};")
         layout.addWidget(self._cad_question_text)
 
@@ -16783,14 +19033,12 @@ class MainWindow(QMainWindow):
         Hidden by default; appears when show_content() is called.
         """
         w = _MoPanel(self.centralWidget())
+        w._hud_frame = True
+        w.user_moved = False
+        w._user_resized = False
+        w.setMinimumSize(280, 124)
         w.setObjectName("ContentPanel")
-        w.setStyleSheet(f"""
-            QWidget#ContentPanel {{
-                background: {C.DARK};
-                border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
-            }}
-        """)
+        w.setStyleSheet("QWidget#ContentPanel { background: transparent; border: none; }")
         w.hide()
 
         lay = QVBoxLayout(w)
@@ -16823,17 +19071,11 @@ class MainWindow(QMainWindow):
         hdr.addWidget(self._content_ts_lbl)
 
         dismiss = QPushButton("✕")
-        dismiss.setFixedSize(16, 16)
-        dismiss.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        dismiss.setCursor(Qt.CursorShape.PointingHandCursor)
-        dismiss.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {C.TEXT_DIM};
-                border: none;
-            }}
-            QPushButton:hover {{ color: {C.MUTED_C}; }}
-        """)
-        dismiss.clicked.connect(w.hide)
+        _style_angular_close_btn(dismiss, "Close panel")
+        def _dismiss_content_panel():
+            self._content_panel_user_closed = True
+            w.hide()
+        dismiss.clicked.connect(_dismiss_content_panel)
         hdr.addWidget(dismiss)
         lay.addWidget(hdr_w)
 
@@ -16846,7 +19088,16 @@ class MainWindow(QMainWindow):
 
         def _hdr_mouse_move(ev):
             if ev.buttons() & Qt.MouseButton.LeftButton and hasattr(w, "_drag_pos"):
-                w.move(ev.globalPosition().toPoint() - w._drag_pos)
+                cw = self.centralWidget()
+                pos = ev.globalPosition().toPoint() - w._drag_pos
+                if cw is not None:
+                    top_lim = (self._title_bar.height() + self._header_w.height() + 4) if hasattr(self, "_header_w") else 4
+                    pos = QPoint(
+                        max(4, min(pos.x(), max(4, cw.width() - w.width() - 4))),
+                        max(top_lim, min(pos.y(), max(top_lim, cw.height() - w.height() - 4))),
+                    )
+                w.user_moved = True
+                w.move(pos)
                 ev.accept()
 
         hdr_w.mousePressEvent = _hdr_mouse_press
@@ -16869,7 +19120,7 @@ class MainWindow(QMainWindow):
                 background: {C.DARK};
                 color: {C.TEXT};
                 border: 1px solid {C.BORDER};
-                border-radius: 3px;
+                border-radius: 0px;
                 padding: 6px 8px;
                 selection-background-color: {C.PRI_GHO};
             }}
@@ -16877,7 +19128,7 @@ class MainWindow(QMainWindow):
                 background: {C.BG}; width: 6px; border: none;
             }}
             QScrollBar::handle:vertical {{
-                background: {C.BORDER_B}; border-radius: 3px; min-height: 16px;
+                background: {C.BORDER_B}; border-radius: 0px; min-height: 16px;
             }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
                 height: 0; border: none;
@@ -16893,7 +19144,7 @@ class MainWindow(QMainWindow):
         v_bar.setSpacing(6)
         _btn_css = (
             f"QPushButton {{ background: transparent; color: {C.PRI}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 3px 8px; }}"
+            f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 3px 8px; }}"
             f"QPushButton:hover {{ border-color: {C.PRI}; background: {C.PRI_GHO}; }}"
         )
         _copy_btn = QPushButton("COPY")
@@ -16920,6 +19171,19 @@ class MainWindow(QMainWindow):
         self._vision_actions_bar.hide()
         lay.addWidget(self._vision_actions_bar)
 
+        _cp_grip = QSizeGrip(w)
+        _cp_grip.setFixedSize(12, 12)
+        _cp_grip.setStyleSheet("background: transparent;")
+        _orig_cp_resize = w.resizeEvent
+
+        def _cp_resize(ev):
+            _orig_cp_resize(ev)
+            _cp_grip.move(max(0, w.width() - 14), max(0, w.height() - 14))
+            _cp_grip.raise_()
+
+        w.resizeEvent = _cp_resize
+        _cp_grip.move(max(0, w.width() - 14), max(0, w.height() - 14))
+        _cp_grip.raise_()
         return w
 
     def _show_cad_progress(
@@ -16967,11 +19231,11 @@ class MainWindow(QMainWindow):
             button = QPushButton(f"{index + 1}.  {option}")
             button.setMinimumHeight(30)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setFont(QFont("Segoe UI", 9))
+            button.setFont(QFont("Consolas", 9))
             button.setStyleSheet(f"""
                 QPushButton {{
                     color: {C.TEXT}; background: {C.PANEL};
-                    border: 1px solid {C.BORDER}; border-radius: 4px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                     padding: 5px 9px; text-align: left;
                 }}
                 QPushButton:hover {{
@@ -17052,6 +19316,7 @@ class MainWindow(QMainWindow):
             self._content_display.textCursor().MoveOperation.Start
         )
         self._position_content_panel()
+        self._content_panel_user_closed = False
         first_open = not self._content_panel.isVisible()
         self._content_panel.show()
         self._content_panel.raise_()
@@ -17075,7 +19340,7 @@ class MainWindow(QMainWindow):
             QWidget#VisionLivePill {{
                 background: rgba(12, 6, 0, 238);
                 border: 1px solid {C.PRI};
-                border-radius: 14px;
+                border-radius: 0px;
             }}
         """)
         lay = QHBoxLayout(pill)
@@ -17094,7 +19359,7 @@ class MainWindow(QMainWindow):
                 background: rgba(255, 80, 30, 38);
                 color: #ff6b35;
                 border: 1px solid #ff6b35;
-                border-radius: 9px;
+                border-radius: 0px;
                 padding: 2px 8px;
             }}
             QPushButton:hover {{ background: rgba(255, 80, 30, 90); color: #ffffff; }}
@@ -17176,7 +19441,7 @@ class MainWindow(QMainWindow):
             QDialog {{
                 background: {C.DARK};
                 border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
+                border-radius: 0px;
             }}
         """)
         lay = QVBoxLayout(dlg)
@@ -17204,7 +19469,7 @@ class MainWindow(QMainWindow):
             color = C.PRI if primary else C.TEXT_DIM
             btn.setStyleSheet(
                 f"QPushButton {{ background: transparent; color: {color}; "
-                f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 5px 12px; }}"
+                f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 5px 12px; }}"
                 f"QPushButton:hover {{ border-color: {C.PRI}; }}"
             )
         cancel_btn.clicked.connect(dlg.reject)
@@ -17274,6 +19539,155 @@ class MainWindow(QMainWindow):
         # got a graph. Every news briefing gets it now.
         return MainWindow._is_news_briefing(title)
 
+    def _fx_user_closed_mark(self) -> None:
+        self._fx_graph_user_closed = True
+        self._fx_pinned = False
+
+    def _ensure_default_workspace(self) -> None:
+        """Open the default HUD panels on startup once overlays/locks clear."""
+        if (self._background_mode or self._news_shutting_down or not self._ready):
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        if self._face_mode in _FACE_COVER:
+            return
+        cinematic = getattr(self, "_cinematic_opening", None)
+        if cinematic is not None and cinematic.isVisible():
+            return
+        overlay = getattr(self, "_overlay", None)
+        if overlay is not None and overlay.isVisible():
+            return
+
+        if self._default_workspace_launched:
+            restore_fn = getattr(self, "_restore_workspace_panels", None)
+            if callable(restore_fn):
+                restore_fn()
+            return
+
+        self._default_workspace_launched = True
+        self._position_corner_panels()
+        if hasattr(self, "_weather_widget") and self._weather_widget.isVisible():
+            self._weather_widget.reposition()
+        if hasattr(self, "_room_box") and self._room_box.isVisible():
+            self._position_room_box()
+        if getattr(self, "_earth_box", None) is not None and self._earth_box.isVisible():
+            self._position_earth_box()
+
+        cp = getattr(self, "_content_panel", None)
+        if (cp is not None and not cp.isVisible()
+                and not getattr(self, "_content_panel_user_closed", False)):
+            if not self._content_display.toPlainText().strip():
+                self._content_title_lbl.setText("NEWS — TOP WORLD NEWS TODAY")
+                self._content_ts_lbl.setText(time.strftime("%H:%M:%S"))
+                self._content_display.setPlainText(self._startup_news_placeholder)
+                self._start_startup_news_fetch()
+            self._position_content_panel()
+            cp.show()
+            cp.raise_()
+
+        if not getattr(self, "_news_video_user_closed", False):
+            self._open_news_video()
+        if not getattr(self, "_fx_graph_user_closed", False):
+            self._fx_pinned = True
+            self._start_fx_graph()
+            self._fx_manual_open = True
+        self._sync_reactor_buttons()
+
+    def _restore_workspace_panels(self) -> None:
+        """Ensure non-user-closed workspace panels stay visible, placed, and raised."""
+        if getattr(self, "_background_mode", False) or getattr(self, "_news_shutting_down", False):
+            return
+        if not self.isVisible() or self.isMinimized():
+            return
+        if self._face_mode in _FACE_COVER:
+            return
+        cinematic = getattr(self, "_cinematic_opening", None)
+        if cinematic is not None and cinematic.isVisible():
+            return
+        earth_covering = getattr(self, "_earth_is_covering", None)
+        if callable(earth_covering) and earth_covering():
+            return
+
+        if not getattr(self, "_news_video_user_closed", False):
+            nv = getattr(self, "_news_video_panel", None)
+            if nv is None or getattr(nv, "_closed", True):
+                self._open_news_video()
+            else:
+                if getattr(nv, "_main_minimized", False):
+                    nv.resume_after_minimize()
+                elif nv.isMinimized():
+                    nv.showNormal()
+                if not nv.isVisible():
+                    nv.show()
+                nv.reposition()
+                nv.raise_()
+
+        if not getattr(self, "_fx_graph_user_closed", False):
+            fx = getattr(self, "_fx_graph_panel", None)
+            if fx is None or getattr(fx, "_closed", True):
+                if (
+                    getattr(self, "_fx_graph_cancel", None) is None
+                    or self._fx_graph_cancel.is_set()
+                ):
+                    self._fx_pinned = True
+                    self._start_fx_graph()
+                    self._fx_manual_open = True
+            else:
+                if fx.isMinimized():
+                    fx.showNormal()
+                if not getattr(fx, "user_moved", False):
+                    placement = self._fx_graph_placement(fx.size())
+                    if placement is not None:
+                        fx.setGeometry(placement)
+                else:
+                    fx.move_clamped(fx.pos())
+                if not fx.isVisible():
+                    fx.show()
+                fx.raise_()
+        self._sync_reactor_buttons()
+
+    def _start_startup_news_fetch(self) -> None:
+        def _worker() -> None:
+            text = ""
+            try:
+                from actions.web_search import _news as _fetch_news_sync
+                text = _fetch_news_sync("top world news today") or ""
+            except Exception as exc:
+                print(f"[News] startup headline fetch failed: {exc}")
+            try:
+                self._startup_news_sig.emit(text)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=_worker, name="aura-startup-news", daemon=True
+        ).start()
+
+    def _on_startup_news_ready(self, text: str) -> None:
+        if self._news_shutting_down:
+            return
+        cp = getattr(self, "_content_panel", None)
+        if cp is None:
+            return
+        current = self._content_display.toPlainText()
+        if current != self._startup_news_placeholder:
+            return
+        cleaned = str(text or "").strip()
+        failed = (not cleaned) or cleaned.startswith(
+            ("No news found", "Search failed", "Please provide")
+        )
+        self._content_ts_lbl.setText(time.strftime("%H:%M:%S"))
+        if not failed:
+            self._content_display.setPlainText(cleaned)
+        else:
+            self._content_display.setPlainText(
+                "Live world headlines unavailable right now.\n"
+                "Ask A.U.R.A for today's news or check your connection."
+            )
+        self._content_display.moveCursor(
+            self._content_display.textCursor().MoveOperation.Start
+        )
+
     def _start_news_video(self) -> None:
         """Queue the live news player; it opens right after the briefing text."""
         if self._news_shutting_down:
@@ -17302,14 +19716,17 @@ class MainWindow(QMainWindow):
                 lambda video_panel=panel: self._news_video_closed(video_panel)
             )
             self._news_video_panel = panel
+            self._sync_reactor_buttons()
         except Exception as exc:
             print(f"[YouTube] Could not create the in-app news player: {exc!r}")
 
     def _news_video_closed(self, panel: NewsVideoPanel) -> None:
         if self._news_video_panel is panel:
             self._news_video_panel = None
+            self._news_video_user_closed = True
         self._agenda_panel = None
         self._calendar_dialog = None
+        self._sync_reactor_buttons()
 
     def _close_news_video(self) -> None:
         self._open_seq.cancel("video")
@@ -17322,11 +19739,18 @@ class MainWindow(QMainWindow):
                 panel.close()
             except RuntimeError:
                 pass
+        self._sync_reactor_buttons()
 
     def _start_fx_graph(self) -> None:
         existing = self._fx_graph_panel
-        if existing is not None and not existing._closed and existing.has_data:
-            return                      # already showing data for this briefing
+        if existing is not None and existing._closed:
+            self._fx_graph_panel = None
+            existing = None
+        if existing is not None and not existing._closed:
+            if existing.has_data or (
+                self._fx_graph_cancel is not None and not self._fx_graph_cancel.is_set()
+            ):
+                return                  # already showing data or loading
         self._close_fx_graph()
         if self._news_shutting_down:
             return
@@ -17353,25 +19777,32 @@ class MainWindow(QMainWindow):
             self._close_fx_graph()
 
     def _on_fx_graph_online(self, request_id: int) -> None:
+        manual = bool(getattr(self, "_fx_manual_open", False) or getattr(self, "_fx_pinned", False))
+        briefing_ok = (
+            self._content_panel.isVisible()
+            and self._is_morning_news_briefing(self._content_title_lbl.text())
+        )
         if (self._news_shutting_down
                 or request_id != self._fx_graph_request_id
-                or not self._content_panel.isVisible()
-                or not self._is_morning_news_briefing(
-                    self._content_title_lbl.text()
-                )):
+                or not (manual or briefing_ok)):
             return
         # The rate worker already runs in the background, so the data is
         # usually ready by the time this slot's turn comes round.
-        self._open_seq.submit(
-            "fx", lambda rid=request_id: self._open_fx_graph_panel(rid))
+        if manual:
+            self._open_fx_graph_panel(request_id)
+        else:
+            self._open_seq.submit(
+                "fx", lambda rid=request_id: self._open_fx_graph_panel(rid))
 
     def _open_fx_graph_panel(self, request_id: int) -> None:
+        manual = bool(getattr(self, "_fx_manual_open", False) or getattr(self, "_fx_pinned", False))
         if (self._news_shutting_down
                 or request_id != self._fx_graph_request_id
-                or not self._content_panel.isVisible()
-                or self._fx_graph_panel is not None):
+                or (not manual and not self._content_panel.isVisible())
+                or (self._fx_graph_panel is not None and not self._fx_graph_panel._closed)):
             return
         try:
+            self._fx_manual_open = False
             # as large as the news video panel; the corner grip resizes it
             panel = FxGraphPanel(self, QSize(
                 NewsVideoPanel._DEFAULT_W, NewsVideoPanel._DEFAULT_H))
@@ -17389,6 +19820,7 @@ class MainWindow(QMainWindow):
             panel._data_ok = False
             panel.show()
             panel.raise_()
+            self._sync_reactor_buttons()
             # Feed the chart only once the window has finished gliding in, so
             # the line-draw animation never competes with the open animation.
             settle = (_MO_WIN_IN_MS + 60) if _MOTION_ON else 0
@@ -17407,7 +19839,7 @@ class MainWindow(QMainWindow):
             news = self._content_panel
             origin = news.mapToGlobal(QPoint(0, 0))
             news_rect = QRect(origin, news.size())
-            screen = QApplication.screenAt(news_rect.center())
+            screen = QApplication.screenAt(self.mapToGlobal(self.rect().center()))
             if screen is None:
                 screen = QApplication.primaryScreen()
             if screen is None:
@@ -17418,7 +19850,9 @@ class MainWindow(QMainWindow):
             if width <= 0 or height <= 0:
                 return None
 
-            obstacles = [news_rect]
+            obstacles = []
+            if news.isVisible():
+                obstacles.append(news_rect)
             video = getattr(self, "_news_video_panel", None)
             if video is not None and video.isVisible():
                 video_origin = video.mapToGlobal(QPoint(0, 0))
@@ -17451,7 +19885,7 @@ class MainWindow(QMainWindow):
                     ))
             for name in (
                 "_weather_widget", "_right_panel", "_quick_drawer", "_quiz_panel",
-                "_browser_win", "_edge_win", "_room_box", "_earth_box",
+                "_browser_win", "_edge_win", "_stream_win", "_room_box", "_earth_box",
             ):
                 widget = getattr(self, name, None)
                 try:
@@ -17462,28 +19896,60 @@ class MainWindow(QMainWindow):
                     continue
 
             hud = getattr(self, "hud", None)
+            reactor_box = None
             try:
                 if hud is not None and hud.isVisible():
                     hud_origin = hud.mapToGlobal(QPoint(0, 0))
-                    radius = min(hud.width(), hud.height()) * 0.53
+                    hcx, hcy, R = hud.reactor_geometry()
+                    radius = R * (REACTOR_BUTTON_RING_SCALE + 0.17)
                     center = QPoint(
-                        hud_origin.x() + hud.width() // 2,
-                        hud_origin.y() + hud.height() // 2,
+                        round(hud_origin.x() + hcx),
+                        round(hud_origin.y() + hcy),
                     )
-                    obstacles.append(QRect(
+                    reactor_box = QRect(
                         round(center.x() - radius), round(center.y() - radius),
                         round(radius * 2), round(radius * 2),
-                    ))
+                    )
+                    obstacles.append(reactor_box)
             except RuntimeError:
                 pass
+
+            # Preferred left-column slot directly below Live TV and above SYS // TELEMETRY
+            if video is not None and video.isVisible():
+                v_rect = QRect(video.mapToGlobal(QPoint(0, 0)), video.size())
+                slot_y = v_rect.bottom() + 1 + 10
+                stats = getattr(self, "_stats_box", None)
+                cw = self.centralWidget()
+                if stats is not None and stats.isVisible():
+                    bottom_lim = stats.mapToGlobal(QPoint(0, 0)).y() - 10
+                elif cw is not None:
+                    bottom_lim = cw.mapToGlobal(QPoint(0, cw.height())).y() - 174
+                else:
+                    bottom_lim = area.bottom() - 174
+                slot_h = min(height, bottom_lim - slot_y)
+                if slot_h >= 160:
+                    slot_w = min(width, max(280, v_rect.width()))
+                    if reactor_box is not None and v_rect.left() + slot_w > reactor_box.left() - 8:
+                        slot_w = min(slot_w, max(280, reactor_box.left() - v_rect.left() - 8))
+                    left_slot = QRect(v_rect.left(), slot_y, slot_w, slot_h)
+                    other_obstacles = [o for o in obstacles if o != v_rect]
+                    if area.contains(left_slot) and not any(
+                        left_slot.intersects(o) for o in other_obstacles
+                    ):
+                        return left_slot
 
             dpi = screen.logicalDotsPerInch() / 96.0
             step = max(12, round(24 * dpi))
 
             def search(w: int, h: int, gap: int):
+                hud_r = round(hud.reactor_geometry()[2] * (REACTOR_BUTTON_RING_SCALE + 0.17)) if hud is not None else 220
+                cx_g = (hud.mapToGlobal(QPoint(0, 0)).x() + hud.width() // 2) if hud is not None else area.center().x()
+                cy_g = (hud.mapToGlobal(QPoint(0, 0)).y() + hud.height() // 2) if hud is not None else area.center().y()
+                right_fan_x = min(area.right() - w - 12, cx_g + hud_r + gap)
+                right_fan_y = max(area.top() + 72, cy_g + 10)
                 right_x = news_rect.right() + 1 + gap
                 left_x = news_rect.left() - w - gap
-                ideal = ((right_x, news_rect.top()), (left_x, news_rect.top()))
+                ideal = ((right_fan_x, right_fan_y), (right_x, news_rect.top()), (left_x, news_rect.top()))
                 # Fast path: the spots right beside the news panel are almost
                 # always free, so check them directly instead of scanning.
                 for tx, ty in ideal:
@@ -17559,23 +20025,31 @@ class MainWindow(QMainWindow):
         panel.set_rates(data)
 
     def _fx_graph_closed(self, panel: FxGraphPanel) -> None:
+        self._fx_manual_open = False
         if self._fx_graph_panel is panel:
             self._fx_graph_panel = None
+            self._fx_graph_user_closed = True
+            self._fx_pinned = False
             self._fx_pending = None
             self._fx_graph_request_id += 1
             if self._fx_graph_cancel is not None:
                 self._fx_graph_cancel.set()
                 self._fx_graph_cancel = None
+        self._sync_reactor_buttons()
 
     def _close_fx_graph(self, force: bool = False) -> None:
-        # Once the graph is showing data it is pinned: briefing changes, the
-        # news panel hiding or AURA finishing speaking no longer close it.
-        # Only the panel's own close button (or the app quitting, force=True)
-        # removes it.
+        # Once the graph is showing data (or pinned as a default/manual panel),
+        # briefing changes, the news panel hiding, or AURA finishing speaking no
+        # longer close it. Only the panel's own close button, tray hide, or the
+        # app quitting (force=True) removes it.
         panel = self._fx_graph_panel
-        if (not force and panel is not None and not panel._closed
-                and panel.has_data):
+        if not force and (
+            getattr(self, "_fx_pinned", False)
+            or (panel is not None and not panel._closed and panel.has_data)
+        ):
             return
+        self._fx_manual_open = False
+        self._fx_pinned = False
         self._open_seq.cancel("fx")
         self._fx_pending = None
         self._fx_graph_request_id += 1
@@ -17590,16 +20064,31 @@ class MainWindow(QMainWindow):
                 panel.close()
             except RuntimeError:
                 pass
+        self._sync_reactor_buttons()
 
     def eventFilter(self, watched, event):
+        et = event.type()
         if (watched is getattr(self, "_earth_box", None)
                 and watched is not None
-                and event.type() in (QEvent.Type.Resize, QEvent.Type.Show,
-                                     QEvent.Type.Hide)):
+                and et in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide)):
             QTimer.singleShot(0, self._earth_cover_sync)
-        if (watched is getattr(self, "_content_panel", None)
-                and event.type() == QEvent.Type.Hide):
+        if watched is getattr(self, "_content_panel", None) and et == QEvent.Type.Hide:
             self._close_fx_graph()
+        if watched is getattr(self, "_stats_box", None) and et in (QEvent.Type.Show, QEvent.Type.Hide):
+            lp = getattr(self, "_left_panel", None)
+            if lp is not None:
+                lp.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, et == QEvent.Type.Hide)
+        if (et in (QEvent.Type.Show, QEvent.Type.Hide)
+                and watched is not None
+                and watched in (
+                    getattr(self, "_weather_widget", None),
+                    getattr(self, "_content_panel", None),
+                    getattr(self, "_room_box", None),
+                    getattr(self, "_earth_box", None),
+                    getattr(self, "_stats_box", None),
+                    getattr(self, "_neural_win", None),
+                )):
+            QTimer.singleShot(0, self._sync_reactor_buttons)
         return super().eventFilter(watched, event)
 
     # ── God's Eye cover ──────────────────────────────────────────────────────
@@ -17676,7 +20165,10 @@ class MainWindow(QMainWindow):
                 (q, r) for (q, r) in self._earth_hidden_wins if q is not p]
             self._earth_hidden_wins.append((p, rect))
             try:
-                _Motion.win_fade(p, p.hide)
+                if isinstance(p, NewsVideoPanel) or getattr(p, "_using_edge", False):
+                    p.hide()
+                else:
+                    _Motion.win_fade(p, p.hide)
             except RuntimeError:
                 pass
 
@@ -17794,7 +20286,7 @@ class MainWindow(QMainWindow):
         b.setStyleSheet(f"""
             QPushButton {{
                 background: {C.PANEL2}; color: {col};
-                border: 1px solid {edge}; border-radius: 2px;
+                border: 1px solid {edge}; border-radius: 0px;
                 padding: 3px 9px; text-align: left;
             }}
             QPushButton:hover {{ color: {C.WHITE}; border-color: {C.PRI_DIM}; }}
@@ -17842,7 +20334,7 @@ class MainWindow(QMainWindow):
         quit_btn.setStyleSheet(f"""
             QPushButton {{
                 background: transparent; color: {C.TEXT_DIM};
-                border: 1px solid {C.BORDER}; border-radius: 2px; padding: 0 5px;
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0 5px;
             }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
@@ -17943,7 +20435,7 @@ class MainWindow(QMainWindow):
             field.setStyleSheet(f"""
                 QLineEdit {{
                     background: {C.PANEL2}; color: {C.WHITE};
-                    border: 1px solid {C.BORDER}; border-radius: 2px; padding: 4px 7px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px; padding: 4px 7px;
                 }}
                 QLineEdit:focus {{ border-color: {C.PRI_DIM}; }}
             """)
@@ -18219,7 +20711,7 @@ class MainWindow(QMainWindow):
             self._autostart_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    border: 1px solid {C.GREEN_D}; border-radius: 0px;
                 }}
                 QPushButton:hover {{ background: #002010; }}
             """)
@@ -18228,7 +20720,7 @@ class MainWindow(QMainWindow):
             self._autostart_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                 }}
                 QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
             """)
@@ -18247,7 +20739,7 @@ class MainWindow(QMainWindow):
             self._brief_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    border: 1px solid {C.GREEN_D}; border-radius: 0px;
                     text-align: left; padding: 0 8px;
                 }}
                 QPushButton:hover {{ background: #002010; }}
@@ -18257,7 +20749,7 @@ class MainWindow(QMainWindow):
             self._brief_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                     text-align: left; padding: 0 8px;
                 }}
                 QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
@@ -18287,7 +20779,7 @@ class MainWindow(QMainWindow):
             self._learning_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                    border: 1px solid {C.GREEN_D}; border-radius: 0px;
                     text-align: left; padding: 0 8px;
                 }}
                 QPushButton:hover {{ background: #002010; }}
@@ -18298,7 +20790,7 @@ class MainWindow(QMainWindow):
             self._learning_btn.setStyleSheet(f"""
                 QPushButton {{
                     background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                    border: 1px solid {C.BORDER}; border-radius: 0px;
                     text-align: left; padding: 0 8px;
                 }}
                 QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
@@ -18319,12 +20811,12 @@ class MainWindow(QMainWindow):
             label = "?"
         _on = f"""
             QPushButton {{ background: #001a08; color: {C.GREEN};
-                border: 1px solid {C.GREEN_D}; border-radius: 3px;
+                border: 1px solid {C.GREEN_D}; border-radius: 0px;
                 text-align: left; padding: 0 8px; }}
             QPushButton:hover {{ background: #002010; }}"""
         _off = f"""
             QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
+                border: 1px solid {C.BORDER}; border-radius: 0px;
                 text-align: left; padding: 0 8px; }}
             QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}"""
 
@@ -18411,11 +20903,10 @@ class MainWindow(QMainWindow):
         
         _local_voice_on = False
         ov = CustomizeOverlay(
-            cfg.get("assistant_name", "AURA") or "AURA",
-            cfg.get("user_name", ""),
-            cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
-            cfg.get("voice_name", ""),
-            _local_voice_on,
+            user_name=cfg.get("user_name", ""),
+            ui_color=cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
+            voice=cfg.get("voice_name", ""),
+            local_voice=_local_voice_on,
             parent=cw,
         )
         ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
@@ -18460,16 +20951,13 @@ class MainWindow(QMainWindow):
         if apply_ui_accent(hex_color):
             retheme_all_widgets(old, current_palette())
 
-    def _apply_name_update(self, name: str, user_name: str, ui_color: str = "",
+    def _apply_name_update(self, user_name: str, ui_color: str = "",
                            voice: str = "", local_voice: bool = False):
-        """Update all name/theme-dependent UI elements and persist to config."""
-        self._assistant_name = name.strip() or "AURA"
-        display = self._assistant_name.upper()
+        """Update user-name/theme-dependent UI elements and persist to config."""
+        self._assistant_name = "A.U.R.A"
+        display = self._assistant_name
         self._title_lbl.setText(display)
-        if display in ("AURA", "A.U.R.A"):
-            self._sub_lbl.setText("Autonomous User Responsive Assistant")
-        else:
-            self._sub_lbl.setText("Personal AI Assistant")
+        self._sub_lbl.setText("Autonomous User Responsive Assistant")
         self._log._ai_name_lc = self._assistant_name.lower()
         self.hud._assistant_name = display
 
@@ -18710,6 +21198,7 @@ class MainWindow(QMainWindow):
         # about to do, the user has now said what they want.
         self._video_auto_muted = False
         self._browser_auto_muted = False
+        self._stream_auto_muted = False
         self._set_muted(not self._muted)
 
     def _set_muted(self, muted: bool, note: str = ""):
@@ -18758,8 +21247,12 @@ class MainWindow(QMainWindow):
         # once it has data it stays until the user presses its close button.
 
     def _bring_to_front(self):
+        self._leave_background_mode()
         if self.isMinimized():
-            self.showNormal()
+            if self.windowState() & Qt.WindowState.WindowMaximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
         else:
             self.showMaximized()
         if hasattr(self, "hud") and hasattr(self.hud, "_tmr"):
@@ -18768,9 +21261,14 @@ class MainWindow(QMainWindow):
         self._apply_state("LISTENING")
         self.raise_()
         self.activateWindow()
+        QTimer.singleShot(180, self._ensure_default_workspace)
 
     def show_background_orb(self):
         orb = self._background_orb
+        if self.isVisible():
+            if orb.isVisible() and not orb._hiding:
+                orb.hide_animated()
+            return
         if orb.isVisible() and not orb._hiding:
             orb.show_animated()          # already up: keep its reply, just surface it
             return
@@ -18863,7 +21361,7 @@ class MainWindow(QMainWindow):
         if self._overlay:
             self._overlay.begin_initialising(settings)
         self._apply_state("LISTENING")
-        self._assistant_name = _read_full_config().get("assistant_name", "A.U.R.A") or "AURA"
+        self._assistant_name = "A.U.R.A"
         self._log.append_log(
             f"SYS: Setup saved. OS={settings['os_system'].upper()}; "
             f"mode={settings['mode'].upper()}."
@@ -18874,15 +21372,19 @@ class MainWindow(QMainWindow):
             self._overlay.hide()
             self._overlay.deleteLater()
             self._overlay = None
+        QTimer.singleShot(0, self._ensure_default_workspace)
 
 # ── motion wiring: top-level windows ─────────────────────────────────────────
 # (floating panels are decorated where they are defined; see "MOTION ENGINE")
 _motion_window(MainWindow, close_anim=False, rise=18)   # close handled in closeEvent
 _motion_window(AuraBrowserWindow,
                skip=lambda w: getattr(w, "_backend", "qt") == "edge")  # native Edge view
+_motion_window(NativeStreamWindow)
 _motion_window(_BrowserPopup)
 _motion_window(FxGraphPanel)
-_motion_window(NewsVideoPanel)
+# NewsVideoPanel hosts a native WebView2/WebEngine child HWND; animating
+# windowOpacity (WS_EX_LAYERED) causes DWM flicker on open/close.
+_motion_window(NewsVideoPanel, skip=lambda _w: True, close_anim=False)
 _motion_window(_MiniBar, close_anim=False, rise=0)      # orb buttons: pure fade
 
 
@@ -19191,6 +21693,16 @@ class AuraUI:
         """Bind the cancel button of the live task monitor."""
         if hasattr(self._win, "_orch_monitor"):
             self._win._orch_monitor.set_cancel_callback(cb)
+
+    def set_orchestration_pause(self, cb) -> None:
+        """Bind the pause button of the live task monitor."""
+        if hasattr(self._win, "_orch_monitor"):
+            self._win._orch_monitor.set_pause_callback(cb)
+
+    def set_orchestration_resume(self, cb) -> None:
+        """Bind the resume button of the live task monitor."""
+        if hasattr(self._win, "_orch_monitor"):
+            self._win._orch_monitor.set_resume_callback(cb)
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)

@@ -205,9 +205,12 @@ def save_local_llm_config(settings: dict) -> None:
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
 
 
+ASSISTANT_NAME = "A.U.R.A"
+
+
 def get_assistant_name() -> str:
-    """Return the configured assistant name, or 'JARVIS' if not set."""
-    return load_api_keys().get("assistant_name", "JARVIS") or "JARVIS"
+    """Return the fixed assistant name ('A.U.R.A')."""
+    return ASSISTANT_NAME
 
 
 def get_user_name() -> str:
@@ -215,8 +218,8 @@ def get_user_name() -> str:
     return load_api_keys().get("user_name", "")
 
 
-def save_assistant_config(assistant_name: str, user_name: str) -> None:
-    """Persist assistant name and user name to config."""
+def save_user_name(user_name: str) -> None:
+    """Persist the user's name while keeping the assistant name fixed to A.U.R.A."""
     ensure_config_dir()
     data: dict = {}
     if CONFIG_FILE.exists():
@@ -224,9 +227,16 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         except Exception:
             data = {}
-    data["assistant_name"] = assistant_name.strip() or "JARVIS"
-    data["user_name"] = user_name.strip()
+    data["assistant_name"] = ASSISTANT_NAME
+    data["user_name"] = (user_name or "").strip()
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    invalidate_config_cache()
+
+
+def save_assistant_config(assistant_name: str = ASSISTANT_NAME, user_name: str = "") -> None:
+    """Persist user name to config while keeping assistant name fixed to 'A.U.R.A'."""
+    del assistant_name
+    save_user_name(user_name)
 
 
 # ── Assistant voice ──────────────────────────────────────────────────────────
@@ -1016,5 +1026,112 @@ def save_vision_config(values: dict) -> dict:
     data["vision"] = cur
     CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
     return get_vision_config()
+
+
+NETWORK_EFFICIENCY_MODES = ("auto", "low_bandwidth", "standard")
+
+_NETWORK_EFFICIENCY_PRESETS = {
+    "auto": {
+        "jitter_buffer_ms": 240,
+        "max_jitter_buffer_ms": 600,
+        "silence_suppression": True,
+        "mic_batch_ms": 128,
+        "vision_max_long_side": 1024,
+        "vision_jpeg_quality": 74,
+        "vision_max_bytes": 140_000,
+        "keep_alive_clients": True,
+        "min_timeout_ms": 25_000,
+    },
+    "low_bandwidth": {
+        "jitter_buffer_ms": 360,
+        "max_jitter_buffer_ms": 800,
+        "silence_suppression": True,
+        "mic_batch_ms": 192,
+        "vision_max_long_side": 896,
+        "vision_jpeg_quality": 66,
+        "vision_max_bytes": 95_000,
+        "keep_alive_clients": True,
+        "min_timeout_ms": 30_000,
+    },
+    "standard": {
+        "jitter_buffer_ms": 80,
+        "max_jitter_buffer_ms": 300,
+        "silence_suppression": False,
+        "mic_batch_ms": 64,
+        "vision_max_long_side": 1568,
+        "vision_jpeg_quality": 85,
+        "vision_max_bytes": 0,
+        "keep_alive_clients": True,
+        "min_timeout_ms": 10_000,
+    },
+}
+
+
+def get_network_efficiency_config() -> dict:
+    """Return bounded network-efficiency and jitter-buffer settings."""
+    raw = load_api_keys().get("network_efficiency")
+    if not isinstance(raw, dict):
+        raw = {}
+    mode = str(raw.get("mode", "auto")).strip().lower()
+    if mode not in NETWORK_EFFICIENCY_MODES:
+        mode = "auto"
+
+    defaults = _NETWORK_EFFICIENCY_PRESETS[mode]
+    out = {"mode": mode}
+
+    def _bounded_int(key: str, lo: int, hi: int) -> int:
+        default = defaults[key]
+        try:
+            return max(lo, min(hi, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    out["jitter_buffer_ms"] = _bounded_int("jitter_buffer_ms", 0, 800)
+    out["max_jitter_buffer_ms"] = max(
+        out["jitter_buffer_ms"],
+        _bounded_int("max_jitter_buffer_ms", 150, 1200),
+    )
+    silence = raw.get("silence_suppression", defaults["silence_suppression"])
+    out["silence_suppression"] = (
+        silence if isinstance(silence, bool) else defaults["silence_suppression"]
+    )
+    out["mic_batch_ms"] = _bounded_int("mic_batch_ms", 64, 256)
+    out["vision_max_long_side"] = _bounded_int("vision_max_long_side", 512, 1568)
+    out["vision_jpeg_quality"] = _bounded_int("vision_jpeg_quality", 40, 95)
+    out["vision_max_bytes"] = _bounded_int("vision_max_bytes", 0, 1_000_000)
+    keep_alive = raw.get("keep_alive_clients", defaults["keep_alive_clients"])
+    out["keep_alive_clients"] = (
+        keep_alive if isinstance(keep_alive, bool) else defaults["keep_alive_clients"]
+    )
+    out["min_timeout_ms"] = _bounded_int("min_timeout_ms", 10_000, 120_000)
+    return out
+
+
+def save_network_efficiency_config(values: dict) -> dict:
+    """Persist validated network-efficiency settings into config."""
+    if not isinstance(values, dict):
+        raise TypeError("Network efficiency settings must be a dictionary")
+    ensure_config_dir()
+    data: dict = {}
+    if CONFIG_FILE.exists():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    cur = data.get("network_efficiency")
+    if not isinstance(cur, dict):
+        cur = {}
+    cur.update(values)
+    mode = str(cur.get("mode", "auto")).strip().lower()
+    if mode not in NETWORK_EFFICIENCY_MODES:
+        raise ValueError(
+            f"mode must be one of {', '.join(NETWORK_EFFICIENCY_MODES)}"
+        )
+    cur["mode"] = mode
+    data["network_efficiency"] = cur
+    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    invalidate_config_cache()
+    return get_network_efficiency_config()
+
 
 

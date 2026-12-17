@@ -77,7 +77,8 @@ from actions.background_monitor import (
 )
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
-    get_background_assistant_config, get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
+    get_background_assistant_config, get_brief_enabled, get_media_resolution,
+    get_network_efficiency_config, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_input_device, get_output_device,
     get_local_llm_config, get_notifications_config, get_system_controls_config,
@@ -98,6 +99,9 @@ from core.plugin_loader        import discover_plugins
 from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
+from core.audio_buffer         import (
+    AudioJitterBuffer, MicBandwidthGate, coalesce_realtime_audio,
+)
 from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
@@ -206,10 +210,24 @@ CHUNK_SIZE          = 1024
 GEMINI_INPUT_AUDIO_MIME = f"audio/pcm;rate={SEND_SAMPLE_RATE}"
 
 
+def _wait_for_wake_mic_release(timeout: float = 1.0) -> None:
+    """Wait off the Qt thread if the background wake listener stream is still closing."""
+    try:
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        bg_ctrl = getattr(app, "_aura_background_controller", None) if app is not None else None
+        wait_fn = getattr(bg_ctrl, "wait_wake_listener_closed", None)
+        if callable(wait_fn):
+            wait_fn(timeout)
+    except Exception:
+        pass
+
+
 def _open_input_stream(callback, device=None):
     """Open a microphone with Windows format conversion and rate fallback."""
     import platform
 
+    _wait_for_wake_mic_release()
     rates = [SEND_SAMPLE_RATE]
     try:
         info = sd.query_devices(device, "input")
@@ -776,6 +794,38 @@ TOOL_DECLARATIONS = [
             "required": [],
         },
     },
+    {
+        "name": "orchestrate_task",
+        "description": (
+            "Plan and execute complex, multi-step, or parallelizable objectives across "
+            "A.U.R.A.'s tools with dependency resolution, resource locks, permission "
+            "checks, and independent verification. Use when the user gives a compound "
+            "request (e.g. searching while checking system status and reading files), "
+            "or wants to inspect/pause/resume/retry/cancel active orchestrated tasks."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "objective": {
+                    "type": "STRING",
+                    "description": "The natural-language goal or multi-step objective to plan and execute.",
+                },
+                "action": {
+                    "type": "STRING",
+                    "description": "run (default) | status | pause | resume | retry | cancel",
+                },
+                "mode": {
+                    "type": "STRING",
+                    "description": "sync (default, wait for verified summary) | background (start asynchronously)",
+                },
+                "plan_id": {
+                    "type": "STRING",
+                    "description": "Optional plan ID when pausing, resuming, retrying, or cancelling.",
+                },
+            },
+            "required": [],
+        },
+    },
 ]
 
 class _ReconnectSignal(Exception):
@@ -846,6 +896,7 @@ class AuraLive:
         self._shutdown_event = threading.Event()
         self._manual_pause_event = threading.Event()
         self._wake_requested_event = threading.Event()
+        self._wake_async_event: asyncio.Event | None = None
         self._wake_greeting_pending = threading.Event()
         self._session_end_event = threading.Event()
         self._session_active_event = threading.Event()
@@ -854,7 +905,7 @@ class AuraLive:
         self._sleep_until_wake = self._background_mode
         self._background_idle_mode = self._background_mode
         self._memory_service = MemoryService()
-        self._asst_name     = "AURA"   # updated each session from config
+        self._asst_name     = "A.U.R.A"
         self._face_welcome_pending = bool(getattr(ui, "face_unlock_verified", False))
         self.session              = None
         self.audio_in_queue       = None
@@ -891,6 +942,8 @@ class AuraLive:
         # handed to the device far faster than they play, so "now" ran the lips
         # ahead of the words and cut every schedule short. 0 = nothing playing.
         self._play_cursor          = 0.0
+        self._jitter_buffer: AudioJitterBuffer | None = None
+        self._go_away_reconnect_pending = False
         self.ui.on_push_to_talk   = self.set_push_to_talk
         self.ui.ptt_hold          = self._on_ptt
         self.ui.on_text_command   = self._on_text_command
@@ -994,7 +1047,7 @@ class AuraLive:
         # [AURA-FEATURE: parallel-orchestration]
         self._orchestrator = None
         try:
-            from core.orchestration import Orchestrator, ToolRegistry
+            from core.orchestration import Orchestrator, PermissionGate, ToolRegistry
             from core.notifications.bus import notify as _orch_notify
 
             _orch_reg = ToolRegistry()
@@ -1006,8 +1059,15 @@ class AuraLive:
             _orch_reg.register_from_plugin_registry(
                 self._plugin_registry, player=self.ui, session_memory=None
             )
+            _orch_reg.register_from_declarations(
+                TOOL_DECLARATIONS,
+                self._local_tool_execute,
+                exclude={"screen_process", "close_camera", "shutdown_aura", "run_protocol", "orchestrate_task"},
+            )
+            _orch_gate = PermissionGate(speak=self.speak)
             self._orchestrator = Orchestrator(
                 _orch_reg,
+                permission_gate=_orch_gate,
                 notify_status=lambda title, body: _orch_notify(
                     "A.U.R.A.", title, body, priority=35
                 ),
@@ -1018,6 +1078,15 @@ class AuraLive:
             )
             if hasattr(self.ui, "set_orchestration_cancel"):
                 self.ui.set_orchestration_cancel(self._orchestrator.cancel_active)
+            if hasattr(self.ui, "set_orchestration_pause"):
+                self.ui.set_orchestration_pause(self._orchestrator.pause_active)
+            if hasattr(self.ui, "set_orchestration_resume"):
+                self.ui.set_orchestration_resume(self._resume_orchestration_from_ui)
+            _resumable = self._orchestrator.list_resumable_plans()
+            if _resumable:
+                self.ui.write_log(
+                    f"SYS: {len(_resumable)} paused/interrupted orchestration plan(s) available to resume."
+                )
         except Exception as _orch_exc:
             print(f"[Orchestration] Disabled due to init error: {_orch_exc}")
         self.ui.get_plugins = self._plugin_registry.list_for_ui
@@ -1041,11 +1110,21 @@ class AuraLive:
     def is_waiting_for_wake(self) -> bool:
         return self._sleep_until_wake
 
+    def _signal_wake_loop(self) -> None:
+        loop = self._loop
+        ev = self._wake_async_event
+        if loop is not None and ev is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
     def wake_from_word(self, greeting: bool = False) -> None:
         if not self._shutdown_event.is_set() and not self._manual_pause_event.is_set():
             if greeting:
                 self._wake_greeting_pending.set()
             self._wake_requested_event.set()
+            self._signal_wake_loop()
 
     def _take_wake_greeting(self) -> bool:
         if not self._wake_greeting_pending.is_set():
@@ -1127,6 +1206,7 @@ class AuraLive:
     def request_shutdown(self) -> None:
         self._shutdown_event.set()
         self._wake_requested_event.set()
+        self._signal_wake_loop()
         self._wake_greeting_pending.clear()
         self._end_active_session("shutdown")
 
@@ -1136,6 +1216,8 @@ class AuraLive:
         self._session_end_event.set()
 
     async def _wait_to_open_session(self) -> bool:
+        if self._wake_async_event is None:
+            self._wake_async_event = asyncio.Event()
         while not self._shutdown_event.is_set():
             if self._manual_pause_event.is_set():
                 await asyncio.sleep(0.15)
@@ -1154,7 +1236,13 @@ class AuraLive:
                 self._sleep_until_wake = False
                 self._background_state = None
                 return True
-            await asyncio.sleep(0.15)
+            self._wake_async_event.clear()
+            if self._wake_requested_event.wait(0.0) or self._shutdown_event.is_set():
+                continue
+            try:
+                await asyncio.wait_for(self._wake_async_event.wait(), timeout=0.15)
+            except asyncio.TimeoutError:
+                pass
         return False
 
     async def _watch_session_lifecycle(self) -> None:
@@ -1462,6 +1550,24 @@ class AuraLive:
             self.ui.write_log(f"SYS: Welcome greeting unavailable: {exc}")
 
     # [AURA-FEATURE: parallel-orchestration]
+    def _resume_orchestration_from_ui(self, plan_id: str | None = None) -> None:
+        if not getattr(self, "_orchestrator", None) or not getattr(self, "_loop", None):
+            return
+        target_id = plan_id
+        if not target_id:
+            resumable = self._orchestrator.list_resumable_plans()
+            if not resumable:
+                self.ui.write_log("SYS: No paused or interrupted tasks to resume.")
+                return
+            target_id = resumable[0]
+
+        async def _resume() -> None:
+            outcome = await self._orchestrator.resume_plan(target_id)
+            if outcome is not None:
+                await self._on_background_orchestration_done(outcome)
+
+        asyncio.run_coroutine_threadsafe(_resume(), self._loop)
+
     async def _on_background_orchestration_done(self, outcome) -> None:
         """Deliver verified background orchestration results in a butler register."""
         if not getattr(outcome, "handled", False) or not getattr(outcome, "reply", ""):
@@ -1480,6 +1586,17 @@ class AuraLive:
             spoken = f"{header} {outcome.reply.splitlines()[0][:180]}"
             try:
                 await self._local_speak_sentence(spoken[:320])
+            except Exception:
+                pass
+        elif self.session is not None and not getattr(self, "_local_mode_active", False):
+            try:
+                await self.session.send_client_content(
+                    turns={
+                        "role": "user",
+                        "parts": [{"text": f"[ORCHESTRATION_COMPLETE]\n{msg[:1200]}"}],
+                    },
+                    turn_complete=True,
+                )
             except Exception:
                 pass
 
@@ -1772,11 +1889,16 @@ class AuraLive:
             self.ui.write_log("SYS: Local brain is not ready.")
             return
         try:
-            from core.confirm import try_resolve_voice as _try_resolve_voice_confirm
-            _voice_confirm = _try_resolve_voice_confirm(text)
+            from core.confirm import last_voice_note, try_resolve_voice as _try_resolve_voice_confirm
+            _voice_confirm = _try_resolve_voice_confirm(text, source="user_voice" if log_user else "user_text")
             if _voice_confirm is not None:
                 msg = "Confirmed." if _voice_confirm == "approved" else "Cancelled."
                 self.ui.write_log(f"SYS: Voice confirmation {_voice_confirm}.")
+                await self._local_speak_sentence(msg)
+                return
+            if last_voice_note() == "bare_yes_insufficient_for_sensitive":
+                msg = "This is a sensitive action. Please say 'confirm' or 'yes, proceed', or use the HUD button."
+                self.ui.write_log(f"SYS: {msg}")
                 await self._local_speak_sentence(msg)
                 return
         except Exception:
@@ -2097,10 +2219,13 @@ class AuraLive:
                         transcript = " ".join(transcript_parts).strip()
                         transcript_parts = []
                         if transcript.strip():
-                            if re.search(
-                                r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?(?:aura|ora|aurora)\b",
-                                transcript,
-                                re.IGNORECASE,
+                            if (
+                                self._background_idle_mode
+                                and re.search(
+                                    r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?(?:aura|ora|aurora)\b",
+                                    transcript,
+                                    re.IGNORECASE,
+                                )
                             ):
                                 self.ui.show_background_orb()
                             self.ui.write_log(
@@ -2121,7 +2246,8 @@ class AuraLive:
                                     or self._session_end_event.is_set()
                                 ):
                                     return
-                                self.ui.show_background_reply("Response stopped.")
+                                if self._background_idle_mode:
+                                    self.ui.show_background_reply("Response stopped.")
                                 self._set_background_state(
                                     "IDLE_ACTIVE", "request cancelled by the user"
                                 )
@@ -2398,6 +2524,19 @@ class AuraLive:
             return
         if self._try_route_project_build(text):
             return
+        try:
+            from core.confirm import last_voice_note, try_resolve_voice as _try_resolve_voice_confirm
+            _text_confirm = _try_resolve_voice_confirm(text, source="user_text")
+            if _text_confirm is not None:
+                self.ui.write_log(f"SYS: Confirmation {_text_confirm}.")
+                return
+            if last_voice_note() == "bare_yes_insufficient_for_sensitive":
+                self.ui.write_log(
+                    "SYS: Sensitive action requires explicit confirmation ('confirm' or 'yes, proceed')."
+                )
+                return
+        except Exception:
+            pass
         if self._local_mode_active and self._local_brain is not None:
             asyncio.run_coroutine_threadsafe(
                 self._local_turn(text, log_user=False), self._loop
@@ -2408,6 +2547,34 @@ class AuraLive:
                 self.ui.show_background_reply(
                     "AURA is reconnecting and can't accept a text request yet."
                 )
+            return
+        # [AURA-FEATURE: parallel-orchestration]
+        if getattr(self, "_orchestrator", None) is not None and self._orchestrator.should_handle(text):
+            async def _dispatch_gemini_or_orchestrate() -> None:
+                try:
+                    launch = await asyncio.wait_for(
+                        self._orchestrator.start_background(
+                            text,
+                            on_complete=self._on_background_orchestration_done,
+                        ),
+                        timeout=25.0,
+                    )
+                    if launch.started:
+                        ack = launch.acknowledgement or "Started those tasks in parallel, sir."
+                        self.ui.write_log(f"{self._asst_name}: {ack}")
+                        self.ui.show_background_reply(ack)
+                        return
+                except Exception:
+                    pass
+                if self._background_idle_mode:
+                    await self._send_background_text(text)
+                elif self.session is not None:
+                    await self.session.send_client_content(
+                        turns={"role": "user", "parts": [{"text": text}]},
+                        turn_complete=True,
+                    )
+
+            asyncio.run_coroutine_threadsafe(_dispatch_gemini_or_orchestrate(), self._loop)
             return
         request = (
             self._send_background_text(text)
@@ -2865,6 +3032,8 @@ class AuraLive:
                     break
             if drained:
                 print(f"[AURA] ✋ Interrupted — {drained} audio chunks discarded")
+        if self._jitter_buffer is not None:
+            self._jitter_buffer.reset()
         self.set_speaking(False)
         # The words we were about to mouth are never going to be spoken now.
         self._visemes.reset()
@@ -3045,13 +3214,12 @@ class AuraLive:
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
 
-        # Load customization from config
+        # Load user customization from config (assistant name is always A.U.R.A)
+        self._asst_name = "A.U.R.A"
         try:
             _cfg = json.loads(open(API_CONFIG_PATH, encoding="utf-8").read())
-            self._asst_name = (_cfg.get("assistant_name") or "AURA").strip()
             _user_name = (_cfg.get("user_name") or "").strip()
         except Exception:
-            self._asst_name = "AURA"
             _user_name = ""
 
         memory     = load_memory()
@@ -3090,7 +3258,7 @@ class AuraLive:
         # Everything the model is told about *itself* is derived here, not
         # written into prompt.txt: the name comes from config, the platform from
         # the host, the capability list from the registries that were just
-        # discovered. Rename the assistant, add a plugin or move to another OS
+        # discovered. Add a plugin or move to another OS
         # and this follows without anyone editing a prompt.
         _raw_decls = (TOOL_DECLARATIONS
                       + self._action_registry.get_tool_declarations()
@@ -3452,6 +3620,56 @@ class AuraLive:
                 else:
                     result = "Specify action (add/remove/list) and a topic."
 
+            elif name == "orchestrate_task":
+                if getattr(self, "_orchestrator", None) is None:
+                    result = "Orchestration engine is currently unavailable."
+                else:
+                    orch_action = str(args.get("action") or "run").strip().lower()
+                    plan_id = str(args.get("plan_id") or "").strip() or None
+                    if orch_action == "status":
+                        snap = self._orchestrator.get_monitor_snapshot()
+                        metrics = self._orchestrator.memory.get_metrics()
+                        resumable = self._orchestrator.list_resumable_plans()
+                        result = json.dumps({
+                            "snapshot": snap,
+                            "metrics": metrics,
+                            "resumable_plans": resumable,
+                        }, default=str)
+                    elif orch_action == "pause":
+                        ok = self._orchestrator.pause_active(plan_id)
+                        result = "Paused active orchestration plan." if ok else "No active plan to pause."
+                    elif orch_action == "cancel":
+                        ok = self._orchestrator.cancel_active(plan_id)
+                        result = "Cancelled active orchestration plan." if ok else "No active plan to cancel."
+                    elif orch_action == "resume":
+                        target_id = plan_id or (self._orchestrator.list_resumable_plans()[:1] or [None])[0]
+                        if not target_id:
+                            result = "No paused or interrupted plan found to resume."
+                        else:
+                            out = await self._orchestrator.resume_plan(target_id)
+                            result = out.reply if out else f"Plan '{target_id}' not found."
+                    elif orch_action == "retry":
+                        target_id = plan_id or (self._orchestrator.list_resumable_plans()[:1] or [None])[0]
+                        if not target_id:
+                            result = "No plan found to retry."
+                        else:
+                            out = await self._orchestrator.retry_plan(target_id)
+                            result = out.reply if out else f"Plan '{target_id}' not found."
+                    else:
+                        objective = str(args.get("objective") or "").strip()
+                        if not objective:
+                            result = "Specify an objective for orchestrate_task."
+                        elif str(args.get("mode") or "sync").strip().lower() == "background":
+                            launch = await self._orchestrator.start_background(
+                                objective,
+                                on_complete=self._on_background_orchestration_done,
+                                force=True,
+                            )
+                            result = launch.acknowledgement if launch.started else f"Could not start background orchestration: {launch.fallback_reason}"
+                        else:
+                            out = await self._orchestrator.handle_request(objective, force=True)
+                            result = out.reply if out.handled else f"Orchestration fallback: {out.fallback_reason}"
+
             elif name == "shutdown_aura":
                 # [AURA-FEATURE: presence-awareness]
                 pm = get_feature_registry().presence_manager
@@ -3561,33 +3779,96 @@ class AuraLive:
         )
 
     async def _send_realtime(self):
+        net_cfg = get_network_efficiency_config()
+        mic_batch_ms = int(net_cfg.get("mic_batch_ms", 128))
+        target_batch_bytes = max(2048, (SEND_SAMPLE_RATE * 2 * mic_batch_ms) // 1000)
+        coalesce_wait_s = max(0.0, (mic_batch_ms - 64) / 1000.0)
+
         while True:
-            msg = await self.out_queue.get()
-            # Gemini 3.x Live rejects the old realtime_input.media_chunks field
-            # (what `media=...` maps to) and closes the socket with a 1007. Send
-            # mic / phone PCM through the new `audio` field instead. Queue items
-            # are {"data": <bytes>, "mime_type": <str>} from _listen_audio and
-            # the phone relay.
-            await self.session.send_realtime_input(
-                audio=types.Blob(
-                    data=msg["data"],
-                    mime_type=msg.get("mime_type", "audio/pcm"),
-                )
+            first_msg = await self.out_queue.get()
+            pending = []
+            if (
+                coalesce_wait_s > 0.0
+                and "data" in first_msg
+                and not first_msg.get("audio_stream_end")
+                and len(first_msg["data"]) < target_batch_bytes
+                and self.out_queue.empty()
+            ):
+                try:
+                    nxt = await asyncio.wait_for(
+                        self.out_queue.get(), timeout=coalesce_wait_s
+                    )
+                    pending.append(nxt)
+                except asyncio.TimeoutError:
+                    pass
+
+            while not self.out_queue.empty() and len(pending) < 32:
+                try:
+                    pending.append(self.out_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+
+            msg, leftover = coalesce_realtime_audio(
+                first_msg, pending, max_bytes=16384
             )
-            if msg.get("source") == "mic" and not self._gemini_mic_audio_confirmed:
-                self._gemini_mic_audio_confirmed = True
-                print("[AURA] 🎤 First microphone audio chunk sent to Gemini.")
-                self.ui.write_log("SYS: Microphone audio reached the Gemini session.")
+            for item in [msg, *leftover]:
+                if item.get("audio_stream_end"):
+                    await self.session.send_realtime_input(audio_stream_end=True)
+                    continue
+                # Gemini 3.x Live rejects the old realtime_input.media_chunks field
+                # (what `media=...` maps to) and closes the socket with a 1007. Send
+                # mic / phone PCM through the new `audio` field instead.
+                await self.session.send_realtime_input(
+                    audio=types.Blob(
+                        data=item["data"],
+                        mime_type=item.get("mime_type", "audio/pcm"),
+                    )
+                )
+                if item.get("source") == "mic" and not self._gemini_mic_audio_confirmed:
+                    self._gemini_mic_audio_confirmed = True
+                    print("[AURA] 🎤 First microphone audio chunk sent to Gemini.")
+                    self.ui.write_log("SYS: Microphone audio reached the Gemini session.")
 
     async def _listen_audio(self):
         print("[AURA] 🎤 Mic started")
         loop = asyncio.get_running_loop()
+        net_cfg = get_network_efficiency_config()
+        turn_cfg = get_turn_tuning()
+        hangover_s = max(2.0, turn_cfg.get("silence_ms", 550) / 1000.0 + 1.0)
+        if self._background_idle_mode:
+            hangover_s = max(
+                hangover_s,
+                self._background_assistant_config["end_of_speech_ms"] / 1000.0 + 0.8,
+            )
+        mic_gate = MicBandwidthGate(
+            enabled=bool(net_cfg.get("silence_suppression", True)),
+            hangover_seconds=hangover_s,
+        )
         background_noise_rms = _LOCAL_VOICE_FLOOR
         background_candidate_seconds = 0.0
         background_voice_active = False
         background_last_voice = 0.0
         background_utterance_started = 0.0
         background_force_silence_until = 0.0
+
+        def _enqueue_out(payload: dict) -> None:
+            q = self.out_queue
+            if q is None:
+                return
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                # Drop oldest buffered frame during transient network stalls so
+                # the newest voice audio / stream-end signal can get through.
+                try:
+                    q.get_nowait()
+                    q.put_nowait(payload)
+                except Exception:
+                    pass
+
+        def _pause_mic_stream() -> None:
+            if mic_gate.pause():
+                loop.call_soon_threadsafe(_enqueue_out, {"audio_stream_end": True})
 
         def callback(indata, frames, time_info, status):
             nonlocal background_noise_rms
@@ -3617,6 +3898,7 @@ class AuraLive:
                 # block here and call interrupt() after `required_blocks` of
                 # agreement — but it depends on the listener's room, so it stays
                 # out until it can be tried on real hardware.
+                _pause_mic_stream()
                 return
 
             # ── Echo tail ────────────────────────────────────────────────────
@@ -3629,9 +3911,11 @@ class AuraLive:
                 try:
                     if not self._echo.is_user_speech(
                             indata, SEND_SAMPLE_RATE, _pcm_level(indata)):
+                        _pause_mic_stream()
                         return
                     self._tail_until = 0.0      # a real voice ends the tail early
                 except Exception:
+                    _pause_mic_stream()
                     return
             elif self._echo._hist:
                 self._echo.reset()
@@ -3641,21 +3925,22 @@ class AuraLive:
             # opens it, which is the whole point: nothing leaves the machine
             # unless you are holding the key.
             if self._ptt_enabled and not self._ptt_held:
+                _pause_mic_stream()
                 return
 
             if not self.ui.muted and not self._phone_active:
+                samples = np.asarray(indata, dtype=np.float32).reshape(-1)
+                rms = (
+                    float(np.sqrt(np.mean(samples * samples)))
+                    if samples.size else 0.0
+                )
+                now = time.monotonic()
                 if self._background_idle_mode:
-                    samples = np.asarray(indata, dtype=np.float32).reshape(-1)
                     block_seconds = samples.size / SEND_SAMPLE_RATE
-                    rms = (
-                        float(np.sqrt(np.mean(samples * samples)))
-                        if samples.size else 0.0
-                    )
                     threshold = _background_vad_threshold(
                         background_noise_rms,
                         self._background_assistant_config["vad_sensitivity"],
                     )
-                    now = time.monotonic()
                     if rms > threshold:
                         background_candidate_seconds += block_seconds
                         background_last_voice = now
@@ -3718,20 +4003,37 @@ class AuraLive:
                                 )
                 force_silence = (
                     self._background_idle_mode
-                    and time.monotonic() < background_force_silence_until
+                    and now < background_force_silence_until
                 )
-                data = (
+                raw_bytes = (
                     bytes(np.asarray(indata).nbytes)
                     if force_silence else indata.tobytes()
                 )
-                loop.call_soon_threadsafe(
-                    self.out_queue.put_nowait,
-                    {
-                        "data": data,
-                        "mime_type": GEMINI_INPUT_AUDIO_MIME,
-                        "source": "mic",
-                    }
-                )
+                if force_silence:
+                    frames_to_send = [raw_bytes]
+                    send_end = False
+                else:
+                    frames_to_send, send_end = mic_gate.process(raw_bytes, rms, now)
+
+                if frames_to_send:
+                    payload_bytes = (
+                        frames_to_send[0]
+                        if len(frames_to_send) == 1
+                        else b"".join(frames_to_send)
+                    )
+                    loop.call_soon_threadsafe(
+                        _enqueue_out,
+                        {
+                            "data": payload_bytes,
+                            "mime_type": GEMINI_INPUT_AUDIO_MIME,
+                            "source": "mic",
+                        },
+                    )
+                if send_end:
+                    loop.call_soon_threadsafe(
+                        _enqueue_out,
+                        {"audio_stream_end": True},
+                    )
                 # Feed the live mic level to the HUD so the waveform reacts to
                 # the user's actual voice while listening. Purely cosmetic — any
                 # failure here must never disturb the mic.
@@ -3739,6 +4041,8 @@ class AuraLive:
                     self.ui.set_audio_level(_pcm_level(indata))
                 except Exception:
                     pass
+            else:
+                _pause_mic_stream()
 
         try:
             def _open_mic(dev):
@@ -3851,6 +4155,22 @@ class AuraLive:
                                 print("[AURA] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
 
+                    if getattr(response, "go_away", None) is not None and not self._go_away_reconnect_pending:
+                        self._go_away_reconnect_pending = True
+                        self.ui.write_log("SYS: Refreshing live voice session seamlessly...")
+
+                        async def _graceful_go_away_reconnect():
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                q_empty = self.audio_in_queue is None or self.audio_in_queue.empty()
+                                j_empty = self._jitter_buffer is None or self._jitter_buffer.buffered_bytes == 0
+                                if not self._is_speaking and q_empty and j_empty:
+                                    break
+                                await asyncio.sleep(0.1)
+                            self.request_reconnect(keep_context=True, reason="session renewal")
+
+                        asyncio.create_task(_graceful_go_away_reconnect())
+
                     if response.data:
                         if self._background_response_started is not None:
                             self._background_response_started.set()
@@ -3880,6 +4200,24 @@ class AuraLive:
 
                     if response.server_content:
                         sc = response.server_content
+
+                        if getattr(sc, "interrupted", False):
+                            if self.audio_in_queue is not None:
+                                while True:
+                                    try:
+                                        self.audio_in_queue.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        break
+                            if self._jitter_buffer is not None:
+                                self._jitter_buffer.reset()
+                            gemini_audio_buffer.clear()
+                            out_buf = []
+                            self._visemes.reset()
+                            self._play_cursor = 0.0
+                            self.set_speaking(False)
+                            if self._turn_done_event:
+                                self._turn_done_event.set()
+                            continue
 
                         if (
                             not self._interrupted
@@ -3939,10 +4277,13 @@ class AuraLive:
                                                 " ".join(in_buf)
                                             )
                                         )
-                                if re.search(
-                                    r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?(?:aura|ora|aurora)\b",
-                                    txt,
-                                    re.IGNORECASE,
+                                if (
+                                    self._background_idle_mode
+                                    and re.search(
+                                        r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?(?:aura|ora|aurora)\b",
+                                        txt,
+                                        re.IGNORECASE,
+                                    )
                                 ):
                                     self.ui.show_background_orb()
 
@@ -3991,10 +4332,17 @@ class AuraLive:
                                         notification_intent
                                     )
                                 try:
-                                    from core.confirm import try_resolve_voice as _try_resolve_voice_confirm
-                                    _voice_confirm = _try_resolve_voice_confirm(full_in)
+                                    from core.confirm import last_voice_note, try_resolve_voice as _try_resolve_voice_confirm
+                                    _voice_confirm = _try_resolve_voice_confirm(full_in, source="user_voice")
                                     if _voice_confirm is not None:
                                         self.ui.write_log(f"SYS: Voice confirmation {_voice_confirm}.")
+                                    elif last_voice_note() == "bare_yes_insufficient_for_sensitive":
+                                        self.ui.write_log(
+                                            "SYS: Sensitive action requires explicit confirmation ('confirm' or 'yes, proceed')."
+                                        )
+                                        self.speak(
+                                            "[CONFIRMATION_REQUIRED] Tell the user briefly that sensitive actions require saying 'confirm' or 'yes, proceed', or using the on-screen button."
+                                        )
                                 except Exception:
                                     pass
                                 confirmation_intent = match_system_control_intent(full_in)
@@ -4042,7 +4390,8 @@ class AuraLive:
                             if full_out:
                                 self._last_out_logged = full_out
                                 self.ui.write_log(f"{self._asst_name}: {full_out}")
-                                self.ui.show_background_reply(full_out)
+                                if self._background_idle_mode:
+                                    self.ui.show_background_reply(full_out)
                                 self._session_log.append(f"{self._asst_name}: {full_out}")
                                 # [AURA-FEATURE: conversation-recall]
                                 cm = get_feature_registry().chat_memory_manager
@@ -4165,41 +4514,118 @@ class AuraLive:
         except Exception:
             pass
 
+        net_cfg = get_network_efficiency_config()
+        jitter = AudioJitterBuffer(
+            sample_rate=RECEIVE_SAMPLE_RATE,
+            channels=CHANNELS,
+            sample_width=2,
+            initial_buffer_ms=net_cfg["jitter_buffer_ms"],
+            max_buffer_ms=net_cfg["max_jitter_buffer_ms"],
+            write_slice_ms=140,
+        )
+        self._jitter_buffer = jitter
+
         last_chunk_at = time.monotonic()
         try:
             while True:
-                try:
-                    chunk = await asyncio.wait_for(
-                        self.audio_in_queue.get(),
-                        timeout=0.1
-                    )
-                    last_chunk_at = time.monotonic()
-                except asyncio.TimeoutError:
-                    # Watchdog: "speaking" with no audio arriving must not
-                    # leave the mic gated and the orb stuck on SPEAKING.
-                    if (
-                        self._is_speaking
-                        and self.audio_in_queue.empty()
-                        and time.monotonic() - max(
-                            last_chunk_at,
-                            getattr(self, "_speaking_started", 0.0),
-                        ) > 8.0
-                    ):
-                        self.ui.write_log(
-                            "SYS: No audio received while speaking; "
-                            "returning to listening."
+                # Drain any chunks already waiting in the queue into the jitter buffer.
+                while not self.audio_in_queue.empty():
+                    try:
+                        jitter.push(self.audio_in_queue.get_nowait(), time.monotonic())
+                        last_chunk_at = time.monotonic()
+                    except asyncio.QueueEmpty:
+                        break
+
+                if jitter.buffered_bytes == 0:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            self.audio_in_queue.get(),
+                            timeout=0.08,
                         )
-                        self.set_speaking(False)
-                        if self._turn_done_event:
-                            self._turn_done_event.set()
+                        now_mono = time.monotonic()
+                        last_chunk_at = now_mono
+                        jitter.push(chunk, now_mono)
+                        while not self.audio_in_queue.empty():
+                            try:
+                                jitter.push(self.audio_in_queue.get_nowait(), now_mono)
+                            except asyncio.QueueEmpty:
+                                break
+                    except asyncio.TimeoutError:
+                        now_mono = time.monotonic()
+                        turn_done = bool(
+                            self._turn_done_event and self._turn_done_event.is_set()
+                        )
+                        # Watchdog: "speaking" with no audio arriving must not
+                        # leave the mic gated and the orb stuck on SPEAKING.
+                        if (
+                            self._is_speaking
+                            and self.audio_in_queue.empty()
+                            and now_mono - max(
+                                last_chunk_at,
+                                getattr(self, "_speaking_started", 0.0),
+                            ) > 8.0
+                        ):
+                            self.ui.write_log(
+                                "SYS: No audio received while speaking; "
+                                "returning to listening."
+                            )
+                            jitter.reset()
+                            self.set_speaking(False)
+                            if self._turn_done_event:
+                                self._turn_done_event.set()
+                            continue
+                        if (
+                            self._is_speaking
+                            and not turn_done
+                            and jitter.primed
+                            and (now_mono - last_chunk_at) >= 0.09
+                        ):
+                            new_target = jitter.note_underrun(now_mono)
+                            if new_target is not None:
+                                self.ui.write_log(
+                                    f"SYS: Slow connection detected — buffering {new_target} ms "
+                                    "of voice audio to prevent cuts."
+                                )
+                        if (
+                            turn_done
+                            and self.audio_in_queue.empty()
+                        ):
+                            jitter.finish_turn()
+                            self.set_speaking(False)
+                            self._turn_done_event.clear()
                         continue
-                    if (
-                        self._turn_done_event
-                        and self._turn_done_event.is_set()
-                        and self.audio_in_queue.empty()
-                    ):
-                        self.set_speaking(False)
-                        self._turn_done_event.clear()
+
+                # Pre-buffer incoming speech chunks until ready (target depth,
+                # turn_complete, or bounded wait) so network jitter doesn't cut audio.
+                turn_done = bool(self._turn_done_event and self._turn_done_event.is_set())
+                while jitter.buffered_bytes > 0 and not jitter.ready_to_play(
+                    turn_done=turn_done,
+                    now=time.monotonic(),
+                ):
+                    try:
+                        chunk = await asyncio.wait_for(
+                            self.audio_in_queue.get(),
+                            timeout=0.04,
+                        )
+                        now_mono = time.monotonic()
+                        last_chunk_at = now_mono
+                        jitter.push(chunk, now_mono)
+                        while not self.audio_in_queue.empty():
+                            try:
+                                jitter.push(self.audio_in_queue.get_nowait(), now_mono)
+                            except asyncio.QueueEmpty:
+                                break
+                    except asyncio.TimeoutError:
+                        pass
+                    if self._interrupted:
+                        jitter.reset()
+                        break
+                    turn_done = bool(
+                        self._turn_done_event and self._turn_done_event.is_set()
+                    )
+
+                batch = jitter.pop_write_batch()
+                if not batch:
                     continue
 
                 if self._local_mode_active and self._local_first_audio_pending:
@@ -4211,22 +4637,12 @@ class AuraLive:
                     )
                 self.set_speaking(True)
 
-                # Batch all immediately-available chunks into one write to reduce
-                # thread-pool round-trips (was one asyncio.to_thread per 50ms slice).
-                # Cap at ~200 ms so interrupt() still stops audio within ~200 ms.
-                batch = bytearray(chunk)
-                while len(batch) < 9600:   # 9600 bytes ≈ 200 ms at 24 kHz / 16-bit mono
-                    try:
-                        batch.extend(self.audio_in_queue.get_nowait())
-                    except asyncio.QueueEmpty:
-                        break
-
                 # Drive the HUD waveform and the avatar's mouth from AURA's
-                # own voice. The batch is up to 200 ms long, so we hand over a
+                # own voice. Each slice is <= 140 ms long, so we hand over a
                 # *schedule* of 20 ms viseme frames instead of a single averaged
                 # level and let the HUD play it out in step with the audio.
                 try:
-                    pcm = np.frombuffer(bytes(batch), dtype=np.int16)
+                    pcm = np.frombuffer(batch, dtype=np.int16)
                     hop = _VIS_HOP / RECEIVE_SAMPLE_RATE
                     frames = _pcm_visemes(pcm, sr=RECEIVE_SAMPLE_RATE)
                     # When does this batch become audible? The stream was
@@ -4272,13 +4688,14 @@ class AuraLive:
                     pass
 
                 try:
-                    await asyncio.to_thread(stream.write, bytes(batch))
+                    await asyncio.to_thread(stream.write, batch)
                 except (RuntimeError, asyncio.CancelledError):
                     break   # executor shutting down — exit cleanly
         except Exception as e:
             print(f"[AURA] ❌ Play: {e}")
             raise
         finally:
+            self._jitter_buffer = None
             self.set_speaking(False)
             stream.stop()
             stream.close()
@@ -4819,6 +5236,7 @@ class AuraLive:
                     self._vision_busy          = False
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
+                    self._go_away_reconnect_pending = False
                     self._last_user_speech     = time.monotonic()
                     wake_greeting = self._take_wake_greeting()
                     if wake_greeting:

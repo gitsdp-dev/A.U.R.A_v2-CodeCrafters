@@ -16,7 +16,8 @@ _MULTI_STEP_PATTERNS = re.compile(
     r"\b("
     r"and also|and then|as well as|at the same time|meanwhile|"
     r"simultaneously|in parallel|both|compare|versus|vs\.?|"
-    r"first\b.*\bthen|after that|multiple|several|all of"
+    r"first\b.*\bthen|after that|multiple|several|all of|"
+    r"step by step|followed by|before sending|alongside"
     r")\b",
     re.IGNORECASE,
 )
@@ -25,7 +26,9 @@ _ACTION_VERBS = re.compile(
     r"\b("
     r"search|find|check|look up|open|launch|create|write|read|summarize|"
     r"analyze|analyse|list|get|fetch|run|test|verify|remind|schedule|"
-    r"weather|flight|news|monitor|file|code"
+    r"weather|flight|news|monitor|file|code|prepare|draft|save|export|"
+    r"build|debug|review|audit|inspect|organize|organise|send|download|"
+    r"update|calculate|close|compare|check my|locate"
     r")\b",
     re.IGNORECASE,
 )
@@ -45,8 +48,10 @@ class CallableLLMProvider:
 
     def __init__(self, fn: Callable[[str], Any]) -> None:
         self._fn = fn
+        self.call_count: int = 0
 
     async def complete(self, prompt: str, *, timeout: float = 20.0) -> str:
+        self.call_count += 1
         if asyncio.iscoroutinefunction(self._fn):
             return str(await asyncio.wait_for(self._fn(prompt), timeout=timeout) or "")
         return str(
@@ -198,20 +203,28 @@ def validate_plan_dict(
     return Plan(request=request, tasks=tasks)
 
 
-def _build_planner_prompt(request: str, tool_summary: str, error_hint: str = "") -> str:
+def _build_planner_prompt(
+    request: str,
+    tool_summary: str,
+    error_hint: str = "",
+    learning_hints: str = "",
+) -> str:
     hint = f"\nPrevious output error: {error_hint}. Fix it strictly.\n" if error_hint else ""
+    learned = f"\nVerified prior context:\n{learning_hints.strip()}\n" if learning_hints.strip() else ""
     return (
-        "You are a DAG task planner. Break the user request into a minimal DAG of tool calls.\n"
+        "You are A.U.R.A.'s DAG task planner. Break the user objective into a minimal DAG of tool calls.\n"
         "Return ONLY valid JSON matching:\n"
         '{"tasks": [{"id": "t1", "tool": "<tool_name>", "parameters": {}, '
-        '"description": "<short>", "dependencies": [], "agent_role": "research|development|computer|knowledge", '
+        '"description": "<short>", "dependencies": [], '
+        '"agent_role": "research|development|computer|knowledge|system|verification|orchestrator", '
         '"condition": "on_success|on_failure|always", "target": "<optional resource target>"}]}\n'
         "Rules:\n"
-        "- Use ONLY tools listed below.\n"
+        "- Use ONLY tools listed below, and use their exact parameter names shown in parentheses.\n"
         "- Independent tasks MUST have dependencies: [] so they run in parallel.\n"
-        "- Dependent tasks list prerequisite task IDs in dependencies.\n"
+        "- Dependent tasks list prerequisite task IDs in dependencies (and can reference {{t1.output}}).\n"
+        "- Desktop/browser tasks on the same UI must be ordered sequentially via dependencies.\n"
         "- If a single tool suffices, return just 1 task.\n"
-        f"{hint}\n"
+        f"{hint}{learned}\n"
         f"Available tools:\n{tool_summary}\n\n"
         f"User request: {request}\n"
     )
@@ -238,6 +251,7 @@ class TaskPlanner:
         request: str,
         *,
         fallback_tool: str | None = None,
+        learning_hints: str = "",
     ) -> Plan:
         """Plan using at most one LLM call (plus one retry on malformed output)."""
         if self.provider is None:
@@ -245,9 +259,16 @@ class TaskPlanner:
 
         summary = self.registry.planner_summary()
         error_hint = ""
+        model_calls = 0
         for attempt in range(2):
-            prompt = _build_planner_prompt(request, summary, error_hint=error_hint)
+            prompt = _build_planner_prompt(
+                request,
+                summary,
+                error_hint=error_hint,
+                learning_hints=learning_hints,
+            )
             try:
+                model_calls += 1
                 raw = await self.provider.complete(prompt, timeout=self.timeout)
                 parsed = _extract_json_object(raw)
                 plan = validate_plan_dict(
@@ -257,12 +278,15 @@ class TaskPlanner:
                     max_tasks=self.max_tasks,
                 )
                 plan.metadata["planner_attempts"] = attempt + 1
+                plan.metadata["model_calls"] = model_calls
                 return plan
             except Exception as exc:
                 error_hint = str(exc)
                 _LOG.warning("Planner attempt %d failed: %s", attempt + 1, exc)
 
-        return self._fallback_plan(request, fallback_tool, reason=error_hint or "planner_failed")
+        fallback = self._fallback_plan(request, fallback_tool, reason=error_hint or "planner_failed")
+        fallback.metadata["model_calls"] = model_calls
+        return fallback
 
     def _fallback_plan(
         self, request: str, fallback_tool: str | None, *, reason: str
