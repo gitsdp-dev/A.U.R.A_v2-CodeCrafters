@@ -16086,7 +16086,8 @@ class MainWindow(QMainWindow):
         # Face unlock state. The gate holds the assistant back until the lock
         # (if one is active on this setup) has let the user in.
         self._face_gate         = threading.Event()
-        self._face_mode         = "pending"   # pending|prep|lock|enroll|reenroll|unlocking|unlocked|off
+        self._face_mode         = "pending"   # pending|deferred|prep|lock|enroll|reenroll|unlocking|unlocked|off
+        self._face_timeout_gen  = 0
         self._face_target       = "auto"
         self._face_cam_reported = False
         self._face_engine       = _FaceEngine()
@@ -16524,10 +16525,23 @@ class MainWindow(QMainWindow):
             self._log.append_log(
                 "SYS: Face unlock is enabled but no valid enrolled face data was found."
             )
+        if self._background_mode:
+            # Defer face unlock until the main window actually opens, so background
+            # wake/clap listening and "Hey AURA" work immediately at login.
+            self._face_mode = "deferred"
+            self._face_gate.set()
+            return
         # Safety net: if the camera never answers, don't hold the assistant back.
-        QTimer.singleShot(12000, self._face_timeout)
+        self._schedule_face_timeout()
 
-    def _face_timeout(self) -> None:
+    def _schedule_face_timeout(self) -> None:
+        self._face_timeout_gen = getattr(self, "_face_timeout_gen", 0) + 1
+        gen = self._face_timeout_gen
+        QTimer.singleShot(12000, lambda g=gen: self._face_timeout(g))
+
+    def _face_timeout(self, gen: int | None = None) -> None:
+        if gen is not None and gen != getattr(self, "_face_timeout_gen", 0):
+            return
         if self._face_mode == "pending":
             self._face_mode = "off"
             self._face_gate.set()
@@ -17087,6 +17101,10 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_background_mode", False):
             return
         self._background_mode = False
+        if getattr(self, "_face_mode", None) == "deferred":
+            self._face_mode = "pending"
+            self._face_gate.clear()
+            self._schedule_face_timeout()
         if (
             getattr(self, "_earth_box", None) is not None
             and not self._earth_box.isVisible()
@@ -17168,6 +17186,14 @@ class MainWindow(QMainWindow):
             self._close_news_video()
             self._close_fx_graph(force=True)
             self._default_workspace_launched = False
+            if getattr(self, "_face_mode", None) in (
+                "pending", "prep", "lock", "enroll", "reenroll"
+            ):
+                self._face_cover(False)
+                self._room_halt(0.0)
+                self._face_mode = "deferred"
+                self._face_gate.set()
+                self._background_mode = True
             self._set_idle_timers_paused(True)
             self._background_hidden_sig.emit()
             self.hide()
