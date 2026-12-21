@@ -144,15 +144,23 @@ def capture_camera(
             "Camera capture requires OpenCV ('opencv-python')."
         )
 
-    from core.camera import open_camera
-    from memory.config_manager import load_api_keys
+    from core.camera import (
+        _backends,
+        camera_indices,
+        list_cameras,
+        open_camera,
+        resolve_camera_index,
+    )
+    from memory.config_manager import get_camera_device
 
-    cfg = load_api_keys()
-    try:
-        preferred = int(cfg.get("camera_index", 0))
-    except (TypeError, ValueError):
-        preferred = 0
-    indices = tuple(dict.fromkeys((preferred, 0, 1, 2, 3, 4, 5)))
+    preferred_idx, preferred_name = get_camera_device()
+    cameras = list_cameras() if preferred_name else None
+    resolved_idx = resolve_camera_index(
+        preferred_idx, preferred_name, cameras=cameras
+    )
+    indices = camera_indices(resolved_idx, fallback=True)
+    prefer_msmf = bool(preferred_name and cameras and len(cameras) > 1)
+    backends = _backends(cv2, prefer_msmf=prefer_msmf)
 
     pause_fn = getattr(ui, "pause_room_watch", None) if ui is not None else None
     resume_fn = getattr(ui, "resume_room_watch", None) if ui is not None else None
@@ -166,7 +174,7 @@ def capture_camera(
     deadline = time.monotonic() + max(1.0, float(timeout_s))
     try:
         _check_cancelled(cancel_event)
-        cap = open_camera(cv2, indices, warmup=0)
+        cap = open_camera(cv2, indices, warmup=0, backends=backends)
         if cap is None:
             raise CaptureUnavailableError(
                 "No camera is available. It may be disconnected, busy in another app, "

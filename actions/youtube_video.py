@@ -34,6 +34,7 @@ except ImportError:
     _TRANSCRIPT_OK = False
 
 from config import get_os, is_windows, is_mac, is_linux
+from core.web_browser import open_url_prefer_in_app
 
 
 def _get_base_dir() -> Path:
@@ -62,7 +63,7 @@ def _get_api_key() -> str:
         return json.load(f)["gemini_api_key"]
 
 
-def _open_url(url: str) -> None:
+def _open_url_system(url: str) -> bool:
     try:
         if is_mac():
             subprocess.Popen(["open", url])
@@ -70,8 +71,19 @@ def _open_url(url: str) -> None:
             subprocess.Popen(["xdg-open", url])
         else:
             subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
+        return True
     except Exception as e:
         print(f"[YouTube] ⚠️ open_url failed: {e}")
+        return False
+
+
+def _open_url(url: str, player=None) -> None:
+    open_url_prefer_in_app(
+        url,
+        fallback_url=url,
+        player=player,
+        system_fallback=_open_url_system,
+    )
 
 def _scrape_first_video_url(query: str) -> str | None:
 
@@ -296,7 +308,7 @@ def _handle_play(parameters: dict, player) -> str:
 
     if video_url:
         print(f"[YouTube] ▶️ Opening: {video_url}")
-        _open_url(video_url)
+        _open_url(video_url, player=player)
         return f"Playing: {query}"
 
     print(f"[YouTube] ⚠️ Scrape failed, opening filtered search page")
@@ -305,7 +317,7 @@ def _handle_play(parameters: dict, player) -> str:
         f"?search_query={quote_plus(query)}"
         f"&sp={_YT_VIDEO_FILTER}"
     )
-    _open_url(fallback_url)
+    _open_url(fallback_url, player=player)
     return f"Opened YouTube search for: {query} (manual selection required)"
 
 

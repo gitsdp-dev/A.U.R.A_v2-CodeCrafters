@@ -6,8 +6,8 @@ import re
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, QRect, Qt, QTimer, QUrl
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl
+from PyQt6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPolygon, QRegion, QShortcut
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkInformation, QNetworkRequest
 from PyQt6.QtWidgets import (
     QFrame,
@@ -147,7 +147,7 @@ class _EarthHeader(QWidget):
 
     def mousePressEvent(self, event):
         try:
-            if event.button() == Qt.MouseButton.LeftButton and not self._owner._maximized:
+            if event.button() == Qt.MouseButton.LeftButton and not self._owner._fullscreen:
                 top_left = self._owner.mapToGlobal(QPoint(0, 0))
                 self._drag_offset = event.globalPosition().toPoint() - top_left
                 self._press_position = event.position().toPoint()
@@ -190,7 +190,7 @@ class _EarthHeader(QWidget):
         try:
             if event.button() == Qt.MouseButton.LeftButton:
                 if self._owner._maximized:
-                    self._owner.minimize()
+                    self._owner.toggle_fullscreen()
                 else:
                     self._owner.maximize()
                 event.accept()
@@ -208,15 +208,17 @@ class EarthWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("EarthWidget")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(
-            "QWidget#EarthWidget { background: #000000; "
-            "border: 1px solid #8a4f22; border-radius: 6px; }"
-        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet("QWidget#EarthWidget { background: transparent; border: none; }")
+        self._last_accent = ""
+        self._last_mask_key = None
+        self._hud_cut = 11.0
+        self._hud_header_h = 28.0
         self.on_close = None
         self.user_moved = False
-        self._maximized = False
-        self._fullscreen_restore: tuple[bool, QRect] | None = None
+        self._maximized = False       # True when expanded (84%x82% centered) or fullscreen
+        self._fullscreen = False      # True only when covering parent.rect()
+        self._fullscreen_restore: tuple[bool, bool, QRect] | None = None
         self._started = False
         self._loaded_once = False
         self._verifying_response = False
@@ -316,40 +318,96 @@ class EarthWidget(QWidget):
             except Exception:
                 _LOGGER.exception("Could not configure QtWebEngine setting %s", name)
 
+    def _theme_colors(self) -> tuple[str, str, str, str]:
+        """Return live (pri, border, border_a, text_dim) from ui.C if available."""
+        try:
+            from ui import C
+            return C.PRI, C.BORDER, C.BORDER_A, C.TEXT_DIM
+        except Exception:
+            return "#ff9224", "#5a341a", "#8a4f22", "#b8936c"
+
+    def _style_header_btn(self, btn: QPushButton, text: str, tip: str, *, is_close: bool = False) -> None:
+        pri, border, _border_a, text_dim = self._theme_colors()
+        btn.setText(text)
+        btn.setFixedSize(16, 16)
+        btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tip)
+        if is_close:
+            try:
+                from ui import _style_angular_close_btn
+                _style_angular_close_btn(btn, tip)
+                btn.setFixedSize(16, 16)
+                return
+            except Exception:
+                pass
+            hover_css = "color: #ff3355; border-color: #ff3355; background: rgba(255, 51, 85, 28);"
+        else:
+            hover_css = f"color: {pri}; border-color: {pri}; background: rgba(255, 146, 36, 32);"
+        btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {text_dim};
+                border: 1px solid {border}; border-radius: 0px; padding: 0px;
+            }}
+            QPushButton:hover {{ {hover_css} }}
+        """)
+
+    def _apply_header_theme(self) -> None:
+        pri, _border, _border_a, _text_dim = self._theme_colors()
+        self._last_accent = pri
+        if hasattr(self, "_marker_lbl"):
+            self._marker_lbl.setStyleSheet(f"color: {pri}; background: transparent; border: none;")
+        if hasattr(self, "_title_lbl"):
+            self._title_lbl.setStyleSheet(
+                f"color: {pri}; background: transparent; border: none; "
+                "font: bold 7pt 'Consolas'; letter-spacing: 0.8px;"
+            )
+        if hasattr(self, "_minimize_button"):
+            self._style_header_btn(
+                self._minimize_button, "－", "Restore compact God's Eye panel", is_close=False
+            )
+        if hasattr(self, "_fullscreen_button"):
+            glyph = "❐" if self._fullscreen else "▢"
+            tip = "Exit fullscreen" if self._fullscreen else "Maximise / restore"
+            self._style_header_btn(
+                self._fullscreen_button, glyph, tip, is_close=False
+            )
+        if hasattr(self, "_close_button"):
+            self._style_header_btn(
+                self._close_button, "✕", "Close God's Eye", is_close=True
+            )
+
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(1, 1, 1, 1)
-        layout.setSpacing(0)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(8, 2, 8, 8)
+        self._layout.setSpacing(2)
 
         header = _EarthHeader(self)
-        header.setFixedHeight(30)
-        header.setStyleSheet("background: #090d12; border-bottom: 1px solid #5a341a;")
+        header.setFixedHeight(26)
+        header.setStyleSheet("background: transparent; border: none;")
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(9, 0, 6, 0)
-        header_layout.setSpacing(7)
-        marker = QLabel("◈")
-        marker.setStyleSheet("color: #ff9224; background: transparent; border: none;")
-        header_layout.addWidget(marker)
-        title = QLabel("GOD'S EYE · OSIRIS")
-        title.setStyleSheet(
-            "color: #ffdcb0; background: transparent; border: none; "
-            "font: bold 8pt 'Courier New'; letter-spacing: 1px;"
-        )
-        header_layout.addWidget(title)
+        header_layout.setContentsMargins(8, 0, 2, 0)
+        header_layout.setSpacing(5)
+        self._marker_lbl = QLabel("◈")
+        self._marker_lbl.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        header_layout.addWidget(self._marker_lbl)
+        self._title_lbl = QLabel("GOD'S EYE // OSIRIS")
+        header_layout.addWidget(self._title_lbl)
         header_layout.addStretch(1)
 
         self._minimize_button = QPushButton("－")
-        self._minimize_button.setToolTip("Restore compact God's Eye panel")
-        self._minimize_button.setFixedSize(22, 22)
         self._minimize_button.clicked.connect(self.minimize)
+        self._minimize_button.hide()
         header_layout.addWidget(self._minimize_button)
-        close_button = QPushButton("✕")
-        close_button.setToolTip("Close God's Eye")
-        close_button.setFixedSize(22, 22)
-        close_button.clicked.connect(self._close_clicked)
-        header_layout.addWidget(close_button)
-        layout.addWidget(header)
-        layout.addWidget(self._view, 1)
+        self._fullscreen_button = QPushButton("▢")
+        self._fullscreen_button.clicked.connect(self.toggle_fullscreen)
+        header_layout.addWidget(self._fullscreen_button)
+        self._close_button = QPushButton("✕")
+        self._close_button.clicked.connect(self._close_clicked)
+        header_layout.addWidget(self._close_button)
+        self._apply_header_theme()
+        self._layout.addWidget(header)
+        self._layout.addWidget(self._view, 1)
 
         self._overlay = QFrame(self)
         self._overlay.setObjectName("GodseyeOverlay")
@@ -769,16 +827,28 @@ class EarthWidget(QWidget):
         try:
             if request.toggleOn():
                 if self._fullscreen_restore is None:
-                    self._fullscreen_restore = (self._maximized, QRect(self.geometry()))
-                self.maximize()
+                    self._fullscreen_restore = (
+                        self._maximized,
+                        self._fullscreen,
+                        QRect(self.geometry()),
+                    )
+                self._enter_fullscreen()
             elif self._fullscreen_restore is not None:
-                was_maximized, geometry = self._fullscreen_restore
+                was_maximized, was_fullscreen, geometry = self._fullscreen_restore
                 self._fullscreen_restore = None
-                if was_maximized:
-                    self.maximize()
+                if was_fullscreen:
+                    self._enter_fullscreen()
+                elif was_maximized:
+                    self._enter_expanded()
                 else:
                     self._maximized = False
+                    self._fullscreen = False
                     self._minimize_button.hide()
+                    self._fullscreen_button.setText("▢")
+                    self._fullscreen_button.setToolTip("Maximise / restore")
+                    if hasattr(self, "_layout"):
+                        self._layout.setContentsMargins(8, 2, 8, 8)
+                    self._last_mask_key = None
                     self.setGeometry(geometry)
                     self._sync_view_geometry()
             request.accept()
@@ -798,18 +868,91 @@ class EarthWidget(QWidget):
         except Exception:
             _LOGGER.exception("Could not close the God's Eye panel")
 
+    def _sync_frame_mask(self, *, update_margins: bool = True) -> None:
+        key = (bool(self._fullscreen), self.width(), self.height())
+        if key == getattr(self, "_last_mask_key", None):
+            return
+        self._last_mask_key = key
+        if self._fullscreen:
+            if update_margins and hasattr(self, "_layout"):
+                target_m = (2, 2, 2, 2)
+                cm = self._layout.contentsMargins()
+                if (cm.left(), cm.top(), cm.right(), cm.bottom()) != target_m:
+                    self._layout.setContentsMargins(*target_m)
+            self.clearMask()
+            return
+        if update_margins and hasattr(self, "_layout"):
+            target_m = (8, 2, 8, 8)
+            cm = self._layout.contentsMargins()
+            if (cm.left(), cm.top(), cm.right(), cm.bottom()) != target_m:
+                self._layout.setContentsMargins(*target_m)
+        try:
+            from ui import _hud_frame_region
+            self.setMask(_hud_frame_region(self.rect(), cut=self._hud_cut))
+        except Exception:
+            w, h = self.width(), self.height()
+            if w > 0 and h > 0:
+                c = max(4.0, min(self._hud_cut, min(w, h) * 0.25))
+                cs = c * 0.45
+                poly = QPolygon([
+                    QPoint(int(c), 0),
+                    QPoint(int(w - cs), 0),
+                    QPoint(w, int(cs)),
+                    QPoint(w, int(h - c)),
+                    QPoint(int(w - c), h),
+                    QPoint(int(cs), h),
+                    QPoint(0, int(h - cs)),
+                    QPoint(0, int(c)),
+                ])
+                self.setMask(QRegion(poly))
+
+    def paintEvent(self, _event) -> None:
+        pri, _border, border_a, _text_dim = self._theme_colors()
+        if pri != getattr(self, "_last_accent", ""):
+            self._apply_header_theme()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._fullscreen:
+            r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+            p.fillRect(self.rect(), QColor(4, 3, 2, 250))
+            p.setPen(QPen(QColor(pri), 1.0))
+            p.drawRect(r)
+            hy = r.top() + self._hud_header_h
+            p.setPen(QPen(QColor(border_a), 1.0))
+            p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
+        else:
+            rect = QRectF(self.rect())
+            try:
+                from ui import _paint_hud_frame
+                _paint_hud_frame(
+                    p,
+                    rect,
+                    cut=self._hud_cut,
+                    accent_hex=pri,
+                    header_h=self._hud_header_h,
+                    ticks=True,
+                    fan_side="left",
+                )
+            except Exception:
+                r = rect.adjusted(0.75, 0.75, -0.75, -0.75)
+                p.fillRect(r, QColor(4, 3, 2, 246))
+                p.setPen(QPen(QColor(pri), 1.2))
+                p.drawRect(r)
+        p.end()
+
     def _sync_view_geometry(self) -> None:
         try:
+            self._sync_frame_mask()
             if hasattr(self, "_overlay"):
                 self._overlay.setGeometry(self._view.geometry())
                 if self._overlay.isVisible():
                     self._overlay.raise_()
             if hasattr(self, "_resize_grip"):
                 self._resize_grip.move(
-                    max(0, self.width() - self._resize_grip.width() - 3),
-                    max(0, self.height() - self._resize_grip.height() - 3),
+                    max(0, self.width() - self._resize_grip.width() - 5),
+                    max(0, self.height() - self._resize_grip.height() - 5),
                 )
-                self._resize_grip.setVisible(not self._maximized)
+                self._resize_grip.setVisible(not self._fullscreen)
         except Exception:
             _LOGGER.exception("Could not synchronize God's Eye panel geometry")
 
@@ -852,18 +995,75 @@ class EarthWidget(QWidget):
             _LOGGER.exception("Could not close the God's Eye panel cleanly")
             event.accept()
 
+    def _expanded_rect(self) -> QRect:
+        """Compute Neural Map-style centered floating geometry (84% x 82%)."""
+        parent = self.parentWidget()
+        area = parent.rect() if parent is not None else QRect(0, 0, 1280, 800)
+        w = min(area.width(), max(self._MIN_SIZE[0], int(area.width() * 0.84)))
+        h = min(area.height(), max(self._MIN_SIZE[1], int(area.height() * 0.82)))
+        return QRect(
+            area.left() + (area.width() - w) // 2,
+            area.top() + (area.height() - h) // 2,
+            w,
+            h,
+        )
+
+    def _enter_expanded(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        self._maximized = True
+        self._fullscreen = False
+        self._minimize_button.show()
+        self._fullscreen_button.setText("▢")
+        self._fullscreen_button.setToolTip("Maximise / restore")
+        if hasattr(self, "_layout"):
+            self._layout.setContentsMargins(8, 2, 8, 8)
+        self._last_mask_key = None
+        self.setGeometry(self._expanded_rect())
+        self.raise_()
+        self._sync_view_geometry()
+        self.update()
+
+    def _enter_fullscreen(self) -> None:
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        self._maximized = True
+        self._fullscreen = True
+        self._minimize_button.show()
+        self._fullscreen_button.setText("❐")
+        self._fullscreen_button.setToolTip("Exit fullscreen")
+        # Update margins & clear mask BEFORE resizing QWebEngineView so
+        # we never mutate layout margins mid-resizeEvent.
+        if hasattr(self, "_layout"):
+            self._layout.setContentsMargins(2, 2, 2, 2)
+        self.clearMask()
+        self._last_mask_key = (True, parent.width(), parent.height())
+        self.setGeometry(parent.rect())
+        self.raise_()
+        self._sync_view_geometry()
+        self.update()
+
     def maximize(self) -> None:
+        """Expand to a centered Neural Map-style floating window (84% x 82%)."""
         try:
             parent = self.parentWidget()
-            if parent is None or self._maximized:
+            if parent is None or (self._maximized and not self._fullscreen):
                 return
-            self._maximized = True
-            self._minimize_button.show()
-            self.setGeometry(parent.rect())
-            self.raise_()
-            self._sync_view_geometry()
+            self._enter_expanded()
         except Exception:
-            _LOGGER.exception("Could not maximize the God's Eye panel")
+            _LOGGER.exception("Could not expand the God's Eye panel")
+
+    def toggle_fullscreen(self) -> None:
+        """Toggle between fullscreen and expanded (or compact -> fullscreen)."""
+        try:
+            if self._fullscreen:
+                self._enter_expanded()
+            else:
+                self._enter_fullscreen()
+        except Exception:
+            _LOGGER.exception("Could not toggle God's Eye fullscreen")
 
     def minimize(self) -> None:
         try:
@@ -871,11 +1071,18 @@ class EarthWidget(QWidget):
             if parent is None or not self._maximized:
                 return
             self._maximized = False
+            self._fullscreen = False
             self._minimize_button.hide()
+            self._fullscreen_button.setText("▢")
+            self._fullscreen_button.setToolTip("Maximise / restore")
+            if hasattr(self, "_layout"):
+                self._layout.setContentsMargins(8, 2, 8, 8)
+            self._last_mask_key = None
             self.resize(*self._MIN_SIZE)
             self._position_compact()
             self.raise_()
             self._sync_view_geometry()
+            self.update()
         except Exception:
             _LOGGER.exception("Could not restore the compact God's Eye panel")
 
@@ -911,8 +1118,10 @@ class EarthWidget(QWidget):
             parent = self.parentWidget()
             if parent is None:
                 return
-            if self._maximized:
+            if self._fullscreen:
                 self.setGeometry(parent.rect())
+            elif self._maximized:
+                self.setGeometry(self._expanded_rect())
             elif self.isVisible():
                 self.move_clamped(self.pos())
             self._sync_view_geometry()

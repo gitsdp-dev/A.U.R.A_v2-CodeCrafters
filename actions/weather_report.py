@@ -1,6 +1,8 @@
 import webbrowser
 from urllib.parse import quote_plus
 
+from core.web_browser import open_url_prefer_in_app
+
 
 def weather_action(
     parameters: dict,
@@ -22,8 +24,13 @@ def weather_action(
     url           = f"https://www.google.com/search?q={quote_plus(search_query)}"
 
     try:
-        opened = webbrowser.open(url)
-        if not opened:
+        mode = open_url_prefer_in_app(
+            url,
+            fallback_url=url,
+            player=player,
+            system_fallback=lambda u: bool(webbrowser.open(u)),
+        )
+        if mode == "failed":
             raise RuntimeError("webbrowser.open returned False")
     except Exception as e:
         msg = f"Sir, I couldn't open the browser for the weather report: {e}"

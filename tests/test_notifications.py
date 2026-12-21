@@ -230,3 +230,134 @@ def test_notification_config_defaults_and_clamps(monkeypatch):
     assert settings["toast_timeout_seconds"] == 5.0
     assert settings["max_visible_toasts"] == 1
     assert settings["blocked_apps"] == ["Messenger"]
+
+
+def test_notification_toasts_and_panel_sit_at_bottom_beside_system_stats(tmp_path):
+    from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
+    from ui import MainWindow, NotificationListPanel, NotificationToastManager, StatsBox
+
+    _app = QApplication.instance() or QApplication([])
+    central = QWidget()
+    central.resize(1280, 720)
+
+    left_panel = QWidget(central)
+    lay = QVBoxLayout(left_panel)
+    lay.setContentsMargins(0, 0, 0, 0)
+    stats_box = StatsBox(left_panel)
+    lay.addWidget(stats_box)
+    left_panel.setGeometry(10, central.height() - stats_box.height() - 10,
+                           stats_box.width(), stats_box.height())
+
+    store = NotificationStore(tmp_path / "notifications.json", max_entries=50)
+    center = NotificationCenter(
+        config={
+            "notifications_enabled": True,
+            "max_stored_notifications": 50,
+            "blocked_apps": [],
+            "app_priority_overrides": {},
+        },
+        store=store,
+        listener=SimpleNamespace(on_notification=lambda _cb: None, stop=lambda: None),
+    )
+
+    first = _notification("First", "First body")
+    second = _notification("Second", "Second body")
+    third = _notification("Third", "Third body")
+    store.add(first)
+    store.add(second)
+
+    panel = NotificationListPanel(
+        center,
+        lambda _enabled: None,
+        lambda _n: None,
+        parent=central,
+    )
+    panel.hide()
+
+    fake_win = SimpleNamespace(
+        centralWidget=lambda: central,
+        _notification_panel=panel,
+        _notification_center=center,
+        _stats_box=stats_box,
+        _left_panel=left_panel,
+        _title_bar=SimpleNamespace(height=lambda: 38),
+        _header_w=SimpleNamespace(height=lambda: 54),
+        isVisible=lambda: True,
+        isMinimized=lambda: False,
+        _face_mode="",
+        on_notification_read=None,
+        write_log=lambda _msg: None,
+    )
+    fake_win._position_notification_panel = lambda: MainWindow._position_notification_panel(fake_win)
+
+    manager = NotificationToastManager(
+        central,
+        stats_box,
+        timeout_seconds=3.0,
+        max_visible=4,
+        left_panel=left_panel,
+        on_show_list=lambda: MainWindow.show_notifications_panel(fake_win, read_aloud=False),
+    )
+    fake_win._notification_toasts = manager
+
+    # Single notification: only 1 toast shown, no "Show the List" box.
+    manager.enqueue(first)
+    assert len(manager._visible) == 1
+    assert manager._list_box.isHidden()
+
+    toast_first = manager._visible[first.id]
+    stats_right = left_panel.x() + stats_box.width()
+    stats_bottom = left_panel.y() + stats_box.height()
+
+    assert toast_first.x() == stats_right + 10
+    assert toast_first.y() + toast_first.height() == stats_bottom
+
+    # Second simultaneous notification: still shows only 1 toast, plus "Show the List" box.
+    manager.enqueue(second)
+    assert len(manager._visible) == 1
+    assert first.id in manager._visible
+    assert len(manager._queue) == 1
+    assert not manager._list_box.isHidden()
+    assert manager._list_box.button.text() == "Show the List"
+    assert manager._list_box.count_label.text() == "2"
+    assert manager._list_box.x() == stats_right + 10
+    assert manager._list_box.y() + manager._list_box.height() < toast_first.y()
+
+    # Maximizing the single active notification stays beside System Stats.
+    manager.maximize(first)
+    card = manager._details[first.id]
+    assert card.x() == stats_right + 10
+    assert card.y() + card.height() == stats_bottom
+
+    # Clicking "Show the List" clears the toast/prompt and opens the list beside System Stats.
+    central.show()
+    manager._list_box.button.click()
+    assert not manager._visible
+    assert not manager._queue
+    assert manager._list_box.isHidden()
+    assert panel.isVisible()
+    assert panel.x() == stats_right + 10
+    assert panel.y() + panel.height() == stats_bottom
+    assert set(panel._rows) == {first.id, second.id}
+
+    # New notification arriving while viewing the list is added in real time.
+    store.add(third)
+    MainWindow._on_notification(fake_win, third)
+    assert third.id in panel._rows
+    assert not manager._visible
+
+    # When System Stats is hidden, the panel and toasts fall back to the bottom-left slot.
+    panel.hide()
+    stats_box.hide()
+    manager.enqueue(third)
+    MainWindow._position_notification_panel(fake_win)
+    t3 = manager._visible[third.id]
+    t3_anim = getattr(t3, "_position_animation", None)
+    t3_target = t3_anim.endValue() if t3_anim is not None else t3.pos()
+    assert t3_target.x() == 10
+    assert panel.x() == 10
+    assert panel.y() + panel.height() == central.height() - 10
+
+    manager.clear()
+    center.stop()
+    central.close()

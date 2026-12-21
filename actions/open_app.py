@@ -5,6 +5,8 @@ import shutil
 import webbrowser
 from urllib.parse import urlsplit
 
+from core.web_browser import open_url_prefer_in_app
+
 try:
     import psutil
     _PSUTIL = True
@@ -78,6 +80,89 @@ def _normalize(raw: str) -> str:
             return os_map.get(_SYSTEM, raw)
 
     return raw  
+
+
+_WEB_SITE_URLS: dict[str, str] = {
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "google mail": "https://mail.google.com",
+    "google drive": "https://drive.google.com",
+    "drive": "https://drive.google.com",
+    "google maps": "https://www.google.com/maps",
+    "maps": "https://www.google.com/maps",
+    "google docs": "https://docs.google.com",
+    "google sheets": "https://sheets.google.com",
+    "google slides": "https://slides.google.com",
+    "google translate": "https://translate.google.com",
+    "translate": "https://translate.google.com",
+    "google news": "https://news.google.com",
+    "google photos": "https://photos.google.com",
+    "google calendar": "https://calendar.google.com",
+    "calendar": "https://calendar.google.com",
+    "google meet": "https://meet.google.com",
+    "google colab": "https://colab.research.google.com",
+    "colab": "https://colab.research.google.com",
+    "gemini": "https://gemini.google.com",
+    "ai studio": "https://aistudio.google.com",
+    "youtube": "https://www.youtube.com",
+    "you tube": "https://www.youtube.com",
+    "youtube music": "https://music.youtube.com",
+    "soundcloud": "https://soundcloud.com",
+    "prime video": "https://www.primevideo.com",
+    "hotstar": "https://www.hotstar.com",
+    "twitch": "https://www.twitch.tv",
+    "chatgpt": "https://chatgpt.com",
+    "chat gpt": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "perplexity": "https://www.perplexity.ai",
+    "hugging face": "https://huggingface.co",
+    "huggingface": "https://huggingface.co",
+    "github": "https://github.com",
+    "gitlab": "https://gitlab.com",
+    "stack overflow": "https://stackoverflow.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "hacker news": "https://news.ycombinator.com",
+    "w3schools": "https://www.w3schools.com",
+    "w3 schools": "https://www.w3schools.com",
+    "mdn": "https://developer.mozilla.org",
+    "codepen": "https://codepen.io",
+    "kaggle": "https://www.kaggle.com",
+    "npm": "https://www.npmjs.com",
+    "pypi": "https://pypi.org",
+    "geeksforgeeks": "https://www.geeksforgeeks.org",
+    "geeks for geeks": "https://www.geeksforgeeks.org",
+    "canva": "https://www.canva.com",
+    "medium": "https://medium.com",
+    "quora": "https://www.quora.com",
+    "facebook": "https://www.facebook.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "linkedin": "https://www.linkedin.com",
+    "reddit": "https://www.reddit.com",
+    "pinterest": "https://www.pinterest.com",
+    "threads": "https://www.threads.net",
+    "whatsapp web": "https://web.whatsapp.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "bing": "https://www.bing.com",
+    "duckduckgo": "https://duckduckgo.com",
+    "duck duck go": "https://duckduckgo.com",
+    "amazon": "https://www.amazon.com",
+    "flipkart": "https://www.flipkart.com",
+    "ebay": "https://www.ebay.com",
+}
+
+
+def _known_website_url(value: str) -> str | None:
+    key = " ".join((value or "").lower().split()).strip(".,!?")
+    if key.startswith("the "):
+        key = key[4:].strip()
+    for suffix in (" website", " web site", " web app", " webpage", " web page", " site", " page"):
+        if key.endswith(suffix):
+            key = key[:-len(suffix)].strip()
+            break
+    if key in _APP_ALIASES:
+        return None
+    return _WEB_SITE_URLS.get(key)
 
 
 def _website_url(value: str) -> str | None:
@@ -275,10 +360,23 @@ def open_app(
     if not app_name:
         return "No application name provided."
 
-    website_url = _website_url(app_name)
+    website_url = _website_url(app_name) or _known_website_url(app_name)
     if website_url:
+        if player:
+            try:
+                player.write_log(f"[open_app] {website_url}")
+            except Exception:
+                pass
         try:
-            if webbrowser.open(website_url, new=2):
+            mode = open_url_prefer_in_app(
+                website_url,
+                fallback_url=website_url,
+                player=player,
+                system_fallback=lambda u: bool(webbrowser.open(u, new=2)),
+            )
+            if mode == "in_app":
+                return f"Opened website {website_url} in AURA browser."
+            if mode == "system":
                 return f"Opened website {website_url}."
             return f"Could not open website {website_url} in the default browser."
         except Exception as e:
@@ -312,7 +410,7 @@ def open_app(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "open_app",
-    "description": "Opens any application on the computer. Use this whenever the user asks to open, launch, or start any app, website, or program. Always call this tool — never just say you opened it.",
+    "description": "Opens any application or website. Desktop apps launch natively; websites and web-based services open in AURA's built-in browser first (falling back silently to the system default browser if unavailable). Always call this tool — never just say you opened it.",
     "parameters": {
         "type": "OBJECT",
         "properties": {

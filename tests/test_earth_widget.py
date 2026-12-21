@@ -116,6 +116,61 @@ def test_compact_panel_aligns_to_room_watch_without_clipping():
     parent.close()
 
 
+def test_earth_widget_hud_frame_mask_and_maximize(monkeypatch):
+    main, widget, _stream_calls, _browser_calls, _load_site_calls = _make_loaded_earth_widget(monkeypatch)
+    try:
+        main.resize(1280, 800)
+        _APP.processEvents()
+
+        # Compact mode applies chamfered mask and paints the HUD frame cleanly.
+        assert not widget._maximized
+        assert not widget._fullscreen
+        assert not widget.mask().isEmpty()
+        assert not widget.grab().isNull()
+        assert widget._layout.contentsMargins().left() == 8
+
+        # maximize() uses Neural Map-style centered floating mode (84% x 82%), NOT fullscreen.
+        widget.maximize()
+        _APP.processEvents()
+        assert widget._maximized
+        assert not widget._fullscreen
+        assert widget.width() == int(main.width() * 0.84)
+        assert widget.height() == int(main.height() * 0.82)
+        assert not widget.mask().isEmpty()
+        assert widget._layout.contentsMargins().left() == 8
+        assert widget._fullscreen_button.text() == "▢"
+
+        # Explicit fullscreen toggle covers parent.rect() and clears the mask.
+        widget.toggle_fullscreen()
+        _APP.processEvents()
+        assert widget._maximized
+        assert widget._fullscreen
+        assert widget.geometry() == main.rect()
+        assert widget.mask().isEmpty()
+        assert widget._layout.contentsMargins().left() == 2
+        assert widget._fullscreen_button.text() == "❐"
+
+        # Second toggle returns to centered 84% x 82% floating mode.
+        widget.toggle_fullscreen()
+        _APP.processEvents()
+        assert widget._maximized
+        assert not widget._fullscreen
+        assert widget.width() == int(main.width() * 0.84)
+        assert not widget.mask().isEmpty()
+        assert widget._layout.contentsMargins().left() == 8
+
+        # minimize() restores compact mode with chamfered frame mask.
+        widget.minimize()
+        _APP.processEvents()
+        assert not widget._maximized
+        assert not widget._fullscreen
+        assert (widget.width(), widget.height()) == EarthWidget._MIN_SIZE
+        assert not widget.mask().isEmpty()
+        assert widget._layout.contentsMargins().left() == 8
+    finally:
+        _cleanup_widget(main, widget)
+
+
 def _cleanup_widget(main: QMainWindow, widget: EarthWidget) -> None:
     widget._retry_timer.stop()
     for popup in list(widget._page._pending_popups):

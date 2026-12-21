@@ -11,14 +11,22 @@ import threading
 import webbrowser
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote_plus
 
-from playwright.async_api import (
-    async_playwright,
-    BrowserContext,
-    Page,
-    Playwright,
-    TimeoutError as PlaywrightTimeout,
-)
+from core.web_browser import open_url_prefer_in_app, search_prefer_in_app
+
+try:
+    from playwright.async_api import (
+        async_playwright,
+        BrowserContext,
+        Page,
+        Playwright,
+        TimeoutError as PlaywrightTimeout,
+    )
+except ImportError:
+    async_playwright = None
+    BrowserContext = Page = Playwright = object
+    PlaywrightTimeout = TimeoutError
 _OS = platform.system()   # "Windows" | "Darwin" | "Linux"
 
 def _normalize_url(url: str) -> str:
@@ -923,6 +931,9 @@ class _SessionRegistry:
 
 _registry = _SessionRegistry()
 
+_IN_APP_ALIASES = frozenset({"aura", "in-app", "inapp", "built-in", "builtin", "internal"})
+
+
 def browser_control(
     parameters:    dict = None,
     response=None,
@@ -932,6 +943,7 @@ def browser_control(
     params  = parameters or {}
     action  = params.get("action", "").lower().strip()
     browser = params.get("browser", "").lower().strip() or None
+    prefer_in_app = browser is None or browser in _IN_APP_ALIASES
     result  = "Unknown action."
 
     if action == "switch":
@@ -947,23 +959,35 @@ def browser_control(
 
     if action == "close_all":
         result = _registry.close_all()
+        if player and callable(getattr(player, "close_browser", None)):
+            try:
+                player.close_browser()
+            except Exception:
+                pass
         _log(player, result)
         return result
 
     if action == "close":
-        target = browser or _registry._active_browser
-        result = _registry.close_one(target) if target else "No browser specified."
+        target = None if prefer_in_app else browser
+        active_target = target or _registry._active_browser
+        if active_target:
+            result = _registry.close_one(active_target)
+        elif prefer_in_app and player and callable(getattr(player, "close_browser", None)):
+            player.close_browser()
+            result = "AURA browser closed."
+        else:
+            result = "No browser specified."
         _log(player, result)
         return result
 
-    # ── Navigation is ALWAYS native ──────────────────────────────────────────
-    # go_to / search / new_tab open the site in the user's own browser —
-    # their own profile, logged-in accounts and start page; exactly as if the
-    # user had opened it themselves. A controlled window with about:blank never
-    # opens here. The only exception: if an automation flow is already running,
-    # navigation continues in that window (so multi-step tasks aren't split).
+    # ── Navigation prefers AURA's built-in browser first ─────────────────────
+    # go_to / search / new_tab open inside AURA's built-in browser when
+    # available, and fall back silently to the user's system default browser
+    # if embedded browser libraries are missing (or when an external browser is
+    # explicitly requested). If an interactive Playwright automation flow is
+    # already running, navigation continues in that session.
     if action in ("go_to", "search", "new_tab"):
-        if _registry.has(browser):
+        if not (browser in _IN_APP_ALIASES) and _registry.has(browser):
             sess = _registry.get(browser)
             try:
                 if action == "search":
@@ -981,15 +1005,52 @@ def browser_control(
             return result
 
         if action == "search":
-            base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
-                                          _SEARCH_ENGINES["google"])
-            nav_url = base + params.get("query", "").replace(" ", "+")
+            query   = params.get("query", "").strip()
+            engine  = params.get("engine", "google").lower().strip() or "google"
+            base    = _SEARCH_ENGINES.get(engine, _SEARCH_ENGINES["google"])
+            nav_url = base + quote_plus(query)
         else:
+            query   = ""
+            engine  = "google"
             nav_url = params.get("url", "").strip()
 
-        result = _open_native(nav_url, browser)
-        if result.startswith("Opened") and nav_url:
-            _registry.note_native_url(_normalize_url(nav_url))
+        if prefer_in_app:
+            sys_url = _normalize_url(nav_url) if nav_url else "https://www.google.com"
+            if action == "search" and query:
+                mode = search_prefer_in_app(
+                    query,
+                    engine=engine,
+                    player=player,
+                    system_fallback=lambda u: _open_native(u, None).startswith("Opened"),
+                )
+            else:
+                mode = open_url_prefer_in_app(
+                    nav_url or "https://www.google.com",
+                    fallback_url=sys_url,
+                    player=player,
+                    system_fallback=lambda u: _open_native(u, None).startswith("Opened"),
+                )
+            if mode == "in_app":
+                _registry.note_native_url(sys_url)
+                result = (
+                    f"Searching in AURA browser: {query}"
+                    if action == "search" and query
+                    else f"Opened in AURA browser: {sys_url}"
+                )
+            elif mode == "system":
+                _registry.note_native_url(sys_url)
+                result = f"Opened in your default browser: {sys_url}"
+            else:
+                result = f"Could not open a browser for: {sys_url}"
+        else:
+            result = _open_native(nav_url, browser)
+            if result.startswith("Opened") and nav_url:
+                _registry.note_native_url(_normalize_url(nav_url))
+        _log(player, result)
+        return result
+
+    if async_playwright is None:
+        result = "Playwright is not installed — interactive page control is unavailable."
         _log(player, result)
         return result
 
@@ -1063,7 +1124,7 @@ def _log(player, text: str):
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "browser_control",
-    "description": "Controls any web browser. Use for: opening websites, searching the web, clicking elements, filling forms, scrolling, screenshots, navigation, any web-based task. Simple open/search requests launch the user's own browser normally (their real profile and logged-in accounts); interactive actions (click, type, fill_form...) attach an automation browser. Always pass the 'browser' parameter when the user specifies a browser (e.g. 'open in Edge', 'use Firefox', 'open Chrome'). Multiple browsers can run simultaneously.",
+    "description": "Controls any web browser. Use for: opening websites, searching the web, clicking elements, filling forms, scrolling, screenshots, navigation, or any web-based task. Simple open/search requests open in AURA's built-in browser by default (falling back silently to the system default browser if unavailable); interactive actions (click, type, fill_form...) attach an automation browser. Only pass the 'browser' parameter when the user explicitly names an external browser (e.g. 'open in Edge', 'use Firefox', 'open Chrome').",
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -1073,7 +1134,7 @@ TOOL = {
             },
             "browser": {
                 "type": "STRING",
-                "description": "Target browser: chrome | edge | firefox | opera | operagx | brave | vivaldi | safari. Omit to use the currently active browser."
+                "description": "Optional external browser: chrome | edge | firefox | opera | operagx | brave | vivaldi | safari. Omit for normal web searches and opening websites so AURA's built-in browser is used first."
             },
             "url": {
                 "type": "STRING",

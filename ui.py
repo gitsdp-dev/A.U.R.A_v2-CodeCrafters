@@ -69,6 +69,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QPolygon,
+    QPolygonF,
     QRadialGradient,
     QRegion,
     QShortcut,
@@ -457,6 +458,7 @@ class _FaceEngine:
         self._det = None
         self._rec = None
         self._lock = threading.Lock()
+        self.last_box: tuple[float, float, float, float] | None = None
 
     def load(self, say=None) -> bool:
         try:
@@ -508,9 +510,11 @@ class _FaceEngine:
             self._det.setInputSize((w, h))
             _ret, faces = self._det.detect(frame)
             if faces is None or len(faces) == 0:
+                self.last_box = None
                 return 0, None, 0
             good = [f for f in faces if float(f[14]) >= 0.8 and float(f[2]) >= 32.0]
             if not good:
+                self.last_box = None
                 return 0, None, 0
             best = max(good, key=lambda f: float(f[2]) * float(f[3]))
             aligned = self._rec.alignCrop(frame, best)
@@ -518,7 +522,14 @@ class _FaceEngine:
         feat = np.asarray(feat, dtype=np.float32).reshape(-1)
         nrm = float(np.linalg.norm(feat))
         if nrm <= 0.0:
+            self.last_box = None
             return 0, None, 0
+        self.last_box = (
+            float(best[0]) / w,
+            float(best[1]) / h,
+            float(best[2]) / w,
+            float(best[3]) / h,
+        )
         return len(good), feat / nrm, int(best[2] * 640 / w)
 
 
@@ -626,8 +637,7 @@ def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
                     w.setStyleSheet(s2)
             if w.objectName() == "EarthWidget":
                 w.setStyleSheet(
-                    f"QWidget#EarthWidget {{ background: {new['DARK']}; "
-                    f"border: 1px solid {new['PRI']}; border-radius: 0px; }}"
+                    "QWidget#EarthWidget { background: transparent; border: none; }"
                 )
             w.update()
         except Exception:
@@ -3798,6 +3808,7 @@ class _RoomWatchBox(QWidget):
         self.setFixedWidth(self._W)
         self.user_moved = False      # True once the user has dragged it somewhere
         self.on_close = None         # callable set by MainWindow
+        self.on_settings = None      # callable set by MainWindow
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(9, 7, 9, 9)
@@ -3806,7 +3817,7 @@ class _RoomWatchBox(QWidget):
         hdr_w = _DragHeader(self)
         hdr = QHBoxLayout(hdr_w)
         hdr.setContentsMargins(0, 0, 0, 2)
-        hdr.setSpacing(6)
+        hdr.setSpacing(4)
 
         dot = QLabel("◈")
         dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
@@ -3824,7 +3835,28 @@ class _RoomWatchBox(QWidget):
         live = QLabel("● LIVE")
         live.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
         live.setStyleSheet(f"color: {C.RED}; background: transparent; border: none;")
+        self._live_lbl = live
+        self._is_live_badge = True
         hdr.addWidget(live)
+
+        settings_btn = QPushButton("⚙")
+        settings_btn.setFixedSize(16, 16)
+        settings_btn.setFont(QFont("Segoe UI Symbol", 9))
+        settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        settings_btn.setToolTip("Room Watch camera & microphone settings")
+        settings_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent; color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px;
+            }}
+            QPushButton:hover {{
+                color: {C.PRI}; border-color: {C.PRI};
+                background: {C.PRI_GHO};
+            }}
+        """)
+        settings_btn.clicked.connect(self._settings_clicked)
+        self._settings_btn = settings_btn
+        hdr.addWidget(settings_btn)
 
         close_btn = QPushButton("✕")
         _style_angular_close_btn(close_btn, "Close room watch  [F8 to reopen]")
@@ -3858,6 +3890,29 @@ class _RoomWatchBox(QWidget):
         else:
             self.hide()
 
+    def _settings_clicked(self) -> None:
+        cb = self.on_settings
+        if callable(cb):
+            cb()
+
+    def set_status(self, text: str, is_live: bool = False) -> None:
+        """Update the preview status text and LIVE indicator badge."""
+        if is_live != self._is_live_badge:
+            self._is_live_badge = is_live
+            if is_live:
+                self._live_lbl.setText("● LIVE")
+                self._live_lbl.setStyleSheet(
+                    f"color: {C.RED}; background: transparent; border: none;"
+                )
+            else:
+                self._live_lbl.setText("● OFF")
+                self._live_lbl.setStyleSheet(
+                    f"color: {C.TEXT_DIM}; background: transparent; border: none;"
+                )
+        if text:
+            self._img.clear()
+            self._img.setText(text)
+
     def move_clamped(self, pt) -> None:
         p = self.parentWidget()
         if p is None:
@@ -3872,6 +3927,12 @@ class _RoomWatchBox(QWidget):
         px = QPixmap()
         if not px.loadFromData(img_bytes) or px.isNull():
             return False
+        if not self._is_live_badge:
+            self._is_live_badge = True
+            self._live_lbl.setText("● LIVE")
+            self._live_lbl.setStyleSheet(
+                f"color: {C.RED}; background: transparent; border: none;"
+            )
         scaled = px.scaledToWidth(
             self._IMG_W, Qt.TransformationMode.SmoothTransformation
         )
@@ -3883,8 +3944,303 @@ class _RoomWatchBox(QWidget):
         return changed
 
 
+class _FacePreviewBox(QWidget):
+    """Futuristic chamfered camera viewport with scan beam & face reticle."""
+
+    _DEFAULT_W = 560
+    _DEFAULT_H = 420
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(self._DEFAULT_W, self._DEFAULT_H)
+        self._pixmap: QPixmap | None = None
+        self._mode: str = "prep"
+        self._accent: str = C.PRI
+        self._status_tag: str = "INITIALISING"
+        self._phase: float = 0.0
+        self._face_box: tuple[float, float, float, float] | None = None
+        self._smooth_box: tuple[float, float, float, float] | None = None
+
+    def set_frame(self, img_bytes: bytes) -> None:
+        px = QPixmap()
+        if not px.loadFromData(img_bytes) or px.isNull():
+            return
+        self._pixmap = QPixmap.fromImage(px.toImage().mirrored(True, False))
+        self.update()
+
+    def clear_frame(self) -> None:
+        self._pixmap = None
+        self._face_box = None
+        self._smooth_box = None
+        self.update()
+
+    def set_visual_state(
+        self, mode: str, accent: str | None = None, tag: str | None = None
+    ) -> None:
+        self._mode = mode
+        if accent:
+            self._accent = accent
+        if tag is not None:
+            self._status_tag = tag
+        self.update()
+
+    def set_face_box(self, box: tuple[float, float, float, float] | None) -> None:
+        if not box:
+            self._face_box = None
+            self._smooth_box = None
+            self.update()
+            return
+        nx, ny, nw, nh = (float(v) for v in box)
+        # Mirror X horizontally so the reticle tracks the selfie-flipped feed.
+        mx = max(0.0, min(1.0 - nw, 1.0 - (nx + nw)))
+        self._face_box = (mx, max(0.0, ny), max(0.02, nw), max(0.02, nh))
+        if self._smooth_box is None:
+            self._smooth_box = self._face_box
+        self.update()
+
+    def tick(self, dt: float) -> None:
+        self._phase += dt
+        if self._face_box is not None:
+            if self._smooth_box is None:
+                self._smooth_box = self._face_box
+            else:
+                k = 0.30
+                self._smooth_box = tuple(
+                    a + (b - a) * k
+                    for a, b in zip(self._smooth_box, self._face_box)
+                )  # type: ignore[assignment]
+        self.update()
+
+    @staticmethod
+    def _chamfer_path(rect: QRectF, cut: float) -> QPainterPath:
+        c = max(6.0, min(float(cut), min(rect.width(), rect.height()) * 0.18))
+        path = QPainterPath()
+        path.moveTo(rect.left() + c, rect.top())
+        path.lineTo(rect.right() - c, rect.top())
+        path.lineTo(rect.right(), rect.top() + c)
+        path.lineTo(rect.right(), rect.bottom() - c)
+        path.lineTo(rect.right() - c, rect.bottom())
+        path.lineTo(rect.left() + c, rect.bottom())
+        path.lineTo(rect.left(), rect.bottom() - c)
+        path.lineTo(rect.left(), rect.top() + c)
+        path.closeSubpath()
+        return path
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        acc = self._accent or C.PRI
+        vp = r.adjusted(9.0, 9.0, -9.0, -9.0)
+        outer_path = self._chamfer_path(r, 18.0)
+        inner_path = self._chamfer_path(vp, 12.0)
+
+        # Outer dark chassis fill
+        p.fillPath(outer_path, QColor(4, 5, 7, 238))
+
+        # Clipped inner camera viewport
+        p.save()
+        p.setClipPath(inner_path)
+        p.fillRect(vp, QColor(3, 4, 6))
+
+        scale = 1.0
+        sx = sy = 0.0
+        pix_w = pix_h = 0.0
+        if self._pixmap is not None and not self._pixmap.isNull():
+            pix_w = float(self._pixmap.width())
+            pix_h = float(self._pixmap.height())
+            if pix_w > 0.0 and pix_h > 0.0:
+                scale = max(vp.width() / pix_w, vp.height() / pix_h)
+                sw = vp.width() / scale
+                sh = vp.height() / scale
+                sx = (pix_w - sw) / 2.0
+                sy = (pix_h - sh) / 2.0
+                p.drawPixmap(vp, self._pixmap, QRectF(sx, sy, sw, sh))
+        else:
+            # Standby optical radar while waiting for the first camera frame
+            cx, cy = vp.center().x(), vp.center().y()
+            for rad, alpha in ((110.0, 55), (72.0, 80), (36.0, 110)):
+                p.setPen(QPen(qcol(acc, alpha), 1.0, Qt.PenStyle.DashLine))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(cx, cy), rad, rad)
+            ang = (self._phase * 140.0) % 360.0
+            rad_a = math.radians(ang)
+            p.setPen(QPen(qcol(acc, 165), 1.6))
+            p.drawLine(
+                QPointF(cx, cy),
+                QPointF(cx + 110.0 * math.cos(rad_a), cy + 110.0 * math.sin(rad_a)),
+            )
+            p.setPen(qcol(C.TEXT_MED, 220))
+            p.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+            p.drawText(
+                vp.adjusted(0, 130, 0, 0),
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                "OPTICAL SENSOR // INITIALISING…",
+            )
+
+        # Subtle HUD scanline grid + soft corner vignette
+        p.setPen(QPen(QColor(0, 0, 0, 26), 1.0))
+        y_line = int(vp.top())
+        y_end = int(vp.bottom())
+        while y_line < y_end:
+            p.drawLine(int(vp.left()), y_line, int(vp.right()), y_line)
+            y_line += 4
+
+        vig = QRadialGradient(vp.center(), max(vp.width(), vp.height()) * 0.65)
+        vig.setColorAt(0.55, QColor(0, 0, 0, 0))
+        vig.setColorAt(1.0, QColor(0, 0, 0, 115))
+        p.fillRect(vp, vig)
+
+        # Sweeping laser scan beam while actively scanning / enrolling
+        if self._mode in ("prep", "lock", "enroll", "reenroll"):
+            scan_t = 0.5 - 0.5 * math.cos(self._phase * 1.85)
+            scan_y = vp.top() + 8.0 + scan_t * max(1.0, vp.height() - 16.0)
+            moving_down = math.sin(self._phase * 1.85) >= 0.0
+            trail_h = 34.0
+            trail_y0 = scan_y - trail_h if moving_down else scan_y + trail_h
+            beam = QLinearGradient(0.0, trail_y0, 0.0, scan_y)
+            beam.setColorAt(0.0, qcol(acc, 0))
+            beam.setColorAt(1.0, qcol(acc, 62))
+            beam_rect = QRectF(
+                vp.left(), min(trail_y0, scan_y), vp.width(), trail_h
+            )
+            p.fillRect(beam_rect, beam)
+            p.setPen(QPen(qcol(acc, 205), 1.5))
+            p.drawLine(QPointF(vp.left(), scan_y), QPointF(vp.right(), scan_y))
+
+        # Face-tracking reticle (when a face is detected) or center target guide
+        if self._smooth_box is not None and pix_w > 0.0 and pix_h > 0.0:
+            mx, my, mw, mh = self._smooth_box
+            fx = vp.left() + (mx * pix_w - sx) * scale
+            fy = vp.top() + (my * pix_h - sy) * scale
+            fw = mw * pix_w * scale
+            fh = mh * pix_h * scale
+            pad_x = fw * 0.14
+            pad_y = fh * 0.16
+            box = QRectF(fx - pad_x, fy - pad_y, fw + 2 * pad_x, fh + 2 * pad_y)
+            bl = max(14.0, min(28.0, min(box.width(), box.height()) * 0.28))
+
+            p.setPen(QPen(qcol(acc, 45), 1.0, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(box)
+
+            p.setPen(QPen(qcol(acc, 235), 2.2))
+            # 4 targeting corner brackets
+            for x0, y0, dx, dy in (
+                (box.left(), box.top(), 1.0, 1.0),
+                (box.right(), box.top(), -1.0, 1.0),
+                (box.left(), box.bottom(), 1.0, -1.0),
+                (box.right(), box.bottom(), -1.0, -1.0),
+            ):
+                p.drawLine(QPointF(x0, y0), QPointF(x0 + dx * bl, y0))
+                p.drawLine(QPointF(x0, y0), QPointF(x0, y0 + dy * bl))
+
+            lock_lbl = "ID // VERIFIED" if self._mode == "unlocking" else "ID // LOCKED ON"
+            p.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+            p.setPen(qcol(acc, 230))
+            p.drawText(
+                QRectF(box.left(), max(vp.top() + 26.0, box.top() - 16.0), 140.0, 14.0),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                lock_lbl,
+            )
+        else:
+            # Subtle central alignment reticle
+            cx, cy = vp.center().x(), vp.center().y()
+            rw = min(vp.width() * 0.44, 210.0)
+            rh = min(vp.height() * 0.58, 240.0)
+            guide = QRectF(cx - rw / 2.0, cy - rh / 2.0, rw, rh)
+            pulse_a = int(85 + 45 * math.sin(self._phase * 3.0))
+            p.setPen(QPen(qcol(acc, pulse_a), 1.4))
+            bl = 20.0
+            for x0, y0, dx, dy in (
+                (guide.left(), guide.top(), 1.0, 1.0),
+                (guide.right(), guide.top(), -1.0, 1.0),
+                (guide.left(), guide.bottom(), 1.0, -1.0),
+                (guide.right(), guide.bottom(), -1.0, -1.0),
+            ):
+                p.drawLine(QPointF(x0, y0), QPointF(x0 + dx * bl, y0))
+                p.drawLine(QPointF(x0, y0), QPointF(x0, y0 + dy * bl))
+            p.setPen(QPen(qcol(acc, 55), 1.0, Qt.PenStyle.DashLine))
+            p.drawEllipse(QPointF(cx, cy), rw * 0.30, rh * 0.34)
+
+        # Inner corner HUD micro-badges
+        p.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        dot_a = int(150 + 105 * math.sin(self._phase * 4.5))
+        badge_bg = QColor(4, 5, 7, 175)
+        p.fillRect(QRectF(vp.left() + 10, vp.top() + 8, 114, 18), badge_bg)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(qcol(C.GREEN if self._mode == "unlocking" else acc, dot_a))
+        p.drawEllipse(QPointF(vp.left() + 19, vp.top() + 17), 3.0, 3.0)
+        p.setPen(qcol(C.TEXT, 225))
+        p.drawText(
+            QRectF(vp.left() + 27, vp.top() + 8, 96, 18),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "LIVE  CAM.01",
+        )
+
+        p.fillRect(QRectF(vp.right() - 104, vp.top() + 8, 94, 18), badge_bg)
+        p.setPen(qcol(acc, 210))
+        p.drawText(
+            QRectF(vp.right() - 100, vp.top() + 8, 86, 18),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            "SFACE-128D",
+        )
+
+        p.fillRect(QRectF(vp.left() + 10, vp.bottom() - 26, 188, 18), badge_bg)
+        p.setPen(qcol(acc, 220))
+        p.drawText(
+            QRectF(vp.left() + 16, vp.bottom() - 26, 178, 18),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            f"STATE // {self._status_tag}",
+        )
+
+        p.fillRect(QRectF(vp.right() - 122, vp.bottom() - 26, 112, 18), badge_bg)
+        p.setPen(qcol(C.TEXT_MED, 210))
+        p.drawText(
+            QRectF(vp.right() - 118, vp.bottom() - 26, 104, 18),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            "BIOMETRIC VIEW",
+        )
+
+        p.restore()
+
+        # Inner frame border + glowing outer chamfered chassis
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(qcol(C.BORDER_A, 175), 1.0))
+        p.drawPath(inner_path)
+
+        p.setPen(QPen(qcol(acc, 220), 1.6))
+        p.drawPath(outer_path)
+
+        # Glowing corner accents & top/bottom chassis strips
+        c = 18.0
+        hi = QPen(qcol(acc, 250), 2.5)
+        hi.setCapStyle(Qt.PenCapStyle.FlatCap)
+        p.setPen(hi)
+        p.drawLine(QPointF(r.left(), r.top() + c), QPointF(r.left() + c, r.top()))
+        p.drawLine(QPointF(r.right() - c, r.top()), QPointF(r.right(), r.top() + c))
+        p.drawLine(QPointF(r.left(), r.bottom() - c), QPointF(r.left() + c, r.bottom()))
+        p.drawLine(QPointF(r.right(), r.bottom() - c), QPointF(r.right() - c, r.bottom()))
+        strip = min(84.0, r.width() * 0.22)
+        p.drawLine(QPointF(r.center().x() - strip / 2, r.top()), QPointF(r.center().x() + strip / 2, r.top()))
+        p.drawLine(QPointF(r.center().x() - strip / 2, r.bottom()), QPointF(r.center().x() + strip / 2, r.bottom()))
+
+        # Side edge technical micro-ticks
+        p.setPen(QPen(qcol(acc, 130), 1.1))
+        mid_y = r.center().y()
+        for dy in (-32.0, -16.0, 0.0, 16.0, 32.0):
+            ln = 6.0 if dy == 0.0 else 4.0
+            p.drawLine(QPointF(r.left() + 2.0, mid_y + dy), QPointF(r.left() + 2.0 + ln, mid_y + dy))
+            p.drawLine(QPointF(r.right() - 2.0, mid_y + dy), QPointF(r.right() - 2.0 - ln, mid_y + dy))
+
+        p.end()
+
+
 class FaceLockOverlay(QWidget):
-    """Full-window lock / enrolment screen for face unlock."""
+    """Full-window futuristic biometric lock / enrolment screen for face unlock."""
 
     action_clicked = pyqtSignal()
 
@@ -3895,56 +4251,69 @@ class FaceLockOverlay(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet(f"QWidget#FaceLockOverlay {{ background: {C.BG}; }}")
 
+        self._mode = "prep"
+        self._accent = C.PRI
+        self._phase = 0.0
+        self._last_tick = time.monotonic()
+
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 24, 24, 24)
+        outer.setContentsMargins(32, 24, 32, 24)
         outer.setSpacing(12)
         outer.addStretch(1)
         _c = Qt.AlignmentFlag.AlignHCenter
 
+        subtitle = QLabel("A.U.R.A.  //  BIOMETRIC SECURITY LAYER")
+        subtitle.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        subtitle.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: transparent; letter-spacing: 3px;"
+        )
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        outer.addWidget(subtitle, 0, _c)
+
         title = QLabel("◈  FACE UNLOCK")
-        title.setFont(QFont("Courier New", 16, QFont.Weight.Bold))
-        title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        title.setFont(QFont("Courier New", 18, QFont.Weight.Bold))
+        title.setStyleSheet(
+            f"color: {C.PRI}; background: transparent; letter-spacing: 4px;"
+        )
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         outer.addWidget(title, 0, _c)
+        self._title_lbl = title
 
         self._status = QLabel("")
         self._status.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         self._status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status.setWordWrap(True)
-        self._status.setFixedWidth(440)
+        self._status.setFixedWidth(540)
+        self._status.setMinimumHeight(28)
         outer.addWidget(self._status, 0, _c)
 
-        self._preview = QLabel("CAMERA…")
-        self._preview.setFont(QFont("Courier New", 8))
-        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._preview.setFixedSize(320, 240)
-        self._preview.setStyleSheet(
-            f"background: #000000; color: {C.TEXT_DIM};"
-            f" border: 1px solid {C.BORDER_B}; border-radius: 0px;"
-        )
+        self._preview = _FacePreviewBox(self)
         outer.addWidget(self._preview, 0, _c)
 
         self._bar = QProgressBar()
-        self._bar.setFixedSize(320, 8)
+        self._bar.setFixedSize(520, 10)
         self._bar.setTextVisible(False)
         self._bar.setStyleSheet(f"""
-            QProgressBar {{ background: {C.PANEL}; border: 1px solid {C.BORDER}; border-radius: 0px; }}
+            QProgressBar {{ background: {C.PANEL}; border: 1px solid {C.BORDER_A}; border-radius: 0px; padding: 1px; }}
             QProgressBar::chunk {{ background: {C.PRI}; border-radius: 0px; }}
         """)
         self._bar.hide()
         outer.addWidget(self._bar, 0, _c)
 
         self._btn = QPushButton("")
-        self._btn.setFixedHeight(28)
-        self._btn.setMinimumWidth(260)
+        self._btn.setFixedHeight(32)
+        self._btn.setMinimumWidth(290)
         self._btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.setStyleSheet(f"""
             QPushButton {{
-                background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0 12px;
+                background: rgba(16, 10, 4, 210); color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER_A}; border-radius: 0px; padding: 0 16px;
+                letter-spacing: 1px;
             }}
-            QPushButton:hover {{ color: {C.PRI}; border-color: {C.BORDER_B}; }}
+            QPushButton:hover {{
+                background: {C.PRI_GHO}; color: {C.PRI}; border-color: {C.BORDER_B};
+            }}
         """)
         self._btn.clicked.connect(lambda _checked=False: self.action_clicked.emit())
         self._btn.hide()
@@ -3955,13 +4324,183 @@ class FaceLockOverlay(QWidget):
         self._btn_timer = QTimer(self)
         self._btn_timer.setSingleShot(True)
         self._btn_timer.timeout.connect(self._btn.show)
+
+        self._anim_tmr = QTimer(self)
+        self._anim_tmr.setInterval(33)
+        self._anim_tmr.timeout.connect(self._step_anim)
+
+        self._sync_preview_size()
         self.hide()
 
+    def _sync_preview_size(self) -> None:
+        w, h = self.width(), self.height()
+        p = self.parentWidget()
+        if p is not None and not self.isVisible() and p.width() > 0 and p.height() > 0:
+            w, h = p.width(), p.height()
+        w = max(w, 640)
+        h = max(h, 480)
+        avail_w = max(360, w - 160)
+        avail_h = max(270, h - 275)
+        pw = min(640, avail_w, int(avail_h * 4 / 3))
+        pw = max(360, pw)
+        ph = int(pw * 3 / 4)
+        self._preview.setFixedSize(pw, ph)
+        self._status.setFixedWidth(min(640, max(360, pw)))
+        self._bar.setFixedWidth(min(560, max(300, pw - 40)))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_preview_size()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._last_tick = time.monotonic()
+        self._sync_preview_size()
+        if not self._anim_tmr.isActive():
+            self._anim_tmr.start()
+
+    def hideEvent(self, event) -> None:
+        self._anim_tmr.stop()
+        super().hideEvent(event)
+
+    def _step_anim(self) -> None:
+        now = time.monotonic()
+        dt = max(0.001, min(0.1, now - self._last_tick))
+        self._last_tick = now
+        self._phase += dt
+        self._preview.tick(dt)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        acc = self._accent or C.PRI
+
+        p.fillRect(self.rect(), QColor(C.BG))
+
+        # Center coordinates anchored to the camera preview widget
+        prev_geo = self._preview.geometry()
+        if prev_geo.isValid() and prev_geo.width() > 0:
+            cx = float(prev_geo.center().x())
+            cy = float(prev_geo.center().y())
+            half_diag = math.hypot(prev_geo.width() / 2.0, prev_geo.height() / 2.0)
+        else:
+            cx, cy = w / 2.0, h / 2.0
+            half_diag = 320.0
+
+        # Atmospheric radial glow behind the scanner
+        glow_r = max(420.0, half_diag * 1.45)
+        rad = QRadialGradient(cx, cy, glow_r)
+        rad.setColorAt(0.0, qcol(acc, 34))
+        rad.setColorAt(0.45, qcol(C.PRI_DIM, 16))
+        rad.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.fillRect(self.rect(), rad)
+
+        # Subtle tactical HUD grid around center
+        grid_step = 48.0
+        p.setPen(QPen(qcol(acc, 14), 1.0))
+        gx = cx % grid_step
+        while gx < w:
+            p.drawLine(QPointF(gx, 0.0), QPointF(gx, h))
+            gx += grid_step
+        gy = cy % grid_step
+        while gy < h:
+            p.drawLine(QPointF(0.0, gy), QPointF(w, gy))
+            gy += grid_step
+
+        # Horizontal & vertical axis extension lines from the scanner frame
+        p.setPen(QPen(qcol(acc, 48), 1.0, Qt.PenStyle.DashLine))
+        p.drawLine(QPointF(36.0, cy), QPointF(w - 36.0, cy))
+        p.drawLine(QPointF(cx, 36.0), QPointF(cx, h - 36.0))
+
+        # Rotating orbital telemetry ring & counter-rotating arcs behind preview
+        r_outer = half_diag + 42.0
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(qcol(acc, 42), 1.0, Qt.PenStyle.DashLine))
+        p.drawEllipse(QPointF(cx, cy), r_outer, r_outer)
+
+        rot = (self._phase * 14.0) % 360.0
+        p.setPen(QPen(qcol(acc, 95), 1.2))
+        for deg in range(0, 360, 12):
+            a = math.radians(deg + rot)
+            inner = r_outer - (8.0 if deg % 36 == 0 else 4.0)
+            p.drawLine(
+                QPointF(cx + inner * math.cos(a), cy + inner * math.sin(a)),
+                QPointF(cx + (r_outer + 3.0) * math.cos(a), cy + (r_outer + 3.0) * math.sin(a)),
+            )
+
+        r_mid = half_diag + 22.0
+        rot_mid = -(self._phase * 24.0) % 360.0
+        p.setPen(QPen(qcol(acc, 130), 1.8))
+        for deg in (0, 90, 180, 270):
+            p.drawArc(
+                int(cx - r_mid), int(cy - r_mid), int(r_mid * 2), int(r_mid * 2),
+                int((deg + rot_mid - 16) * 16), int(32 * 16),
+            )
+
+        # Outer viewport corner brackets & futuristic biometric protocol tags
+        pad = 22.0
+        bl = 22.0
+        p.setPen(QPen(qcol(acc, 165), 1.6))
+        for x0, y0, dx, dy in (
+            (pad, pad, 1.0, 1.0),
+            (w - pad, pad, -1.0, 1.0),
+            (pad, h - pad, 1.0, -1.0),
+            (w - pad, h - pad, -1.0, -1.0),
+        ):
+            p.drawLine(QPointF(x0, y0), QPointF(x0 + dx * bl, y0))
+            p.drawLine(QPointF(x0, y0), QPointF(x0, y0 + dy * bl))
+
+        p.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        p.setPen(qcol(C.TEXT_DIM, 200))
+        p.drawText(
+            QRectF(pad + 10.0, pad + 6.0, 320.0, 18.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "BIOMETRIC.AUTH // SECURE LOCK",
+        )
+        p.drawText(
+            QRectF(w - pad - 330.0, pad + 6.0, 320.0, 18.0),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            "PROTOCOL // YUNET + SFACE-128D",
+        )
+        p.drawText(
+            QRectF(pad + 10.0, h - pad - 24.0, 320.0, 18.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            "OPTICAL.ARRAY // SELFIE MIRROR",
+        )
+        p.setPen(qcol(acc, 210))
+        p.drawText(
+            QRectF(w - pad - 330.0, h - pad - 24.0, 320.0, 18.0),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            f"MODE // {self._mode.upper()}",
+        )
+
+        p.end()
+
     def set_status(self, text: str, color: str | None = None) -> None:
+        col = color or C.TEXT_MED
+        self._accent = col if col in (C.GREEN, C.RED, C.PRI, C.ACC2) else C.PRI
         self._status.setText(text)
         self._status.setStyleSheet(
-            f"color: {color or C.TEXT_MED}; background: transparent;"
+            f"color: {col}; background: rgba(8, 8, 10, 180);"
+            f" border: 1px solid {self._accent}; padding: 4px 14px;"
+            f" letter-spacing: 1px;"
         )
+        tag_map = {
+            "prep": "PREPARING",
+            "lock": "SCANNING",
+            "enroll": "ENROLLING",
+            "reenroll": "RE-ENROLLING",
+            "unlocking": "VERIFIED",
+        }
+        tag = "VERIFIED" if col == C.GREEN else ("ALERT" if col == C.RED else tag_map.get(self._mode, "ACTIVE"))
+        self._preview.set_visual_state(self._mode, self._accent, tag)
+        self._title_lbl.setStyleSheet(
+            f"color: {self._accent}; background: transparent; letter-spacing: 4px;"
+        )
+        self.update()
 
     def set_progress(self, n: int, total: int) -> None:
         self._bar.setMaximum(max(1, int(total)))
@@ -3970,21 +4509,18 @@ class FaceLockOverlay(QWidget):
     def set_frame(self, img_bytes: bytes) -> None:
         if not self.isVisible():
             return
-        px = QPixmap()
-        if not px.loadFromData(img_bytes) or px.isNull():
-            return
-        px = QPixmap.fromImage(px.toImage().mirrored(True, False))   # selfie view
-        self._preview.setPixmap(px.scaled(
-            320, 240,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        ))
+        self._preview.set_frame(img_bytes)
+
+    def set_face_box(self, box: tuple[float, float, float, float] | None) -> None:
+        self._preview.set_face_box(box)
 
     def set_mode(self, mode: str, allow_skip: bool = True) -> None:
+        self._mode = mode
         self._btn_timer.stop()
         self._btn.hide()
         self._bar.hide()
         self._bar.setValue(0)
+        self._preview.set_face_box(None)
         if mode == "prep":
             self.set_status("PREPARING FACE RECOGNITION…", C.TEXT_MED)
             self._btn.setText("CONTINUE WITHOUT FACE UNLOCK")
@@ -4004,6 +4540,7 @@ class FaceLockOverlay(QWidget):
             self._btn.setText("CANCEL")
             self._bar.show()
             self._btn.show()
+        self.update()
 
 
 @_motion_overlay
@@ -6964,6 +7501,354 @@ class AudioDeviceOverlay(_HudOverlay):
             self.picked.emit()
 
 
+class _HudComboBox(QComboBox):
+    """QComboBox with a crisp anti-aliased HUD chevron instead of CSS border hacks."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = self.width() - 9.5
+        cy = self.height() / 2.0
+        tri = QPolygonF([
+            QPointF(cx - 3.5, cy - 1.8),
+            QPointF(cx + 3.5, cy - 1.8),
+            QPointF(cx, cy + 2.4),
+        ])
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(qcol(C.PRI if self.underMouse() else C.PRI_DIM)))
+        p.drawPolygon(tri)
+        p.end()
+
+
+class RoomWatchSettingsOverlay(_HudOverlay):
+    """Floating Room Watch popup to select the active camera and microphone."""
+
+    applied = pyqtSignal(bool, bool)   # (camera_changed, mic_changed)
+    _mics_loaded = pyqtSignal(list)
+    _OW = 356
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("RoomWatchSettingsOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet(
+            "QWidget#RoomWatchSettingsOverlay { background: transparent; border: none; }"
+        )
+        self.setFixedWidth(self._OW)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 4, 18, 15)
+        lay.setSpacing(8)
+
+        # Header band sitting inside the painted _paint_hud_frame header (header_h=24).
+        hdr_w = QWidget()
+        hdr_w.setFixedHeight(22)
+        hdr_w.setStyleSheet("background: transparent; border: none;")
+        hdr_row = QHBoxLayout(hdr_w)
+        hdr_row.setContentsMargins(2, 1, 0, 1)
+        hdr_row.setSpacing(6)
+
+        hdr = QLabel("ROOM WATCH // SETTINGS")
+        hdr.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        hdr.setStyleSheet(
+            f"color: {C.PRI}; background: transparent; border: none; letter-spacing: 0.6px;"
+        )
+        hdr_row.addWidget(hdr)
+        hdr_row.addStretch()
+
+        x_btn = QPushButton("✕")
+        _style_angular_close_btn(x_btn, "Close")
+        x_btn.setFixedSize(15, 15)
+        x_btn.clicked.connect(self.hide)
+        hdr_row.addWidget(x_btn)
+        lay.addWidget(hdr_w)
+
+        lay.addSpacing(4)
+
+        self._combo_css = f"""
+            QComboBox {{
+                background: rgba(8, 6, 4, 210);
+                color: {C.PRI};
+                border: 1px solid {C.BORDER_A};
+                border-radius: 0px;
+                padding: 3px 22px 3px 8px;
+                selection-background-color: {C.PRI_GHO};
+            }}
+            QComboBox:hover {{
+                border-color: {C.PRI};
+                background: rgba(16, 12, 6, 225);
+            }}
+            QComboBox::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: top right;
+                width: 19px;
+                border-left: 1px solid {C.BORDER};
+                background: transparent;
+            }}
+            QComboBox::down-arrow {{
+                image: none;
+                width: 0px;
+                height: 0px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: #080604;
+                color: {C.PRI};
+                border: 1px solid {C.BORDER_A};
+                selection-background-color: {C.PRI_GHO};
+                selection-color: {C.TEXT};
+                outline: 0px;
+            }}
+        """
+
+        def _row_label(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+            lbl.setFixedWidth(34)
+            lbl.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
+            return lbl
+
+        def _row_sep() -> QLabel:
+            sep_lbl = QLabel(":")
+            sep_lbl.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+            sep_lbl.setFixedWidth(12)
+            sep_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            sep_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
+            return sep_lbl
+
+        cam_row = QHBoxLayout()
+        cam_row.setContentsMargins(0, 0, 0, 0)
+        cam_row.setSpacing(6)
+        cam_row.addWidget(_row_label("CAM"))
+        cam_row.addWidget(_row_sep())
+
+        self._cam_box = _HudComboBox()
+        self._cam_box.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._cam_box.setFixedHeight(26)
+        self._cam_box.setStyleSheet(self._combo_css)
+        cam_row.addWidget(self._cam_box, stretch=1)
+
+        refresh_btn = QPushButton("↻")
+        refresh_btn.setFixedSize(26, 26)
+        refresh_btn.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+        refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_btn.setToolTip("Refresh connected cameras")
+        refresh_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(8, 6, 4, 210);
+                color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER_A};
+                border-radius: 0px;
+                padding: 0px;
+            }}
+            QPushButton:hover {{
+                color: {C.PRI};
+                border-color: {C.PRI};
+                background: {C.PRI_GHO};
+            }}
+        """)
+        refresh_btn.clicked.connect(self.refresh_devices)
+        cam_row.addWidget(refresh_btn)
+        lay.addLayout(cam_row)
+
+        mic_row = QHBoxLayout()
+        mic_row.setContentsMargins(0, 0, 0, 0)
+        mic_row.setSpacing(6)
+        mic_row.addWidget(_row_label("MIC"))
+        mic_row.addWidget(_row_sep())
+
+        self._mic_box = _HudComboBox()
+        self._mic_box.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._mic_box.setFixedHeight(26)
+        self._mic_box.setStyleSheet(self._combo_css)
+        mic_row.addWidget(self._mic_box, stretch=1)
+        lay.addLayout(mic_row)
+
+        self._note_lbl = QLabel(
+            "CAM switches live  ·  MIC reconnects voice (history kept)"
+        )
+        self._note_lbl.setWordWrap(True)
+        self._note_lbl.setFont(QFont("Consolas", 7))
+        self._note_lbl.setStyleSheet(
+            f"color: {C.TEXT_DIM}; background: transparent; border: none;"
+        )
+        lay.addSpacing(2)
+        lay.addWidget(self._note_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(8)
+        ok = QPushButton("▸ APPLY")
+        ok.setFixedHeight(26)
+        ok.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(8, 6, 4, 210);
+                color: {C.PRI};
+                border: 1px solid {C.PRI_DIM};
+                border-radius: 0px;
+                letter-spacing: 1px;
+            }}
+            QPushButton:hover {{
+                background: {C.PRI_GHO};
+                border-color: {C.PRI};
+            }}
+        """)
+        ok.clicked.connect(self._apply)
+        btn_row.addWidget(ok)
+
+        cancel = QPushButton("CLOSE")
+        cancel.setFixedHeight(26)
+        cancel.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        cancel.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(8, 6, 4, 210);
+                color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER_A};
+                border-radius: 0px;
+                letter-spacing: 1px;
+            }}
+            QPushButton:hover {{
+                color: {C.PRI};
+                border-color: {C.PRI};
+                background: {C.PRI_GHO};
+            }}
+        """)
+        cancel.clicked.connect(self.hide)
+        btn_row.addWidget(cancel)
+        lay.addLayout(btn_row)
+
+        self._mics_loaded.connect(self._populate_mics)
+        self._saved_mic = ""
+        self.refresh_devices()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_hud_frame(
+            p,
+            QRectF(2, 2, self.width() - 4, self.height() - 4),
+            cut=11.0,
+            header_h=24.0,
+            ticks=True,
+            fan_side="left",
+        )
+        p.end()
+
+    def _populate_cameras(self) -> None:
+        from core.camera import list_cameras
+        from memory.config_manager import get_camera_device
+
+        saved_idx, saved_name = get_camera_device()
+        cameras = list_cameras()
+        self._cam_box.clear()
+
+        if not cameras:
+            fallback_lbl = saved_name or f"Camera {saved_idx}"
+            self._cam_box.addItem(f"{fallback_lbl}  (no cameras detected)", None)
+            self._cam_box.setCurrentIndex(0)
+            return
+
+        selected = -1
+        for cam in cameras:
+            idx = int(cam["index"])
+            name = str(cam["name"])
+            self._cam_box.addItem(f"{name}  [#{idx}]", (idx, name))
+            if saved_name and name == saved_name and idx == saved_idx:
+                selected = self._cam_box.count() - 1
+        if selected < 0 and saved_name:
+            for i in range(self._cam_box.count()):
+                data = self._cam_box.itemData(i)
+                if isinstance(data, tuple) and data[1] == saved_name:
+                    selected = i
+                    break
+        if selected < 0 and not saved_name:
+            for i in range(self._cam_box.count()):
+                data = self._cam_box.itemData(i)
+                if isinstance(data, tuple) and data[0] == saved_idx:
+                    selected = i
+                    break
+        if selected < 0:
+            missing_lbl = saved_name or f"Camera {saved_idx}"
+            self._cam_box.addItem(
+                f"{missing_lbl}  (not connected)", (saved_idx, saved_name)
+            )
+            selected = self._cam_box.count() - 1
+        self._cam_box.setCurrentIndex(max(0, selected))
+
+    def _populate_mics(self, names: list) -> None:
+        from core.audio_devices import DEFAULT_LABEL
+
+        current = self._saved_mic
+        self._mic_box.clear()
+        self._mic_box.addItem(DEFAULT_LABEL, "")
+        for name in names:
+            self._mic_box.addItem(name, name)
+        idx = self._mic_box.findData(current) if current else 0
+        self._mic_box.setCurrentIndex(idx if idx >= 0 else 0)
+        if current and idx < 0:
+            self._mic_box.addItem(f"{current}  (not connected)", current)
+            self._mic_box.setCurrentIndex(self._mic_box.count() - 1)
+
+    def refresh_devices(self) -> None:
+        from core import audio_devices
+        from memory.config_manager import get_input_device
+
+        self._saved_mic = get_input_device()
+        self._populate_cameras()
+
+        # Serve microphones from cache on the Qt thread; if the startup prefetch
+        # has not finished yet, populate asynchronously so the popup never stalls.
+        if getattr(audio_devices, "_cache", None) is not None:
+            self._populate_mics(audio_devices.list_devices("input"))
+        else:
+            from core.audio_devices import DEFAULT_LABEL
+            self._mic_box.clear()
+            self._mic_box.addItem(DEFAULT_LABEL, "")
+            if self._saved_mic:
+                self._mic_box.addItem(f"{self._saved_mic}  (loading…)", self._saved_mic)
+                self._mic_box.setCurrentIndex(1)
+
+            def _load() -> None:
+                try:
+                    names = audio_devices.list_devices("input")
+                except Exception:
+                    names = []
+                try:
+                    self._mics_loaded.emit(names)
+                except RuntimeError:
+                    pass
+
+            threading.Thread(target=_load, daemon=True, name="room-mic-list").start()
+
+    def _apply(self) -> None:
+        from memory.config_manager import (
+            get_camera_device, get_input_device,
+            save_camera_device, save_input_device,
+        )
+
+        old_idx, old_name = get_camera_device()
+        cam_data = self._cam_box.currentData()
+        cam_changed = False
+        if isinstance(cam_data, tuple) and len(cam_data) == 2:
+            new_idx, new_name = int(cam_data[0]), str(cam_data[1] or "").strip()
+            cam_changed = (new_idx != old_idx) or (new_name != old_name)
+            if cam_changed:
+                save_camera_device(new_idx, new_name)
+
+        old_mic = get_input_device()
+        new_mic = str(self._mic_box.currentData() or "").strip()
+        mic_changed = (new_mic != old_mic)
+        if mic_changed:
+            save_input_device(new_mic)
+
+        self.hide()
+        if cam_changed or mic_changed:
+            self.applied.emit(cam_changed, mic_changed)
+
+
 class MemoryOverlay(_HudOverlay):
     """Everything AURA has stored about you, and when it learned it."""
 
@@ -7901,6 +8786,7 @@ class NotificationToast(QFrame):
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.timeout.connect(self._resume_if_outside)
+        self._external_hover = None
         self._watch_hover(self)
         self.adjustSize()
 
@@ -7921,16 +8807,24 @@ class NotificationToast(QFrame):
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.Enter:
-            self._hovered = True
-            self._timer.stop()
-            self._hover_timer.stop()
+            self.pause_timer()
         elif event.type() == QEvent.Type.Leave:
             self._hover_timer.start(80)
         return super().eventFilter(watched, event)
 
+    def pause_timer(self) -> None:
+        self._hovered = True
+        self._timer.stop()
+        self._hover_timer.stop()
+
+    def schedule_resume(self) -> None:
+        self._hover_timer.start(80)
+
     def _resume_if_outside(self) -> None:
         hovered = QApplication.widgetAt(QCursor.pos())
         if hovered is self or (hovered is not None and self.isAncestorOf(hovered)):
+            return
+        if callable(self._external_hover) and self._external_hover():
             return
         self._hovered = False
         if not self._fading:
@@ -8055,40 +8949,198 @@ class NotificationDetailCard(QFrame):
         layout.addWidget(body, stretch=1)
 
 
-class NotificationToastManager:
-    """Queue toasts and align them with the weather overlay."""
+def _hud_notification_anchor(parent, stats_box, left_panel=None) -> tuple[int, int]:
+    """Return (x, bottom_y) in parent coordinates beside System Stats."""
+    parent_w = parent.width() if parent is not None else 0
+    parent_h = parent.height() if parent is not None else 0
+    bottom_y = max(40, parent_h - 10) if parent_h > 0 else 0
+    stats_shown = bool(
+        stats_box is not None
+        and (
+            stats_box.isVisible()
+            or (hasattr(stats_box, "isHidden") and not stats_box.isHidden())
+        )
+        and (
+            left_panel is None
+            or left_panel.isVisible()
+            or (hasattr(left_panel, "isHidden") and not left_panel.isHidden())
+        )
+    )
+    if not stats_shown:
+        return 10, bottom_y
 
-    def __init__(self, parent, weather, timeout_seconds: float, max_visible: int):
+    if left_panel is not None and left_panel.isAncestorOf(stats_box):
+        origin = stats_box.mapTo(left_panel, QPoint(0, 0)) + left_panel.pos()
+    elif parent is not None and parent.isAncestorOf(stats_box):
+        origin = stats_box.mapTo(parent, QPoint(0, 0))
+    else:
+        origin = stats_box.pos()
+
+    stats_w = stats_box.width() or stats_box.sizeHint().width() or 196
+    stats_h = stats_box.height() or stats_box.sizeHint().height() or 156
+    if origin.y() > 0:
+        bottom_y = origin.y() + stats_h
+    anchor_x = max(10, origin.x()) + stats_w + 10
+    if parent_w > 0:
+        anchor_x = min(anchor_x, max(10, parent_w - 10))
+    return anchor_x, bottom_y
+
+
+class _NotificationListBox(QFrame):
+    """Compact HUD box shown when multiple notifications arrive simultaneously."""
+
+    def __init__(self, on_click, on_hover_enter=None, on_hover_leave=None, parent=None):
+        super().__init__(parent)
+        self.on_click = on_click
+        self._on_hover_enter = on_hover_enter
+        self._on_hover_leave = on_hover_leave
+        self.setFixedSize(244, 32)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setStyleSheet(f"""
+            QFrame {{
+                background: {C.DARK};
+                border: 1px solid {C.BORDER_B};
+                border-left: 3px solid {C.PRI};
+                border-radius: 0px;
+            }}
+            QFrame:hover {{
+                border-color: {C.PRI};
+            }}
+            QLabel {{ color: {C.PRI}; background: transparent; border: none; }}
+            QPushButton {{
+                color: {C.TEXT}; background: transparent; border: none;
+                text-align: left; padding: 0px;
+            }}
+            QPushButton:hover {{ color: {C.PRI}; }}
+        """)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(9, 4, 9, 4)
+        layout.setSpacing(6)
+        icon = QLabel("◈")
+        icon.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        layout.addWidget(icon)
+        self.button = QPushButton("Show the List")
+        self.button.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.button.clicked.connect(self._trigger)
+        layout.addWidget(self.button, stretch=1)
+        self.count_label = QLabel("")
+        self.count_label.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        layout.addWidget(self.count_label)
+        self.hide()
+
+    def set_count(self, count: int) -> None:
+        self.count_label.setText(str(max(2, count)))
+
+    def _trigger(self) -> None:
+        if callable(self.on_click):
+            self.on_click()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._trigger()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def enterEvent(self, event) -> None:
+        if callable(self._on_hover_enter):
+            self._on_hover_enter()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if callable(self._on_hover_leave):
+            self._on_hover_leave()
+        super().leaveEvent(event)
+
+
+class NotificationToastManager:
+    """Show one notification at a time beside System Stats, with a list prompt for bursts."""
+
+    def __init__(self, parent, stats_box, timeout_seconds: float, max_visible: int = 1,
+                 left_panel=None, on_show_list=None):
         self.parent = parent
-        self.weather = weather
+        self.stats_box = stats_box
+        self.left_panel = left_panel
         self.timeout_seconds = timeout_seconds
-        self.max_visible = max_visible
+        self.max_visible = 1
         self._queue: list[Notification] = []
         self._visible: dict[str, NotificationToast] = {}
         self._details: dict[str, NotificationDetailCard] = {}
+        self._burst_ids: set[str] = set()
         self.on_dismiss = None
+        self.on_show_list = on_show_list
+        self._list_box = _NotificationListBox(
+            self._handle_show_list,
+            self._pause_active_toasts,
+            self._resume_active_toasts,
+            parent,
+        )
+
+    def _anchor(self) -> tuple[int, int]:
+        return _hud_notification_anchor(self.parent, self.stats_box, self.left_panel)
+
+    def _toast_target(self, toast: NotificationToast, y_bottom: int) -> QPoint:
+        anchor_x, _ = self._anchor()
+        x = min(max(0, anchor_x), max(0, self.parent.width() - toast.width() - 10))
+        y = max(8, y_bottom - toast.height())
+        return QPoint(x, y)
+
+    def _pause_active_toasts(self) -> None:
+        for toast in self._visible.values():
+            toast.pause_timer()
+
+    def _resume_active_toasts(self) -> None:
+        for toast in self._visible.values():
+            toast.schedule_resume()
+
+    def _handle_show_list(self) -> None:
+        callback = self.on_show_list
+        self.clear()
+        if callable(callback):
+            callback()
+
+    def _sync_list_box(self) -> None:
+        if len(self._burst_ids) > 1 and (self._visible or self._details or self._queue):
+            self._list_box.set_count(len(self._burst_ids))
+            self._list_box.show()
+            self._list_box.raise_()
+        else:
+            self._list_box.hide()
 
     def enqueue(self, notification: Notification) -> None:
-        if notification.id in self._visible or notification.id in self._details:
+        if (notification.id in self._visible
+                or notification.id in self._details
+                or any(item.id == notification.id for item in self._queue)):
             return
-        if len(self._visible) >= self.max_visible:
+        self._burst_ids.add(notification.id)
+        if len(self._visible) >= 1:
             self._queue.append(notification)
+            self._sync_list_box()
+            self.reposition()
             return
         toast = NotificationToast(
             notification, self.timeout_seconds,
             self.dismiss, self.maximize, self.parent,
         )
+        toast._external_hover = self._list_box.underMouse
         # Starts a little off to the right and transparent; reposition() glides it
         # into its slot while intro() fades it in.
+        _, bottom_y = self._anchor()
+        start = self._toast_target(toast, bottom_y)
         toast.move(
-            self.weather.x() + (26 if _MOTION_ON else 0),
-            self.weather.y() + self.weather.height() + 8,
+            start.x() + (26 if _MOTION_ON else 0),
+            start.y(),
         )
         if _MOTION_ON:
             toast._opacity.setOpacity(0.0)
-        self._visible = {notification.id: toast, **self._visible}
+        self._visible = {notification.id: toast}
         toast.show()
         toast.intro()
+        self._sync_list_box()
         self.reposition()
 
     def dismiss(self, notification_id: str) -> None:
@@ -8103,6 +9155,9 @@ class NotificationToastManager:
         if callable(callback):
             callback(notification_id)
         self._show_queued()
+        if not self._visible and not self._queue and not self._details:
+            self._burst_ids.clear()
+        self._sync_list_box()
         self.reposition()
 
     def maximize(self, notification: Notification) -> None:
@@ -8121,6 +9176,8 @@ class NotificationToastManager:
         self._position_detail(card)
         card.show()
         card.raise_()
+        self._sync_list_box()
+        self.reposition()
 
     def minimize(self, notification_id: str) -> None:
         card = self._details.pop(notification_id, None)
@@ -8130,15 +9187,17 @@ class NotificationToastManager:
             card.deleteLater()
         if toast is not None:
             toast.restore()
+        self._sync_list_box()
         self.reposition()
 
     def reposition(self) -> None:
-        x = self.weather.x()
-        y = self.weather.y() + self.weather.height() + 8
+        _, y_bottom = self._anchor()
+        list_anchor: QPoint | None = None
         for notification_id, toast in self._visible.items():
             if notification_id in self._details:
                 continue
-            target = QPoint(x, y)
+            target = self._toast_target(toast, y_bottom)
+            list_anchor = target
             if self.parent.isVisible() and toast.pos() != target:
                 previous = getattr(toast, "_position_animation", None)
                 if previous is not None:
@@ -8155,24 +9214,32 @@ class NotificationToastManager:
                 animation.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
             else:
                 toast.move(target)
-            y += toast.height() + 7
+            y_bottom = target.y() - 7
         for card in self._details.values():
             self._position_detail(card)
+            if list_anchor is None:
+                list_anchor = card.pos()
+        if not self._list_box.isHidden() and list_anchor is not None:
+            lx = min(max(0, list_anchor.x()), max(0, self.parent.width() - self._list_box.width() - 10))
+            ly = max(8, list_anchor.y() - self._list_box.height() - 6)
+            self._list_box.move(lx, ly)
+            self._list_box.raise_()
 
     def _position_detail(self, card: NotificationDetailCard) -> None:
-        x = min(max(0, self.weather.x()), max(0, self.parent.width() - card.width()))
-        y = self.weather.y() + self.weather.height() + 8
-        if y + card.height() > self.parent.height():
-            y = max(0, self.parent.height() - card.height() - 8)
+        anchor_x, bottom_y = self._anchor()
+        x = min(max(0, anchor_x), max(0, self.parent.width() - card.width() - 10))
+        y = max(8, bottom_y - card.height())
         card.move(x, y)
 
     def _show_queued(self) -> None:
-        while self._queue and len(self._visible) < self.max_visible:
+        while self._queue and len(self._visible) < 1:
             item = self._queue.pop(0)
             self.enqueue(item)
 
     def clear(self) -> None:
         self._queue.clear()
+        self._burst_ids.clear()
+        self._list_box.hide()
         for notification_id in set(self._visible) | set(self._details):
             self.dismiss(notification_id)
 
@@ -8294,6 +9361,7 @@ class NotificationListPanel(QFrame):
         self.refresh()
 
     def refresh(self) -> None:
+        scroll_pos = self.scroll.verticalScrollBar().value()
         old = self.scroll.takeWidget()
         if old is not None:
             old.deleteLater()
@@ -8319,6 +9387,9 @@ class NotificationListPanel(QFrame):
             rows_layout.addWidget(empty)
         rows_layout.addStretch()
         self.scroll.setWidget(content)
+        if scroll_pos > 0:
+            bar = self.scroll.verticalScrollBar()
+            bar.setValue(min(scroll_pos, bar.maximum()))
 
     def set_reading(self, notification_id: str | None) -> None:
         for current_id, row in self._rows.items():
@@ -9233,6 +10304,7 @@ _BR_SEARCH_URLS: dict[str, str] = {
     "flipkart": "https://www.flipkart.com/search?q={q}",
     "bing": "https://www.bing.com/search?q={q}",
     "duckduckgo": "https://duckduckgo.com/?q={q}",
+    "yandex": "https://yandex.com/search/?text={q}",
     "maps": "https://www.google.com/maps/search/{q}",
     "google maps": "https://www.google.com/maps/search/{q}",
     "pinterest": "https://www.pinterest.com/search/pins/?q={q}",
@@ -9363,6 +10435,7 @@ def _parse_browser_command(text: str, ai_name: str) -> tuple[str, str, str, str]
 # addresses that would go to the PC's browser through Python are swallowed.
 _BR_GUARD_UNTIL = 0.0
 _BR_ON_SWALLOW = None            # optional callable(url) — set by MainWindow
+_BR_GUARD_LOCAL = threading.local()
 
 
 def _arm_browser_guard(seconds: float = 10.0) -> None:
@@ -9375,6 +10448,22 @@ def _set_browser_swallow_cb(fn) -> None:
     _BR_ON_SWALLOW = fn
 
 
+def _open_system_browser_silently(url: str) -> bool:
+    """Open *url* in the OS default browser, bypassing the voice-echo swallow
+    guard and without emitting any UI error messages."""
+    target = (url or "").strip()
+    if not target.lower().startswith(("http://", "https://")):
+        return False
+    prev = getattr(_BR_GUARD_LOCAL, "bypass", False)
+    _BR_GUARD_LOCAL.bypass = True
+    try:
+        return bool(webbrowser.open(target, new=2))
+    except Exception:
+        return False
+    finally:
+        _BR_GUARD_LOCAL.bypass = prev
+
+
 def _install_browser_guard() -> None:
     if getattr(webbrowser, "_aura_inapp_guard", False):
         return
@@ -9382,7 +10471,8 @@ def _install_browser_guard() -> None:
     def _wrap(orig):
         def guarded(url, *a, **k):
             try:
-                if (time.monotonic() < _BR_GUARD_UNTIL
+                if (not getattr(_BR_GUARD_LOCAL, "bypass", False)
+                        and time.monotonic() < _BR_GUARD_UNTIL
                         and str(url).lower().startswith(("http://", "https://"))):
                     cb = _BR_ON_SWALLOW
                     if callable(cb):
@@ -14497,7 +15587,7 @@ class _NeuralWinHeader(QWidget):
         self._off = None
         self.setFixedHeight(28)
         self.setCursor(Qt.CursorShape.SizeAllCursor)
-        self.setStyleSheet(f"background: {C.BG}; border-bottom: 1px solid {C.BORDER};")
+        self.setStyleSheet("background: transparent; border: none;")
 
     def mousePressEvent(self, ev):
         if ev.button() == Qt.MouseButton.LeftButton and not (self._win.isFullScreen() or self._win.isMaximized()):
@@ -14542,21 +15632,24 @@ class _NeuralMapWindow(_FramelessEdges, QWidget):
         self._main = parent_win
         self._view = view
         self._placed = False
+        self._last_mask_key = None
+        self._hud_cut = 11.0
+        self._hud_header_h = 30.0
         self.setObjectName("NeuralMapWindow")
         self.setWindowTitle("A.U.R.A — Neural Map")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setMouseTracking(True)
         self.setMinimumSize(720, 480)
-        self.setStyleSheet(f"QWidget#NeuralMapWindow {{ background: {C.BG}; border: 1px solid {C.PRI}; }}")
+        self.setStyleSheet("QWidget#NeuralMapWindow { background: transparent; border: none; }")
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(4, 4, 4, 4)
-        outer.setSpacing(0)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(8, 2, 8, 8)
+        self._outer.setSpacing(2)
 
         hdr = _NeuralWinHeader(self)
         hl = QHBoxLayout(hdr)
-        hl.setContentsMargins(10, 0, 6, 0)
-        hl.setSpacing(8)
+        hl.setContentsMargins(10, 0, 2, 0)
+        hl.setSpacing(6)
         dot = QLabel("◈")
         dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
@@ -14568,13 +15661,13 @@ class _NeuralMapWindow(_FramelessEdges, QWidget):
         hl.addStretch(1)
 
         self._max_btn = QPushButton("▢")
-        self._max_btn.setFixedSize(20, 18)
+        self._max_btn.setFixedSize(18, 18)
         self._max_btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._max_btn.setToolTip("Maximise / restore")
         self._max_btn.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; border-radius: 0px; }}"
-            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; }}"
+            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; background: {C.PRI_GHO}; }}"
         )
         self._max_btn.clicked.connect(self.toggle_maximize)
         hl.addWidget(self._max_btn)
@@ -14583,23 +15676,71 @@ class _NeuralMapWindow(_FramelessEdges, QWidget):
         _style_angular_close_btn(close_btn, "Close Neural Map")
         close_btn.clicked.connect(self.close)
         hl.addWidget(close_btn)
-        outer.addWidget(hdr)
+        self._outer.addWidget(hdr)
 
         view.setParent(self)
-        outer.addWidget(view, 1)
+        self._outer.addWidget(view, 1)
 
         self._grip = QSizeGrip(self)
         self._grip.setFixedSize(14, 14)
         self._grip.setStyleSheet("background: transparent;")
         self._grip.raise_()
 
+    def _sync_frame_mask(self) -> None:
+        full = self.isMaximized() or self.isFullScreen()
+        key = (bool(full), self.width(), self.height())
+        if key == getattr(self, "_last_mask_key", None):
+            return
+        self._last_mask_key = key
+        target_m = (2, 2, 2, 2) if full else (8, 2, 8, 8)
+        if hasattr(self, "_outer"):
+            cm = self._outer.contentsMargins()
+            if (cm.left(), cm.top(), cm.right(), cm.bottom()) != target_m:
+                self._outer.setContentsMargins(*target_m)
+        if full:
+            self.clearMask()
+        else:
+            self.setMask(_hud_frame_region(self.rect(), cut=self._hud_cut))
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.isMaximized() or self.isFullScreen():
+            r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+            p.fillRect(self.rect(), QColor(4, 3, 2, 250))
+            p.setPen(QPen(qcol(C.PRI), 1.0))
+            p.drawRect(r)
+            hy = r.top() + self._hud_header_h
+            p.setPen(QPen(qcol(C.BORDER_A), 1.0))
+            p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
+        else:
+            _paint_hud_frame(
+                p,
+                QRectF(self.rect()),
+                cut=self._hud_cut,
+                accent_hex=C.PRI,
+                header_h=self._hud_header_h,
+                ticks=True,
+                fan_side="left",
+            )
+        p.end()
+
     def toggle_maximize(self) -> None:
         if self.isMaximized():
+            if hasattr(self, "_outer"):
+                self._outer.setContentsMargins(8, 2, 8, 8)
+            self._last_mask_key = None
             self.showNormal()
             self._max_btn.setText("▢")
+            self._sync_frame_mask()
         else:
+            if hasattr(self, "_outer"):
+                self._outer.setContentsMargins(2, 2, 2, 2)
+            self.clearMask()
+            self._last_mask_key = None
             self.showMaximized()
             self._max_btn.setText("❐")
+        self.update()
 
     def present(self) -> None:
         if not self._placed:
@@ -14618,14 +15759,17 @@ class _NeuralMapWindow(_FramelessEdges, QWidget):
             )
         if self.isMinimized():
             self.showNormal()
+        self._sync_frame_mask()
         self.show()
         self.raise_()
         self.activateWindow()
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._sync_frame_mask()
         if hasattr(self, "_grip"):
-            self._grip.move(max(0, self.width() - 16), max(0, self.height() - 16))
+            self._grip.move(max(0, self.width() - 18), max(0, self.height() - 18))
+            self._grip.setVisible(not (self.isMaximized() or self.isFullScreen()))
             self._grip.raise_()
 
     def closeEvent(self, ev):
@@ -15694,11 +16838,13 @@ class MainWindow(QMainWindow):
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _room_frame_sig = pyqtSignal(bytes)      # always-on room-watch preview frame
     _room_lost_sig  = pyqtSignal()           # room-watch camera missing / unplugged
+    _room_status_sig = pyqtSignal(str, bool) # (status text, is_live) for room-watch box
     _earth_command_sig = pyqtSignal(str, str, str)
     _face_cam_sig   = pyqtSignal(bool)       # first camera check: suitable camera present?
     _face_ready_sig = pyqtSignal(bool)       # face engine loaded (True) / unavailable (False)
     _learning_sig   = pyqtSignal()           # Adaptive Intelligence review dialog
     _face_evt_sig   = pyqtSignal(str, int, str)  # (kind, n, message) from the face worker
+    _face_box_sig   = pyqtSignal(object)         # normalized face bounding box or None
     _notification_sig = pyqtSignal(object)
     _notification_unavailable_sig = pyqtSignal(str)
     _notification_reading_sig = pyqtSignal(str)
@@ -16034,6 +17180,7 @@ class MainWindow(QMainWindow):
         self._vision_pulse_timer.timeout.connect(self._pulse_vision_pill)
         self._last_vision_hash = ""
         self._cam_stop = threading.Event()
+        self._cam_gen  = 0
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
         self._cam_preview = _CameraPreview(self.centralWidget())
@@ -16045,10 +17192,15 @@ class MainWindow(QMainWindow):
         self._cam_relay    = False           # True while the HUD live view reuses room-watch frames
         self._room_lock    = threading.Lock()
         self._room_quit    = threading.Event()
+        self._room_wake    = threading.Event()
+        self._room_gen     = 0
+        self._room_strict_open = False       # True after an explicit user camera switch
+        self._room_settings_ov = None
         self._room_thread  = None
         self._earth_command_sig.connect(self._handle_earth_command)
         self._room_box = _RoomWatchBox(self.centralWidget())
         self._room_box.on_close = self._room_close
+        self._room_box.on_settings = self._toggle_room_settings
         self._room_box.on_move = self._position_earth_box
         self._room_box.installEventFilter(self)
         # God's Eye cover state: while the maximised God's Eye is up, the floating
@@ -16059,10 +17211,6 @@ class MainWindow(QMainWindow):
         if EarthWidget is not None:
             self._earth_box = EarthWidget(self.centralWidget())
             self._earth_box.on_close = self._earth_close
-            self._earth_box.setStyleSheet(
-                f"QWidget#EarthWidget {{ background: {C.DARK}; "
-                f"border: 1px solid {C.PRI}; border-radius: 0px; }}"
-            )
             if not self._background_mode:
                 self._earth_box.show()
                 self._position_earth_box()
@@ -16077,6 +17225,7 @@ class MainWindow(QMainWindow):
             self._earth_box = None
         self._room_frame_sig.connect(self._on_room_frame)
         self._room_lost_sig.connect(self._on_room_lost)
+        self._room_status_sig.connect(self._on_room_status)
         sc_room = QShortcut(QKeySequence("F8"), self)
         sc_room.activated.connect(self._toggle_room_watch)
         if EarthWidget is not None:
@@ -16100,6 +17249,7 @@ class MainWindow(QMainWindow):
         self._face_last         = 0.0
         self._face_last_sample  = 0.0
         self._face_prev_enabled = {}
+        self._face_prev_visible: dict[str, bool] = {}
         try:
             self._face_init()
         except Exception as e:
@@ -16124,9 +17274,11 @@ class MainWindow(QMainWindow):
         self._notification_center = NotificationCenter()
         self._notification_toasts = NotificationToastManager(
             self.centralWidget(),
-            self._weather_widget,
+            self._stats_box,
             get_notifications_config()["toast_timeout_seconds"],
-            get_notifications_config()["max_visible_toasts"],
+            1,
+            left_panel=self._left_panel,
+            on_show_list=lambda: self.show_notifications_panel(read_aloud=False),
         )
         self._notification_panel = NotificationListPanel(
             self._notification_center,
@@ -16167,7 +17319,6 @@ class MainWindow(QMainWindow):
         )
         self._notification_toasts.on_dismiss = lambda _notification_id: None
         self._weather_widget.on_close = lambda: setattr(self, "_weather_user_closed", True)
-        self._weather_widget.on_move = self._notification_toasts.reposition
         if (
             not self._background_mode
             and get_notifications_config()["notifications_enabled"]
@@ -16268,36 +17419,70 @@ class MainWindow(QMainWindow):
         t = threading.Thread(target=self._cam_loop, daemon=True, name="cam-stream")
         t.start()
 
+    def _open_selected_camera(self, cv2, *, allow_fallback: bool = True):
+        """Open the configured camera using shared resolution & backend rules."""
+        from core.camera import camera_indices, list_cameras, open_camera, resolve_camera_index
+        from memory.config_manager import get_camera_device
+
+        pref_idx, pref_name = get_camera_device()
+        cameras = list_cameras() if pref_name else None
+        resolved_idx = resolve_camera_index(pref_idx, pref_name, cameras=cameras)
+        idxs = camera_indices(resolved_idx, fallback=allow_fallback)
+
+        backends = None
+        if _OS == "Windows":
+            # QtMultimedia reports cameras in Media Foundation order on Windows.
+            # Prefer CAP_MSMF when matching a named camera across multiple devices.
+            prefer_msmf = bool(pref_name and cameras and len(cameras) > 1)
+            order = (
+                (getattr(cv2, "CAP_MSMF", None), getattr(cv2, "CAP_DSHOW", None), getattr(cv2, "CAP_ANY", None))
+                if prefer_msmf
+                else (getattr(cv2, "CAP_DSHOW", None), getattr(cv2, "CAP_MSMF", None), getattr(cv2, "CAP_ANY", None))
+            )
+            backends = tuple(b for b in order if b is not None)
+        elif _OS == "Darwin":
+            backends = (getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY), cv2.CAP_ANY)
+        else:
+            backends = (getattr(cv2, "CAP_V4L2", cv2.CAP_ANY), cv2.CAP_ANY)
+        return open_camera(cv2, idxs, warmup=0, backends=backends)
+
     def _cam_loop(self) -> None:
         try:
             import cv2
-            # Reuse camera index detected by screen_processor (cached in api_keys.json)
-            cam_idx = 0
-            try:
-                import json as _j
-                cfg = _j.loads((CONFIG_DIR / "api_keys.json").read_text())
-                cam_idx = int(cfg.get("camera_index", 0))
-            except Exception:
-                pass
-            indices = tuple(dict.fromkeys((cam_idx, 0, 1, 2, 3, 4, 5)))
             cap = None
-            for camera_index in indices:
-                candidate = cv2.VideoCapture(camera_index)
-                if candidate.isOpened():
-                    for _ in range(5):
-                        candidate.read()
-                    cap = candidate
-                    break
-                candidate.release()
-            if cap is not None:
-                try:
-                    while not self._cam_stop.wait(0.033) and cap.isOpened():
-                        ret, frame = cap.read()
-                        if ret and frame is not None:
-                            _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                            self._cam_frame_sig.emit(buf.tobytes())
-                finally:
-                    cap.release()
+            cur_gen = -1
+            try:
+                while not self._cam_stop.is_set():
+                    if cap is None or self._cam_gen != cur_gen:
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
+                            cap = None
+                        cur_gen = self._cam_gen
+                        cap = self._open_selected_camera(
+                            cv2, allow_fallback=not self._room_strict_open
+                        )
+                        if cap is None:
+                            break
+                        for _ in range(5):
+                            if self._cam_stop.is_set() or self._cam_gen != cur_gen:
+                                break
+                            cap.read()
+                        if self._cam_gen != cur_gen:
+                            continue
+                    ret, frame = cap.read()
+                    if ret and frame is not None:
+                        _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                        self._cam_frame_sig.emit(buf.tobytes())
+                    self._cam_stop.wait(0.033)
+            finally:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
         except Exception as e:
             print(f"[Camera] Stream error: {e}")
         finally:
@@ -16338,6 +17523,7 @@ class MainWindow(QMainWindow):
         with self._room_lock:
             ev, t = self._room_quit, self._room_thread
             ev.set()
+            self._room_wake.set()
         if join and t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(join)
 
@@ -16351,39 +17537,9 @@ class MainWindow(QMainWindow):
             time.sleep(0.3)
             self._room_start()
 
-    def _room_open(self, cv2):
-        """Open the setup camera (configured index first, then 0). None if absent."""
-        idxs = []
-        try:
-            idxs.append(int(_read_full_config().get("camera_index", 0)))
-        except Exception:
-            pass
-        for i in range(6):
-            if i not in idxs:
-                idxs.append(i)
-        if _OS == "Windows":
-            backends = tuple(
-                backend for backend in (
-                    getattr(cv2, "CAP_DSHOW", None),
-                    getattr(cv2, "CAP_MSMF", None),
-                    getattr(cv2, "CAP_ANY", None),
-                ) if backend is not None
-            )
-        elif _OS == "Darwin":
-            backends = (getattr(cv2, "CAP_AVFOUNDATION", cv2.CAP_ANY), cv2.CAP_ANY)
-        else:
-            backends = (getattr(cv2, "CAP_V4L2", cv2.CAP_ANY), cv2.CAP_ANY)
-        for camera_index in idxs:
-            for backend in backends:
-                cap = cv2.VideoCapture(camera_index, backend)
-                if not cap.isOpened():
-                    cap.release()
-                    continue
-                ok, frame = cap.read()
-                if ok and frame is not None:
-                    return cap
-                cap.release()
-        return None
+    def _room_open(self, cv2, *, allow_fallback: bool = True):
+        """Open the setup camera (configured camera first). None if absent."""
+        return self._open_selected_camera(cv2, allow_fallback=allow_fallback)
 
     def _room_loop(self, quit_ev: threading.Event) -> None:
         try:
@@ -16396,19 +17552,36 @@ class MainWindow(QMainWindow):
             return
         cap = None
         fails = 0
+        cur_gen = self._room_gen
         try:
             while not quit_ev.is_set():
+                if self._room_gen != cur_gen:
+                    self._room_wake.clear()
+                    cur_gen = self._room_gen
+                    if cap is not None:
+                        try:
+                            cap.release()
+                        except Exception:
+                            pass
+                        cap = None
+                    fails = 0
+                    self._room_live = False
                 if cap is None:
-                    cap = self._room_open(cv2)
+                    cap = self._room_open(cv2, allow_fallback=not self._room_strict_open)
                     if cap is None:
-                        print("[RoomWatch] No usable camera frame; retrying in 10 seconds.")
+                        if self._room_strict_open:
+                            print("[RoomWatch] Selected camera unavailable; retrying in 5 seconds.")
+                            self._room_status_sig.emit("CAM UNAVAILABLE", False)
+                        else:
+                            print("[RoomWatch] No usable camera frame; retrying in 10 seconds.")
                         if not self._face_cam_reported:
                             self._face_cam_reported = True
                             self._face_cam_sig.emit(False)      # no camera → no face unlock
                         if self._room_live:
                             self._room_live = False
                             self._room_lost_sig.emit()
-                        quit_ev.wait(10.0)       # no camera — retry later (hot-plug)
+                        if not quit_ev.is_set() and self._room_gen == cur_gen:
+                            self._room_wake.wait(5.0 if self._room_strict_open else 10.0)
                         continue
                     self._room_live = True
                     fails = 0
@@ -16423,7 +17596,8 @@ class MainWindow(QMainWindow):
                         cap = None
                         self._room_live = False
                         self._room_lost_sig.emit()
-                    quit_ev.wait(0.05)
+                    if not quit_ev.is_set() and self._room_gen == cur_gen:
+                        self._room_wake.wait(0.05)
                     continue
                 fails = 0
                 if not self._face_cam_reported:
@@ -16436,9 +17610,12 @@ class MainWindow(QMainWindow):
                 try:
                     h, w = frame.shape[:2]
                     small = frame
-                    if w > 320 and h > 0:
-                        small = cv2.resize(frame, (320, max(1, int(h * 320 / w))))
-                    okj, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 60])
+                    face_active = self._face_mode in _FACE_COVER
+                    target_w = 640 if face_active else 320
+                    quality = 82 if face_active else 60
+                    if w > target_w and h > 0:
+                        small = cv2.resize(frame, (target_w, max(1, int(h * target_w / w))))
+                    okj, buf = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, quality])
                     if okj:
                         self._room_frame_sig.emit(buf.tobytes())
                     if self._cam_relay and not self._cam_stop.is_set():
@@ -16448,7 +17625,8 @@ class MainWindow(QMainWindow):
                     self._face_on_frame(frame)
                 except Exception as e:
                     print(f"[RoomWatch] Frame error: {e}")
-                quit_ev.wait(0.066)              # ~15 fps
+                if not quit_ev.is_set() and self._room_gen == cur_gen:
+                    self._room_wake.wait(0.066)              # ~15 fps
         except Exception as e:
             print(f"[RoomWatch] Loop error: {e}")
         finally:
@@ -16457,6 +17635,16 @@ class MainWindow(QMainWindow):
                     cap.release()
             except Exception:
                 pass
+
+    def _on_room_status(self, text: str, is_live: bool) -> None:
+        if self._face_mode in _FACE_COVER or not self._room_enabled:
+            return
+        self._room_box.set_status(text, is_live=is_live)
+        if not self._room_box.isVisible():
+            self._position_room_box()
+            self._room_box.show()
+            self._room_box.raise_()
+        self._sync_reactor_buttons()
 
     def _on_room_frame(self, data: bytes) -> None:
         if self._face_mode in _FACE_COVER:
@@ -16479,18 +17667,85 @@ class MainWindow(QMainWindow):
         self._sync_reactor_buttons()
 
     def _on_room_lost(self) -> None:
-        self._room_box.hide()
-        if self._earth_box is not None and self._earth_box.isVisible():
-            self._position_earth_box()
+        if self._room_strict_open and self._room_enabled and self._face_mode not in _FACE_COVER:
+            # Keep Room Watch visible so the user can reopen its settings gear.
+            self._room_box.set_status("CAM UNAVAILABLE", is_live=False)
+            if not self._room_box.isVisible():
+                self._position_room_box()
+                self._room_box.show()
+                self._room_box.raise_()
+        else:
+            self._room_box.hide()
+            if self._earth_box is not None and self._earth_box.isVisible():
+                self._position_earth_box()
         if self._face_mode in ("prep", "lock", "enroll", "reenroll"):
             self._face_fail_open("camera lost")
         self._sync_reactor_buttons()
+
+    def _position_room_settings(self) -> None:
+        ov = getattr(self, "_room_settings_ov", None)
+        cw = self.centralWidget()
+        if ov is None or cw is None:
+            return
+        ov.adjustSize()
+        rb = getattr(self, "_room_box", None)
+        if rb is not None and rb.isVisible():
+            # Prefer tucking right below the Room Watch box; fall back to its left.
+            x = rb.x() + rb.width() - ov.width()
+            y = rb.y() + rb.height() + 6
+            if y + ov.height() > cw.height() - 10:
+                x = rb.x() - ov.width() - 8
+                y = rb.y()
+            x = max(8, min(x, max(8, cw.width() - ov.width() - 8)))
+            y = max(8, min(y, max(8, cw.height() - ov.height() - 8)))
+            ov.move(x, y)
+        else:
+            self._centre_overlay(ov)
+
+    def _toggle_room_settings(self) -> None:
+        ov = getattr(self, "_room_settings_ov", None)
+        if ov is not None and ov.isVisible():
+            ov.hide()
+            return
+        if ov is None:
+            ov = RoomWatchSettingsOverlay(parent=self.centralWidget())
+            ov.applied.connect(self._on_room_settings_applied)
+            self._room_settings_ov = ov
+        else:
+            ov.refresh_devices()
+        self._position_room_settings()
+        ov.show()
+        ov.raise_()
+
+    def _apply_room_camera_change(self) -> None:
+        """Hot-swap the camera for Room Watch and active webcam feed without
+        interrupting or restarting the voice/audio pipeline."""
+        self._room_strict_open = True
+        self._room_gen += 1
+        self._cam_gen += 1
+        self._room_wake.set()
+        if self._room_enabled:
+            self._room_status_sig.emit("SWITCHING…", False)
+            if self._room_thread is None or not self._room_thread.is_alive():
+                self._room_start()
+        self._log.append_log(
+            "SYS: Camera switched — Room Watch and active camera updated without interrupting voice."
+        )
+
+    def _on_room_settings_applied(self, cam_changed: bool, mic_changed: bool) -> None:
+        if cam_changed:
+            self._apply_room_camera_change()
+        if mic_changed:
+            self._on_audio_devices_applied()
 
     def _room_close(self) -> None:
         """✕ pressed: hide the box and let go of the camera."""
         self._room_enabled = False
         self._room_live = False
         self._room_halt(0.0)
+        ov = getattr(self, "_room_settings_ov", None)
+        if ov is not None and ov.isVisible():
+            ov.hide()
         self._room_box.hide()
         if self._earth_box is not None and self._earth_box.isVisible():
             self._position_earth_box()
@@ -16515,6 +17770,7 @@ class MainWindow(QMainWindow):
         self._face_cam_sig.connect(self._on_face_cam)
         self._face_ready_sig.connect(self._on_face_ready)
         self._face_evt_sig.connect(self._on_face_evt)
+        self._face_box_sig.connect(self._face_overlay.set_face_box)
         self._face_stored = _face_stored_from(self._face_cfg)
         self._update_face_btn()
         if not self._face_cfg.get("enabled", True):
@@ -16547,6 +17803,14 @@ class MainWindow(QMainWindow):
             self._face_gate.set()
             QTimer.singleShot(0, self._ensure_default_workspace)
 
+    def _is_face_cover_active(self) -> bool:
+        ov = getattr(self, "_face_overlay", None)
+        return bool(
+            getattr(self, "_face_mode", "off")
+            in ("prep", "lock", "enroll", "reenroll", "unlocking")
+            or (ov is not None and ov.isVisible())
+        )
+
     def _face_lock_widgets(self) -> list:
         return [w for w in (getattr(self, "_right_panel", None),
                             getattr(self, "_mute_btn", None),
@@ -16564,6 +17828,12 @@ class MainWindow(QMainWindow):
                 for w in self._face_lock_widgets():
                     self._face_prev_enabled[w] = w.isEnabled()
                     w.setEnabled(False)
+            for attr in ("_left_panel", "_right_panel"):
+                panel = getattr(self, attr, None)
+                if panel is not None:
+                    if attr not in self._face_prev_visible:
+                        self._face_prev_visible[attr] = not panel.isHidden()
+                    panel.hide()
             self._room_box.hide()
             for attr in ("_news_video_panel", "_fx_graph_panel"):
                 panel = getattr(self, attr, None)
@@ -16579,6 +17849,17 @@ class MainWindow(QMainWindow):
             for w, was in self._face_prev_enabled.items():
                 w.setEnabled(was)
             self._face_prev_enabled = {}
+            prev_vis = getattr(self, "_face_prev_visible", {})
+            self._face_prev_visible = {}
+            for attr in ("_left_panel", "_right_panel"):
+                panel = getattr(self, attr, None)
+                if panel is not None and prev_vis.get(attr, False):
+                    if attr == "_left_panel":
+                        sb = getattr(self, "_stats_box", None)
+                        if sb is not None and sb.isHidden():
+                            continue
+                    panel.show()
+            self._position_corner_panels()
             for attr in ("_news_video_panel", "_fx_graph_panel"):
                 parked_key = f"_face_parked{attr}"
                 if getattr(self, parked_key, False):
@@ -16720,6 +18001,7 @@ class MainWindow(QMainWindow):
             self._face_last = now
             import numpy as np
             n, feat, fw = self._face_engine.analyse(frame)
+            self._face_box_sig.emit(self._face_engine.last_box)
             emit = self._face_evt_sig.emit
             if n == 0 or feat is None:
                 self._face_streak = 0
@@ -16855,21 +18137,24 @@ class MainWindow(QMainWindow):
 
     def _position_notification_panel(self) -> None:
         panel = getattr(self, "_notification_panel", None)
-        weather = getattr(self, "_weather_widget", None)
         cw = self.centralWidget()
-        if panel is None or weather is None or cw is None:
+        if panel is None or cw is None:
             return
+        header_bottom = 8
+        if hasattr(self, "_title_bar") and hasattr(self, "_header_w"):
+            header_bottom = self._title_bar.height() + self._header_w.height() + 8
         width = min(470, max(360, cw.width() - 24))
-        height = min(470, max(300, cw.height() - 24))
-        if weather.isVisible():
-            x = weather.x()
-            y = weather.y() + weather.height() + 8
-        else:
-            x = 16
-            y = self._title_bar.height() + self._header_w.height() + 12
-        x = min(max(0, x), max(0, cw.width() - width))
-        if y + height > cw.height():
-            y = max(0, cw.height() - height - 8)
+        max_h = max(220, cw.height() - header_bottom - 10)
+        height = min(470, max(300, cw.height() - 24), max_h)
+        anchor_x, bottom_y = _hud_notification_anchor(
+            cw,
+            getattr(self, "_stats_box", None),
+            getattr(self, "_left_panel", None),
+        )
+        x = min(max(0, anchor_x), max(0, cw.width() - width - 10))
+        y = max(header_bottom, bottom_y - height)
+        if y + height > cw.height() - 10:
+            y = max(0, cw.height() - height - 10)
         panel.setGeometry(x, y, width, height)
 
     # [AURA-FEATURE: parallel-orchestration]
@@ -16892,6 +18177,8 @@ class MainWindow(QMainWindow):
         if not get_notifications_config()["notifications_enabled"]:
             self.write_log("SYS: Notifications are turned off.")
             return
+        if hasattr(self, "_notification_toasts"):
+            self._notification_toasts.clear()
         self._notification_panel.enabled.blockSignals(True)
         self._notification_panel.enabled.setChecked(True)
         self._notification_panel.enabled.blockSignals(False)
@@ -16938,7 +18225,7 @@ class MainWindow(QMainWindow):
         settings = save_notifications_config({"notifications_enabled": bool(enabled)})
         self._notification_center.update_config(settings)
         self._notification_toasts.timeout_seconds = settings["toast_timeout_seconds"]
-        self._notification_toasts.max_visible = settings["max_visible_toasts"]
+        self._notification_toasts.max_visible = 1
         if enabled:
             self._notification_center.listener.start()
         else:
@@ -16959,10 +18246,11 @@ class MainWindow(QMainWindow):
             pass
         if not self.isVisible() or self.isMinimized() or self._face_mode in _FACE_COVER:
             return
-        if notification.category != "model_router":
-            self._notification_toasts.enqueue(notification)
         if self._notification_panel.isVisible():
             self._notification_panel.refresh()
+            return
+        if notification.category != "model_router":
+            self._notification_toasts.enqueue(notification)
 
     def _on_notification_unavailable(self, reason: str) -> None:
         if self._notification_warning_shown or not get_notifications_config()[
@@ -17026,7 +18314,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_earth_widget(self) -> None:
         b = getattr(self, "_earth_box", None)
-        if b is None:
+        if b is None or self._is_face_cover_active():
             return
         if b.isVisible():
             self._earth_user_closed = True
@@ -17272,13 +18560,22 @@ class MainWindow(QMainWindow):
     # _browser_log_tap(). Both end in _on_browser_cmd(), which runs on the Qt
     # thread. Plugins and worker threads can use AuraUI.open_in_browser() etc.,
     # which go through _browser_cmd_sig like every other panel.
+    def _has_in_app_browser(self) -> bool:
+        return bool(
+            HAVE_WEB
+            or (not getattr(self, "_edge_broken", False) and _edge_available())
+        )
+
     def _ensure_browser(self, backend: str = "qt"):
-        """The browser window for an engine: "qt" = built-in Chromium (always
-        there), "edge" = Windows' Edge engine (only when it is installed)."""
-        if not HAVE_WEB:
-            self._log.append_log("ERR: The in-app browser needs the QtWebEngine "
-                                 "package — run: pip install PyQt6-WebEngine")
-            return None
+        """The browser window for an engine: "qt" = built-in Chromium,
+        "edge" = Windows' Edge engine (only when it is installed)."""
+        if backend == "edge" and (getattr(self, "_edge_broken", False) or not _edge_available()):
+            backend = "qt"
+        if backend == "qt" and not HAVE_WEB:
+            if not getattr(self, "_edge_broken", False) and _edge_available():
+                backend = "edge"
+            else:
+                return None
         if backend == "edge":
             if self._edge_win is None:
                 w = AuraBrowserWindow(self, backend="edge")
@@ -17355,7 +18652,10 @@ class MainWindow(QMainWindow):
     def _open_in(self, backend: str, url: str, fallback: str, label: str) -> None:
         win = self._ensure_browser(backend)
         if win is None:
+            if url and label != "CAD preview":
+                _open_system_browser_silently(url)
             return
+        backend = getattr(win, "_backend", backend)
         if backend == "qt" and label == "CAD preview":
             try:
                 win.view.page().settings().setAttribute(
@@ -17379,15 +18679,18 @@ class MainWindow(QMainWindow):
         self._log.append_log(f"SYS: Opening {label} inside {self._assistant_name}{engine}.")
 
     def _on_edge_failed(self, why: str) -> None:
-        """The Edge engine would not start: say why and carry on in the built-in one."""
+        """The Edge engine would not start: carry on in the built-in one or system browser."""
         self._edge_broken = True
-        self._log.append_log(f"ERR: Edge engine could not start ({why}). "
-                             "Using the built-in browser instead.")
         last = self._edge_last
         if self._edge_win is not None:
             self._edge_win.close()
-        if last:
-            self._open_in("qt", *last)
+        if HAVE_WEB:
+            self._log.append_log(f"ERR: Edge engine could not start ({why}). "
+                                 "Using the built-in browser instead.")
+            if last:
+                self._open_in("qt", *last)
+        elif last and last[0]:
+            _open_system_browser_silently(last[0])
 
     def _on_edge_requested(self, url: str) -> None:
         """'PLAY HERE · EDGE ENGINE' pressed in the built-in browser's notice."""
@@ -17398,7 +18701,7 @@ class MainWindow(QMainWindow):
     def _browser_handle_text(self, text: str, voice: bool = False) -> bool:
         """True when `text` was an in-app browser command and has been handled
         here, so the caller must not pass it on to the assistant."""
-        if not HAVE_WEB or not getattr(self, "_ready", True):
+        if not getattr(self, "_ready", True):
             return False
         if getattr(self, "_face_mode", None) in _FACE_COVER:
             return False
@@ -18077,6 +19380,12 @@ class MainWindow(QMainWindow):
         cw = self.centralWidget()
         if cw is None:
             return
+        if self._is_face_cover_active():
+            for attr in ("_left_panel", "_right_panel"):
+                panel = getattr(self, attr, None)
+                if panel is not None and panel.isVisible():
+                    panel.hide()
+            return
         header_bottom = 0
         if hasattr(self, "_title_bar") and hasattr(self, "_header_w"):
             header_bottom = self._title_bar.height() + self._header_w.height() + 8
@@ -18088,7 +19397,7 @@ class MainWindow(QMainWindow):
             lh = max(126, lp.sizeHint().height() or 146)
             ly = max(header_bottom, cw.height() - lh - 10)
             lp.setGeometry(10, ly, lw, lh)
-            vis = bool(sb is not None and sb.isVisible())
+            vis = bool(sb is not None and not sb.isHidden())
             lp.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not vis)
             if vis:
                 lp.show()
@@ -18102,8 +19411,20 @@ class MainWindow(QMainWindow):
             ry = max(header_bottom, cw.height() - rh - 10)
             rp.setGeometry(rx, ry, rw, rh)
             rp.raise_()
+        MainWindow._reposition_notifications(self)
+
+    def _reposition_notifications(self) -> None:
+        """Keep live toasts and the notification panel aligned beside System Stats."""
+        toasts = getattr(self, "_notification_toasts", None)
+        if toasts is not None:
+            toasts.reposition()
+        notif_panel = getattr(self, "_notification_panel", None)
+        if notif_panel is not None and notif_panel.isVisible():
+            self._position_notification_panel()
 
     def _toggle_stats_box(self) -> None:
+        if self._is_face_cover_active():
+            return
         sb = getattr(self, "_stats_box", None)
         lp = getattr(self, "_left_panel", None)
         if sb is None:
@@ -18116,6 +19437,7 @@ class MainWindow(QMainWindow):
                 lp.show()
                 lp.raise_()
                 self._position_corner_panels()
+        MainWindow._reposition_notifications(self)
         self._sync_reactor_buttons()
 
     def _toggle_news_panel(self) -> None:
@@ -18260,9 +19582,12 @@ class MainWindow(QMainWindow):
         # Face-unlock screen covers the whole window
         if hasattr(self, '_face_overlay') and self._face_overlay.isVisible():
             self._face_overlay.setGeometry(cw.rect())
+            self._face_overlay.raise_()
         # Room-watch box — top-right, below the header buttons
         if hasattr(self, '_room_box') and self._room_box.isVisible():
             self._position_room_box()
+        if getattr(self, '_room_settings_ov', None) is not None and self._room_settings_ov.isVisible():
+            self._position_room_settings()
         if hasattr(self, '_earth_box') and self._earth_box is not None and self._earth_box.isVisible():
             self._position_earth_box()
         # Clipboard panel — bottom-center
@@ -18271,10 +19596,7 @@ class MainWindow(QMainWindow):
         # Weather widget — top-left by default, clamped inside if dragged
         if hasattr(self, '_weather_widget') and self._weather_widget.isVisible():
             self._weather_widget.reposition()
-        if hasattr(self, '_notification_toasts'):
-            self._notification_toasts.reposition()
-        if hasattr(self, '_notification_panel') and self._notification_panel.isVisible():
-            self._position_notification_panel()
+        self._reposition_notifications()
         # Quick drawer — reposition if open
         if hasattr(self, '_quick_drawer') and self._quick_drawer.isVisible():
             self._position_quick_drawer()
@@ -20131,7 +21453,11 @@ class MainWindow(QMainWindow):
         if b is None:
             return False
         try:
-            return bool(b.isVisible() and getattr(b, "_maximized", False))
+            if not b.isVisible():
+                return False
+            if hasattr(b, "_fullscreen"):
+                return bool(b._fullscreen)
+            return bool(getattr(b, "_maximized", False))
         except RuntimeError:
             return False
 
@@ -21591,12 +22917,23 @@ class AuraUI:
         """Thread-safe: take the gate down."""
         self._win._confirm_hide_sig.emit()
 
-    def open_in_browser(self, target: str) -> None:
+    def can_use_in_app_browser(self) -> bool:
+        """Thread-safe: True when at least one embedded browser backend is available."""
+        return bool(
+            getattr(self._win, "_ready", True)
+            and self._win._has_in_app_browser()
+        )
+
+    def open_in_browser(self, target: str) -> bool:
         """Thread-safe: open a website (name, domain or URL) in the floating
-        in-app browser instead of the PC's browser."""
+        in-app browser instead of the PC's browser. Returns True when handled
+        by the built-in browser, or False when embedded browser libraries are
+        unavailable."""
         url, fallback, _kind = _resolve_site(target or "")
-        if url:
-            self._win._browser_cmd_sig.emit("open", url, fallback, str(target)[:60])
+        if not url or not self.can_use_in_app_browser():
+            return False
+        self._win._browser_cmd_sig.emit("open", url, fallback, str(target)[:60])
+        return True
 
     def open_local_file_in_browser(self, target: str) -> None:
         """Thread-safe local viewer entry point; remote file URLs are refused."""
@@ -21620,12 +22957,17 @@ class AuraUI:
         """Thread-safe, allowlisted command channel to the local CAD page."""
         self._win._cad_viewer_command_sig.emit(str(command or "").casefold())
 
-    def search_in_browser(self, query: str, site: str = "google") -> None:
-        """Thread-safe: run a web search in the in-app browser."""
+    def search_in_browser(self, query: str, site: str = "google") -> bool:
+        """Thread-safe: run a web search in the in-app browser. Returns True
+        when handled by the built-in browser, or False when embedded browser
+        libraries are unavailable."""
         key = (site or "google").strip().lower()
         tpl = _BR_SEARCH_URLS.get(key, _BR_SEARCH_URLS["google"])
+        if not self.can_use_in_app_browser():
+            return False
         self._win._browser_cmd_sig.emit(
             "search", tpl.format(q=quote_plus(query or "")), "", f"{query} ({key})"[:80])
+        return True
 
     def close_browser(self) -> None:
         """Thread-safe: close the in-app browser (this also stops playback)."""

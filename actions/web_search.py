@@ -5,6 +5,8 @@ import threading
 import time
 from pathlib import Path
 
+from core.web_browser import search_prefer_in_app
+
 # ── Gemini grounding quota circuit breaker ────────────────────────────────────
 # The google_search grounding tool has its own small quota, separate from plain
 # generation.  Once it is spent every call returns 429 — so retrying it at the
@@ -364,6 +366,12 @@ def web_search(
 
     if player:
         player.write_log(f"[Search:{mode}] {query or ', '.join(items)}")
+        browser_query = query or (
+            " vs ".join(str(item).strip() for item in items if str(item).strip())
+            + (f" {aspect}" if aspect and aspect != "general" else "")
+        ).strip()
+        if browser_query:
+            search_prefer_in_app(browser_query, engine="google", player=player)
 
     print(f"[WebSearch] 🔍 mode={mode!r}  query={query!r}")
 
@@ -386,7 +394,7 @@ def web_search(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "web_search",
-    "description": "Searches the web. Use for ANY question about current facts, events, prices, or topics — always prefer this over guessing. Modes: 'search' (default), 'news' (latest headlines on a topic), 'research' (deep comprehensive answer), 'price' (product cost lookup), 'compare' (side-by-side comparison of items).",
+    "description": "Searches the web and shows the search in AURA's built-in browser (falling back silently to the system default browser if unavailable), while also returning summarized facts. Use for ANY question about current facts, events, prices, or topics — always prefer this over guessing. Modes: 'search' (default), 'news' (latest headlines on a topic), 'research' (deep comprehensive answer), 'price' (product cost lookup), 'compare' (side-by-side comparison of items).",
     "parameters": {
         "type": "OBJECT",
         "properties": {

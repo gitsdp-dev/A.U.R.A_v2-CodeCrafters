@@ -603,6 +603,25 @@ def save_output_device(name: str) -> None:
     _patch_config(output_device=(name or "").strip())
 
 
+def get_camera_device() -> tuple[int, str]:
+    """Selected camera (index, name). Name may be '' for legacy index-only configs."""
+    cfg = load_api_keys()
+    try:
+        index = max(0, int(cfg.get("camera_index", 0)))
+    except (TypeError, ValueError):
+        index = 0
+    name = (cfg.get("camera_name", "") or "").strip()
+    return index, name
+
+
+def save_camera_device(index: int, name: str = "") -> None:
+    """Persist selected camera index (backward compatible) and display name."""
+    _patch_config(
+        camera_index=max(0, int(index)),
+        camera_name=(name or "").strip(),
+    )
+
+
 def get_memory_config() -> dict:
     """Return bounded long-term-memory settings with safe defaults."""
     raw = load_api_keys().get("memory", {})
