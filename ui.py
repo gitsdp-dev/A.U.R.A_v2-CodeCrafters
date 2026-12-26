@@ -368,12 +368,39 @@ _FACE_MODEL_MIN_BYTES = 100_000
 _FACE_THRESH    = 0.38     # cosine similarity needed to count as "same person" (SFace default 0.363)
 _FACE_NEED      = 3        # consecutive matching checks required before unlocking
 _FACE_ENROLL_N  = 8        # face samples captured during enrolment
-# YuNet reports face width in a 640-pixel-wide working frame. These bounds
-# approximate a 1-3 m seating range for a typical 60-degree webcam.
-_FACE_MIN_WIDTH = 32       # farther than roughly 3 m: reject
-_FACE_MAX_WIDTH = 400       # nearer than roughly 20-30 cm: reject
+# YuNet reports face width in a 640-pixel-wide working frame. Assuming a
+# typical ~60-degree horizontal FOV webcam (fx ≈ 554 px at 640 px width) and
+# ~15 cm adult face width, >= 83 px corresponds to roughly 0-1 m from the camera.
+_FACE_MIN_WIDTH = 83       # farther than roughly 1 m: reject
+_FACE_MAX_WIDTH = 640      # full working width: allow up to 0 m (no too-close cutoff)
+# Normalized frame-center bounds for someone sitting in the chair in front of
+# the PC or laptop (rejects passers-by at the edges or out-of-position faces).
+_FACE_SEAT_X_MIN = 0.25
+_FACE_SEAT_X_MAX = 0.75
+_FACE_SEAT_Y_MIN = 0.15
+_FACE_SEAT_Y_MAX = 0.80
 # Modes in which the lock/enrol overlay covers the window.
 _FACE_COVER = ("pending", "prep", "lock", "enroll", "reenroll", "unlocking")
+
+
+def _face_position_issue(
+    fw: int, box: tuple[float, float, float, float] | None
+) -> str | None:
+    """Return a warning message if the face is outside the 0-1 m seated chair zone."""
+    if fw < _FACE_MIN_WIDTH:
+        return "MOVE CLOSER — FACE MUST BE WITHIN 1 METRE"
+    if fw > _FACE_MAX_WIDTH:
+        return "MOVE BACK — FACE IS TOO CLOSE"
+    if box is not None:
+        nx, ny, nw, nh = box
+        cx = nx + nw * 0.5
+        cy = ny + nh * 0.5
+        if not (
+            _FACE_SEAT_X_MIN <= cx <= _FACE_SEAT_X_MAX
+            and _FACE_SEAT_Y_MIN <= cy <= _FACE_SEAT_Y_MAX
+        ):
+            return "SIT IN THE CHAIR IN FRONT OF THE CAMERA"
+    return None
 
 
 def _face_cfg_load() -> dict:
@@ -512,11 +539,24 @@ class _FaceEngine:
             if faces is None or len(faces) == 0:
                 self.last_box = None
                 return 0, None, 0
-            good = [f for f in faces if float(f[14]) >= 0.8 and float(f[2]) >= 32.0]
+            min_det_w = 32.0 * w / 640.0
+            good = [f for f in faces if float(f[14]) >= 0.8 and float(f[2]) >= min_det_w]
             if not good:
                 self.last_box = None
                 return 0, None, 0
             best = max(good, key=lambda f: float(f[2]) * float(f[3]))
+            box = (
+                float(best[0]) / w,
+                float(best[1]) / h,
+                float(best[2]) / w,
+                float(best[3]) / h,
+            )
+            fw = int(best[2] * 640 / w)
+            self.last_box = box
+            # Do not run SFace recognition unless a single face is in the
+            # 0-1 m seated chair zone.
+            if len(good) != 1 or _face_position_issue(fw, box) is not None:
+                return len(good), None, fw
             aligned = self._rec.alignCrop(frame, best)
             feat = self._rec.feature(aligned)
         feat = np.asarray(feat, dtype=np.float32).reshape(-1)
@@ -524,13 +564,54 @@ class _FaceEngine:
         if nrm <= 0.0:
             self.last_box = None
             return 0, None, 0
-        self.last_box = (
-            float(best[0]) / w,
-            float(best[1]) / h,
-            float(best[2]) / w,
-            float(best[3]) / h,
-        )
-        return len(good), feat / nrm, int(best[2] * 640 / w)
+        return len(good), feat / nrm, fw
+
+    def detect_all_faces(self, frame, min_embed_width_640: int = 40):
+        """Return ``[(norm_box, unit_embedding_or_None, width_at_640), ...]``
+        for every detected face in ``frame`` regardless of count or seated zone.
+
+        Reuses the already-loaded YuNet/SFace models under ``self._lock`` for
+        Room Watch intruder alerts without altering face-unlock behaviour.
+        """
+        import cv2
+        import numpy as np
+        if not self.ready or self._det is None or self._rec is None:
+            return []
+        h, w = frame.shape[:2]
+        if h <= 0 or w <= 0:
+            return []
+        if w > 640:
+            frame = cv2.resize(frame, (640, max(1, int(h * 640 / w))))
+            h, w = frame.shape[:2]
+        results = []
+        with self._lock:
+            self._det.setInputSize((w, h))
+            _ret, faces = self._det.detect(frame)
+            if faces is None or len(faces) == 0:
+                return []
+            min_det_w = 24.0 * w / 640.0
+            for f in faces:
+                if float(f[14]) < 0.7 or float(f[2]) < min_det_w:
+                    continue
+                box = (
+                    float(f[0]) / w,
+                    float(f[1]) / h,
+                    float(f[2]) / w,
+                    float(f[3]) / h,
+                )
+                fw = int(f[2] * 640 / w)
+                if fw < int(min_embed_width_640):
+                    results.append((box, None, fw))
+                    continue
+                try:
+                    aligned = self._rec.alignCrop(frame, f)
+                    feat = np.asarray(self._rec.feature(aligned), dtype=np.float32).reshape(-1)
+                    nrm = float(np.linalg.norm(feat))
+                    unit = (feat / nrm) if nrm > 0.0 else None
+                except Exception:
+                    unit = None
+                results.append((box, unit, fw))
+        return results
 
 
 class C:
@@ -635,7 +716,7 @@ def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
                         s2 = s2.replace(o, n)
                 if s2 != ss:
                     w.setStyleSheet(s2)
-            if w.objectName() == "EarthWidget":
+            if w.objectName() == "EarthWidget" and not w.isWindow():
                 w.setStyleSheet(
                     "QWidget#EarthWidget { background: transparent; border: none; }"
                 )
@@ -4526,17 +4607,17 @@ class FaceLockOverlay(QWidget):
             self._btn.setText("CONTINUE WITHOUT FACE UNLOCK")
             self._btn_timer.start(15000)
         elif mode == "lock":
-            self.set_status("LOCKED — LOOK AT THE CAMERA", C.PRI)
+            self.set_status("LOCKED — SIT IN FRONT OF CAMERA (0–1 M)", C.PRI)
             self._btn.setText("ENTER WITHOUT FACE (THIS TIME ONLY)")
             if allow_skip:
                 self._btn_timer.start(20000)
         elif mode == "enroll":
-            self.set_status("FIRST-TIME SETUP — LOOK STRAIGHT AT THE CAMERA", C.PRI)
+            self.set_status("FIRST-TIME SETUP — SIT IN FRONT OF CAMERA (0–1 M)", C.PRI)
             self._btn.setText("SKIP — DON'T USE FACE UNLOCK")
             self._bar.show()
             self._btn.show()
         elif mode == "reenroll":
-            self.set_status("RE-ENROLLING — LOOK STRAIGHT AT THE CAMERA", C.PRI)
+            self.set_status("RE-ENROLLING — SIT IN FRONT OF CAMERA (0–1 M)", C.PRI)
             self._btn.setText("CANCEL")
             self._bar.show()
             self._btn.show()
@@ -4980,6 +5061,21 @@ class SetupOverlay(QWidget):
         form_layout.addLayout(os_row)
         self._sel(detected)
 
+        _separator(form_layout)
+        form_layout.addWidget(_lbl("ROOM WATCH ALERTS (OPTIONAL)", 8, color=C.TEXT_DIM,
+                                   align=Qt.AlignmentFlag.AlignLeft))
+        self._room_alerts_btn = QPushButton("◈  ROOM WATCH ALERTS (TELEGRAM)")
+        self._room_alerts_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._room_alerts_btn.setFixedHeight(29)
+        self._room_alerts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._room_alerts_btn.setStyleSheet(f"""
+            QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED};
+                border: 1px solid {C.BORDER}; border-radius: 0px; padding: 2px 8px; }}
+            QPushButton:hover {{ border-color: {C.PRI}; color: {C.PRI}; }}
+        """)
+        self._room_alerts_btn.clicked.connect(self._open_room_alerts_dialog)
+        form_layout.addWidget(self._room_alerts_btn)
+
         self._init_btn = QPushButton(
             "▸  SAVE CHANGES" if self._already_configured
             else "▸  INITIALISE SYSTEMS"
@@ -5050,6 +5146,17 @@ class SetupOverlay(QWidget):
         self._continue_btn.clicked.connect(self.finished.emit)
         status_layout.addWidget(self._continue_btn)
         self._stack.addWidget(self._status_page)
+
+    def _open_room_alerts_dialog(self):
+        try:
+            from core.room_watch_alerts.ui_dialog import RoomWatchAlertsDialog
+            dlg = RoomWatchAlertsDialog(
+                self,
+                face_enrolled_check=lambda: _face_stored_from(_face_cfg_load()) is not None,
+            )
+            dlg.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Room Watch Alerts", f"Could not open alerts dialog: {exc}")
 
     def _sel(self, key: str):
         self._sel_os = key
@@ -6102,6 +6209,10 @@ class CustomizeOverlay(QWidget):
         qa.addWidget(permissions_btn, 2)
         v.addLayout(qa)
 
+        alerts_btn = _button("◈  ROOM WATCH ALERTS (TELEGRAM)")
+        alerts_btn.clicked.connect(self._open_room_alerts_from_customize)
+        v.addWidget(alerts_btn)
+
         # ── 1b · Gemini API Key ──────────────────────────────────────────────
         from memory.config_manager import get_gemini_key
         v = _section("Gemini API Key")
@@ -6477,6 +6588,22 @@ class CustomizeOverlay(QWidget):
         self._swatch.setStyleSheet(
             f"background: {c}; border: 1px solid {C.BORDER_A}; border-radius: 0px;"
         )
+
+    def _open_room_alerts_from_customize(self) -> None:
+        parent_win = self.window()
+        opener = getattr(parent_win, "_open_room_watch_alerts", None)
+        if callable(opener):
+            opener()
+            return
+        try:
+            from core.room_watch_alerts.ui_dialog import RoomWatchAlertsDialog
+            dlg = RoomWatchAlertsDialog(
+                self,
+                face_enrolled_check=lambda: _face_stored_from(_face_cfg_load()) is not None,
+            )
+            dlg.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Room Watch Alerts", f"Could not open alerts dialog: {exc}")
 
     def _on_auth_type_picked(self, mode: str) -> None:
         self._presence_auth_type = mode
@@ -7289,14 +7416,14 @@ class _HudOverlay(QWidget):
 
     def hideEvent(self, e):
         p = self.parentWidget()
-        if p is not None:
+        if p is not None and not self.isWindow():
             # Repaint exactly what we were covering, before we stop covering it.
             p.update(self.geometry())
         super().hideEvent(e)
 
     def closeEvent(self, e):
         p = self.parentWidget()
-        if p is not None:
+        if p is not None and not self.isWindow():
             p.update(self.geometry())
         super().closeEvent(e)
 
@@ -7528,8 +7655,12 @@ class RoomWatchSettingsOverlay(_HudOverlay):
     _mics_loaded = pyqtSignal(list)
     _OW = 356
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, *, floating: bool = False):
+        if floating:
+            super().__init__(parent)
+            self.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        else:
+            super().__init__(parent)
         self.setObjectName("RoomWatchSettingsOverlay")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(
@@ -7720,6 +7851,27 @@ class RoomWatchSettingsOverlay(_HudOverlay):
         btn_row.addWidget(cancel)
         lay.addLayout(btn_row)
 
+        alerts_row_btn = QPushButton("◈  TELEGRAM ALERTS…")
+        alerts_row_btn.setFixedHeight(24)
+        alerts_row_btn.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        alerts_row_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        alerts_row_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(8, 6, 4, 210);
+                color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER_A};
+                border-radius: 0px;
+                letter-spacing: 1px;
+            }}
+            QPushButton:hover {{
+                color: {C.PRI};
+                border-color: {C.PRI};
+                background: {C.PRI_GHO};
+            }}
+        """)
+        alerts_row_btn.clicked.connect(self._open_alerts_dialog)
+        lay.addWidget(alerts_row_btn)
+
         self._mics_loaded.connect(self._populate_mics)
         self._saved_mic = ""
         self.refresh_devices()
@@ -7822,6 +7974,12 @@ class RoomWatchSettingsOverlay(_HudOverlay):
                     pass
 
             threading.Thread(target=_load, daemon=True, name="room-mic-list").start()
+
+    def _open_alerts_dialog(self) -> None:
+        parent_win = self.parentWidget() if self.isWindow() else self.window()
+        opener = getattr(parent_win, "_open_room_watch_alerts", None)
+        if callable(opener):
+            opener()
 
     def _apply(self) -> None:
         from memory.config_manager import (
@@ -8899,8 +9057,15 @@ def _notification_color(priority: int) -> str:
 class NotificationDetailCard(QFrame):
     """Expanded floating view of one notification."""
 
-    def __init__(self, notification: Notification, on_close, on_minimize, parent=None):
-        super().__init__(parent)
+    def __init__(self, notification: Notification, on_close, on_minimize,
+                 parent=None, *, floating: bool = False):
+        if floating:
+            super().__init__(
+                parent,
+                Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint,
+            )
+        else:
+            super().__init__(parent)
         self.notification = notification
         self.setFixedSize(430, 300)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -9160,17 +9325,25 @@ class NotificationToastManager:
         self._sync_list_box()
         self.reposition()
 
-    def maximize(self, notification: Notification) -> None:
+    def maximize(self, notification: Notification, *, floating: bool = False) -> None:
         toast = self._visible.get(notification.id)
         if notification.id in self._details:
+            if floating:
+                self._details[notification.id].raise_()
             return
         if toast is not None:
             toast.hide()
+        card_parent = (
+            self.parent.window()
+            if floating and self.parent is not None
+            else self.parent
+        )
         card = NotificationDetailCard(
             notification,
             lambda: self.dismiss(notification.id),
             lambda: self.minimize(notification.id),
-            self.parent,
+            card_parent,
+            floating=floating,
         )
         self._details[notification.id] = card
         self._position_detail(card)
@@ -9229,7 +9402,10 @@ class NotificationToastManager:
         anchor_x, bottom_y = self._anchor()
         x = min(max(0, anchor_x), max(0, self.parent.width() - card.width() - 10))
         y = max(8, bottom_y - card.height())
-        card.move(x, y)
+        if card.isWindow() and self.parent is not None:
+            card.move(self.parent.mapToGlobal(QPoint(x, y)))
+        else:
+            card.move(x, y)
 
     def _show_queued(self) -> None:
         while self._queue and len(self._visible) < 1:
@@ -9306,8 +9482,15 @@ class NotificationListPanel(QFrame):
     close_requested = pyqtSignal()
 
     def __init__(self, center: NotificationCenter, on_toggle, on_maximize,
-                 on_clear=None, on_tasks=None, parent=None):
-        super().__init__(parent)
+                 on_clear=None, on_tasks=None, parent=None, *,
+                 floating: bool = False):
+        if floating:
+            super().__init__(
+                parent,
+                Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint,
+            )
+        else:
+            super().__init__(parent)
         self.center = center
         self.on_toggle = on_toggle
         self.on_maximize = on_maximize
@@ -16867,6 +17050,7 @@ class MainWindow(QMainWindow):
     # [AURA-FEATURE: presence-awareness]
     _presence_card_sig = pyqtSignal(str, str, str, int)
     _show_window_sig = pyqtSignal()
+    _wake_hud_sig = pyqtSignal()
     _background_shown_sig = pyqtSignal()
     _background_hidden_sig = pyqtSignal()
     _background_reply_sig = pyqtSignal(str)
@@ -17122,6 +17306,7 @@ class MainWindow(QMainWindow):
         self._log_sig.connect(self._log.append_log)
         self._log_sig.connect(self._browser_log_tap)       # spoken "… in you" commands
         self._show_window_sig.connect(self._bring_to_front)
+        self._wake_hud_sig.connect(self._wake_main_hud)
         self._background_reply_sig.connect(self._background_orb.set_reply)
         self._background_transcript_sig.connect(
             self._background_orb.set_transcript
@@ -17209,9 +17394,11 @@ class MainWindow(QMainWindow):
         self._earth_hidden_wins = []          # [(panel, QRect)] top-level panels parked by us
         self._earth_content_above = False     # response box was stacked above God's Eye
         if EarthWidget is not None:
-            self._earth_box = EarthWidget(self.centralWidget())
+            self._earth_box = EarthWidget(self.centralWidget(), floating=True)
             self._earth_box.on_close = self._earth_close
-            if not self._background_mode:
+            # Floating OSIRIS is a top-level window; defer showing it until
+            # MainWindow itself is shown so it never floats alone on startup.
+            if not self._background_mode and not self._earth_box.isWindow():
                 self._earth_box.show()
                 self._position_earth_box()
             # React the moment it maximises / restores / closes (resize + show/hide);
@@ -17256,6 +17443,17 @@ class MainWindow(QMainWindow):
             print(f"[FaceUnlock] Init error: {e}")
             self._face_mode = "off"
             self._face_gate.set()
+        self._room_alerts = None
+        try:
+            from core.room_watch_alerts.service import RoomWatchAlertService
+            from memory.config_manager import get_room_watch_alerts_config
+            self._room_alerts = RoomWatchAlertService(
+                config_loader=get_room_watch_alerts_config,
+                enrolled_provider=lambda: self._face_stored,
+                face_engine=self._face_engine,
+            )
+        except Exception:
+            self._room_alerts = None
         if not self._background_mode:
             self._room_start()
 
@@ -17283,10 +17481,11 @@ class MainWindow(QMainWindow):
         self._notification_panel = NotificationListPanel(
             self._notification_center,
             self._toggle_notifications,
-            self._notification_toasts.maximize,
+            lambda n: self._notification_toasts.maximize(n, floating=True),
             self._clear_notifications,
             self.show_orchestration_monitor,
-            self.centralWidget(),
+            self,
+            floating=True,
         )
         self._notification_panel.hide()
         self._orch_monitor = OrchestrationMonitorWidget(parent=self.centralWidget())
@@ -17354,13 +17553,13 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._validate_existing_desktop_shortcut)
 
     def _publish_model_router_notice(self, message: str) -> None:
-        """Publish neutral model notices through the existing notification center."""
+        """Publish model selection notices through the existing notification center."""
         from core.notifications.bus import notification_bus
 
         notification_bus.publish(Notification(
             source="app",
             app_name="A.U.R.A.",
-            title="Assistant update",
+            title="Model selected",
             body=str(message),
             priority=15,
             category="model_router",
@@ -17623,6 +17822,9 @@ class MainWindow(QMainWindow):
                         if okf:
                             self._cam_frame_sig.emit(fbuf.tobytes())
                     self._face_on_frame(frame)
+                    alerts = getattr(self, "_room_alerts", None)
+                    if alerts is not None and alerts.enabled and not face_active:
+                        alerts.submit_frame(frame)
                 except Exception as e:
                     print(f"[RoomWatch] Frame error: {e}")
                 if not quit_ev.is_set() and self._room_gen == cur_gen:
@@ -17698,9 +17900,34 @@ class MainWindow(QMainWindow):
                 y = rb.y()
             x = max(8, min(x, max(8, cw.width() - ov.width() - 8)))
             y = max(8, min(y, max(8, cw.height() - ov.height() - 8)))
-            ov.move(x, y)
+            if ov.isWindow():
+                ov.move(cw.mapToGlobal(QPoint(x, y)))
+            else:
+                ov.move(x, y)
+        elif ov.isWindow():
+            x = max(8, (cw.width() - ov.width()) // 2)
+            y = max(8, (cw.height() - ov.height()) // 2)
+            ov.move(cw.mapToGlobal(QPoint(x, y)))
         else:
             self._centre_overlay(ov)
+
+    def _raise_room_settings_if_visible(self) -> None:
+        ov = getattr(self, "_room_settings_ov", None)
+        if ov is not None and ov.isWindow() and ov.isVisible():
+            ov.raise_()
+
+    def _open_room_watch_alerts(self) -> None:
+        try:
+            from core.room_watch_alerts.ui_dialog import RoomWatchAlertsDialog
+            alerts = getattr(self, "_room_alerts", None)
+            dlg = RoomWatchAlertsDialog(
+                self,
+                face_enrolled_check=lambda: self._face_stored is not None and len(self._face_stored) > 0,
+                on_changed=(alerts.reload_config if alerts is not None else None),
+            )
+            dlg.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Room Watch Alerts", f"Could not open alerts dialog: {exc}")
 
     def _toggle_room_settings(self) -> None:
         ov = getattr(self, "_room_settings_ov", None)
@@ -17708,7 +17935,7 @@ class MainWindow(QMainWindow):
             ov.hide()
             return
         if ov is None:
-            ov = RoomWatchSettingsOverlay(parent=self.centralWidget())
+            ov = RoomWatchSettingsOverlay(parent=self, floating=True)
             ov.applied.connect(self._on_room_settings_applied)
             self._room_settings_ov = ov
         else:
@@ -17840,6 +18067,16 @@ class MainWindow(QMainWindow):
                 if panel is not None and not getattr(panel, "_closed", True) and panel.isVisible():
                     panel.hide()
                     setattr(self, f"_face_parked{attr}", True)
+            earth_box = getattr(self, "_earth_box", None)
+            if earth_box is not None and earth_box.isWindow() and earth_box.isVisible():
+                earth_box.hide()
+                self._face_parked_earth_box = True
+            notif_panel = getattr(self, "_notification_panel", None)
+            if notif_panel is not None and notif_panel.isWindow() and notif_panel.isVisible():
+                notif_panel.hide()
+            room_settings = getattr(self, "_room_settings_ov", None)
+            if room_settings is not None and room_settings.isWindow() and room_settings.isVisible():
+                room_settings.hide()
             ov.setGeometry(self.centralWidget().rect())
             ov.show()
             ov.raise_()
@@ -17868,6 +18105,14 @@ class MainWindow(QMainWindow):
                     if panel is not None and not getattr(panel, "_closed", True):
                         panel.show()
                         panel.raise_()
+            if getattr(self, "_face_parked_earth_box", False):
+                self._face_parked_earth_box = False
+                earth_box = getattr(self, "_earth_box", None)
+                if (earth_box is not None and earth_box.isWindow()
+                        and not getattr(self, "_earth_user_closed", False)):
+                    earth_box.show()
+                    self._position_earth_box()
+                    earth_box.raise_()
 
     def _on_face_cam(self, ok: bool) -> None:
         """First camera check result (main thread)."""
@@ -18003,7 +18248,7 @@ class MainWindow(QMainWindow):
             n, feat, fw = self._face_engine.analyse(frame)
             self._face_box_sig.emit(self._face_engine.last_box)
             emit = self._face_evt_sig.emit
-            if n == 0 or feat is None:
+            if n == 0:
                 self._face_streak = 0
                 emit("info", 0, "NO FACE DETECTED — LOOK AT THE CAMERA")
                 return
@@ -18015,13 +18260,14 @@ class MainWindow(QMainWindow):
                     self._face_streak = 0
                     emit("warn", 0, "ONLY ONE PERSON IN FRAME, PLEASE")
                     return
-                if fw < _FACE_MIN_WIDTH:
+                issue = _face_position_issue(fw, self._face_engine.last_box)
+                if issue:
                     self._face_streak = 0
-                    emit("warn", 0, "MOVE CLOSER — FACE MUST BE WITHIN 3 METRES")
+                    emit("warn", 0, issue)
                     return
-                if fw > _FACE_MAX_WIDTH:
+                if feat is None:
                     self._face_streak = 0
-                    emit("warn", 0, "MOVE BACK — FACE MUST BE AT LEAST 1 METRE AWAY")
+                    emit("info", 0, "NO FACE DETECTED — LOOK AT THE CAMERA")
                     return
                 score = float(np.max(stored @ feat))
                 if score >= _FACE_THRESH:
@@ -18039,11 +18285,12 @@ class MainWindow(QMainWindow):
             if n > 1:
                 emit("warn", 0, "ONLY ONE PERSON IN FRAME, PLEASE")
                 return
-            if fw < _FACE_MIN_WIDTH:
-                emit("warn", 0, "MOVE CLOSER — FACE MUST BE WITHIN 3 METRES")
+            issue = _face_position_issue(fw, self._face_engine.last_box)
+            if issue:
+                emit("warn", 0, issue)
                 return
-            if fw > _FACE_MAX_WIDTH:
-                emit("warn", 0, "MOVE BACK — FACE MUST BE AT LEAST 1 METRE AWAY")
+            if feat is None:
+                emit("info", 0, "NO FACE DETECTED — LOOK AT THE CAMERA")
                 return
             if now - self._face_last_sample < 0.6:
                 return
@@ -18155,7 +18402,16 @@ class MainWindow(QMainWindow):
         y = max(header_bottom, bottom_y - height)
         if y + height > cw.height() - 10:
             y = max(0, cw.height() - height - 10)
-        panel.setGeometry(x, y, width, height)
+        if panel.isWindow():
+            top_left = cw.mapToGlobal(QPoint(x, y))
+            panel.setGeometry(top_left.x(), top_left.y(), width, height)
+        else:
+            panel.setGeometry(x, y, width, height)
+
+    def _raise_notification_panel_if_visible(self) -> None:
+        panel = getattr(self, "_notification_panel", None)
+        if panel is not None and panel.isWindow() and panel.isVisible():
+            panel.raise_()
 
     # [AURA-FEATURE: parallel-orchestration]
     def show_orchestration_monitor(self) -> None:
@@ -18249,8 +18505,7 @@ class MainWindow(QMainWindow):
         if self._notification_panel.isVisible():
             self._notification_panel.refresh()
             return
-        if notification.category != "model_router":
-            self._notification_toasts.enqueue(notification)
+        self._notification_toasts.enqueue(notification)
 
     def _on_notification_unavailable(self, reason: str) -> None:
         if self._notification_warning_shown or not get_notifications_config()[
@@ -18332,6 +18587,12 @@ class MainWindow(QMainWindow):
                               destination: str = "") -> None:
         self._earth_command_sig.emit(command, origin, destination)
 
+    def get_osiris_bridge(self):
+        """Return the active EarthWidget's OSIRIS control bridge, if available."""
+        b = getattr(self, "_earth_box", None)
+        getter = getattr(b, "get_osiris_bridge", None)
+        return getter() if callable(getter) else None
+
     def _handle_earth_command(self, command: str, origin: str,
                               destination: str) -> None:
         b = getattr(self, "_earth_box", None)
@@ -18359,7 +18620,12 @@ class MainWindow(QMainWindow):
                 b._position_compact()
             else:
                 top = self._title_bar.height() + self._header_w.height() + 10
-                b.move_clamped(QPoint(max(0, cw.width() - b.width() - 16), top))
+                if b.isWindow():
+                    origin = cw.mapToGlobal(QPoint(0, 0))
+                    pt = QPoint(origin.x() + max(0, cw.width() - b.width() - 16), origin.y() + top)
+                else:
+                    pt = QPoint(max(0, cw.width() - b.width() - 16), top)
+                b.move_clamped(pt)
 
     def _set_idle_timers_paused(self, paused: bool) -> None:
         if paused:
@@ -18397,9 +18663,10 @@ class MainWindow(QMainWindow):
             getattr(self, "_earth_box", None) is not None
             and not self._earth_box.isVisible()
             and not getattr(self, "_earth_user_closed", False)
+            and getattr(self, "_face_mode", "off") not in _FACE_COVER
         ):
-            self._earth_box.show()
             self._position_earth_box()
+            self._earth_box.show()
         if getattr(self, "_room_enabled", False) and getattr(self, "_room_thread", None) is None:
             self._room_start()
         if (
@@ -18416,6 +18683,22 @@ class MainWindow(QMainWindow):
         ):
             self._notification_center.start()
 
+    def _show_floating_earth_if_ready(self) -> None:
+        earth_box = getattr(self, "_earth_box", None)
+        earth_window_fn = getattr(self, "_earth_is_window", None)
+        if (
+            earth_box is None
+            or not (callable(earth_window_fn) and earth_window_fn())
+            or earth_box.isVisible()
+            or getattr(self, "_background_mode", False)
+            or getattr(self, "_earth_user_closed", False)
+            or getattr(self, "_face_mode", "off") in _FACE_COVER
+        ):
+            return
+        self._position_earth_box()
+        earth_box.show()
+        earth_box.raise_()
+
     def showEvent(self, e):
         super().showEvent(e)
         self._leave_background_mode()
@@ -18423,6 +18706,7 @@ class MainWindow(QMainWindow):
         orb = getattr(self, "_background_orb", None)
         if orb is not None and orb.isVisible() and not orb._hiding:
             orb.hide_animated()
+        self._show_floating_earth_if_ready()
         self._background_shown_sig.emit()
         if not self._background_mode:
             QTimer.singleShot(180, self._ensure_default_workspace)
@@ -18473,6 +18757,15 @@ class MainWindow(QMainWindow):
             e.ignore()
             self._close_news_video()
             self._close_fx_graph(force=True)
+            earth_box = getattr(self, "_earth_box", None)
+            if earth_box is not None and earth_box.isWindow() and earth_box.isVisible():
+                earth_box.hide()
+            notif_panel = getattr(self, "_notification_panel", None)
+            if notif_panel is not None and notif_panel.isWindow() and notif_panel.isVisible():
+                notif_panel.hide()
+            room_settings = getattr(self, "_room_settings_ov", None)
+            if room_settings is not None and room_settings.isWindow() and room_settings.isVisible():
+                room_settings.hide()
             self._default_workspace_launched = False
             if getattr(self, "_face_mode", None) in (
                 "pending", "prep", "lock", "enroll", "reenroll"
@@ -18511,6 +18804,12 @@ class MainWindow(QMainWindow):
         self._open_seq.cancel()
         self._close_news_video()
         self._close_fx_graph(force=True)
+        earth_box = getattr(self, "_earth_box", None)
+        if earth_box is not None:
+            try:
+                earth_box.close()
+            except Exception as exc:
+                print(f"[Earth] Shutdown failed: {exc}")
         for _bw in (self._browser_win, self._edge_win, self._stream_win):
             try:
                 if _bw is not None:
@@ -18534,6 +18833,12 @@ class MainWindow(QMainWindow):
             print(f"[SystemControls] Shutdown failed: {exc}")
         try:
             self._mini_orb.hide_mini()
+        except Exception:
+            pass
+        try:
+            alerts = getattr(self, "_room_alerts", None)
+            if alerts is not None:
+                alerts.stop()
         except Exception:
             pass
         try:
@@ -19616,6 +19921,18 @@ class MainWindow(QMainWindow):
             self._position_cad_progress_panel()
         if hasattr(self, "_cad_question_panel") and self._cad_question_panel.isVisible():
             self._position_cad_question_panel()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        b = getattr(self, "_earth_box", None)
+        if b is not None and b.isWindow() and b.isVisible():
+            b.sync_parent_geometry()
+        notif_panel = getattr(self, "_notification_panel", None)
+        if notif_panel is not None and notif_panel.isWindow() and notif_panel.isVisible():
+            self._position_notification_panel()
+        room_settings = getattr(self, "_room_settings_ov", None)
+        if room_settings is not None and room_settings.isWindow() and room_settings.isVisible():
+            self._position_room_settings()
 
     def _update_metrics(self):
         snap = _metrics.snapshot()
@@ -20918,8 +21235,20 @@ class MainWindow(QMainWindow):
             self._weather_widget.reposition()
         if hasattr(self, "_room_box") and self._room_box.isVisible():
             self._position_room_box()
-        if getattr(self, "_earth_box", None) is not None and self._earth_box.isVisible():
-            self._position_earth_box()
+        earth_box = getattr(self, "_earth_box", None)
+        if earth_box is not None:
+            if earth_box.isVisible():
+                self._position_earth_box()
+            else:
+                earth_window_fn = getattr(self, "_earth_is_window", None)
+                if (
+                    callable(earth_window_fn)
+                    and earth_window_fn()
+                    and not getattr(self, "_earth_user_closed", False)
+                ):
+                    self._position_earth_box()
+                    earth_box.show()
+                    earth_box.raise_()
 
         cp = getattr(self, "_content_panel", None)
         if (cp is not None and not cp.isVisible()
@@ -20952,8 +21281,11 @@ class MainWindow(QMainWindow):
         cinematic = getattr(self, "_cinematic_opening", None)
         if cinematic is not None and cinematic.isVisible():
             return
-        earth_covering = getattr(self, "_earth_is_covering", None)
-        if callable(earth_covering) and earth_covering():
+        earth_covering_fn = getattr(self, "_earth_is_covering", None)
+        earth_covering = bool(callable(earth_covering_fn) and earth_covering_fn())
+        earth_window_fn = getattr(self, "_earth_is_window", None)
+        earth_window = bool(callable(earth_window_fn) and earth_window_fn())
+        if earth_covering and not earth_window:
             return
 
         if not getattr(self, "_news_video_user_closed", False):
@@ -20968,7 +21300,8 @@ class MainWindow(QMainWindow):
                 if not nv.isVisible():
                     nv.show()
                 nv.reposition()
-                nv.raise_()
+                if not earth_covering:
+                    nv.raise_()
 
         if not getattr(self, "_fx_graph_user_closed", False):
             fx = getattr(self, "_fx_graph_panel", None)
@@ -20991,7 +21324,14 @@ class MainWindow(QMainWindow):
                     fx.move_clamped(fx.pos())
                 if not fx.isVisible():
                     fx.show()
-                fx.raise_()
+                if not earth_covering:
+                    fx.raise_()
+        if earth_covering and earth_window:
+            hold_cover = getattr(self, "_earth_hold_cover", None)
+            if callable(hold_cover):
+                hold_cover()
+        MainWindow._raise_notification_panel_if_visible(self)
+        MainWindow._raise_room_settings_if_visible(self)
         self._sync_reactor_buttons()
 
     def _start_startup_news_fetch(self) -> None:
@@ -21064,6 +21404,10 @@ class MainWindow(QMainWindow):
                 lambda video_panel=panel: self._news_video_closed(video_panel)
             )
             self._news_video_panel = panel
+            if self._earth_is_covering() and self._earth_is_window():
+                self._earth_hold_cover()
+            MainWindow._raise_notification_panel_if_visible(self)
+            MainWindow._raise_room_settings_if_visible(self)
             self._sync_reactor_buttons()
         except Exception as exc:
             print(f"[YouTube] Could not create the in-app news player: {exc!r}")
@@ -21167,7 +21511,12 @@ class MainWindow(QMainWindow):
             self._fx_graph_saw_speaking = False
             panel._data_ok = False
             panel.show()
-            panel.raise_()
+            if self._earth_is_covering() and self._earth_is_window():
+                self._earth_hold_cover()
+            else:
+                panel.raise_()
+            MainWindow._raise_notification_panel_if_visible(self)
+            MainWindow._raise_room_settings_if_visible(self)
             self._sync_reactor_buttons()
             # Feed the chart only once the window has finished gliding in, so
             # the line-draw animation never competes with the open animation.
@@ -21231,10 +21580,32 @@ class MainWindow(QMainWindow):
                     obstacles.append(QRect(
                         video_x, video_y, video_width, video_height
                     ))
+            earth_covering = False
+            try:
+                earth_covering_fn = getattr(self, "_earth_is_covering", None)
+                earth_window_fn = getattr(self, "_earth_is_window", None)
+                earth_covering = bool(
+                    callable(earth_covering_fn) and earth_covering_fn()
+                    and callable(earth_window_fn) and earth_window_fn()
+                )
+            except RuntimeError:
+                earth_covering = False
+
+            stats_rect = None
+            stats = getattr(self, "_stats_box", None)
+            try:
+                if stats is not None and stats.isVisible():
+                    stats_rect = QRect(stats.mapToGlobal(QPoint(0, 0)), stats.size())
+                    obstacles.append(stats_rect)
+            except RuntimeError:
+                stats_rect = None
+
             for name in (
                 "_weather_widget", "_right_panel", "_quick_drawer", "_quiz_panel",
                 "_browser_win", "_edge_win", "_stream_win", "_room_box", "_earth_box",
             ):
+                if name == "_earth_box" and earth_covering:
+                    continue
                 widget = getattr(self, name, None)
                 try:
                     if widget is not None and widget.isVisible():
@@ -21340,7 +21711,7 @@ class MainWindow(QMainWindow):
                     for o in obstacles:
                         hit = rect.intersected(o)
                         if hit.isValid() and not hit.isEmpty():
-                            weight = 6 if o == news_rect else 1
+                            weight = 6 if (o == news_rect or (stats_rect is not None and o == stats_rect)) else 1
                             cost += hit.width() * hit.height() * weight
                     if best_cost is None or cost < best_cost:
                         best_rect, best_cost = rect, cost
@@ -21440,24 +21811,30 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     # ── God's Eye cover ──────────────────────────────────────────────────────
-    # While God's Eye is maximised the floating panels fall behind it but stay
-    # open; when it is restored or closed they come back exactly where the user
-    # left them. A panel the user closed by hand is never brought back.
-    #   • long-response / news-text box: a child of the central widget, so it is
-    #     simply stacked under God's Eye (no hide, no animation, nothing closes).
-    #   • news video + USD/INR graph: separate top-level windows, which the OS
-    #     always draws above any child widget — so they are parked (hidden, not
-    #     closed) with their geometry remembered, then restored.
+    # When God's Eye runs as a floating top-level window (the default in
+    # MainWindow), News Player, USD/INR graph, Agenda, and the briefing panel
+    # all stay alive and visible in the background while OSIRIS sits above them.
+    # Only the legacy child-widget fallback still parks top-level panels because
+    # the OS draws them above any child widget.
+    def _earth_is_window(self) -> bool:
+        b = getattr(self, "_earth_box", None)
+        if b is None:
+            return False
+        try:
+            fn = getattr(b, "isWindow", None)
+            return bool(fn()) if callable(fn) else False
+        except RuntimeError:
+            return False
+
     def _earth_is_covering(self) -> bool:
         b = getattr(self, "_earth_box", None)
         if b is None:
             return False
         try:
-            if not b.isVisible():
-                return False
-            if hasattr(b, "_fullscreen"):
-                return bool(b._fullscreen)
-            return bool(getattr(b, "_maximized", False))
+            return bool(
+                b.isVisible()
+                and (getattr(b, "_maximized", False) or getattr(b, "_fullscreen", False))
+            )
         except RuntimeError:
             return False
 
@@ -21476,7 +21853,7 @@ class MainWindow(QMainWindow):
             if not self._earth_cover_on:
                 self._earth_cover_on = True
                 self._earth_enter_cover()
-            else:
+            elif not self._earth_is_window():
                 self._earth_hold_cover()
         elif self._earth_cover_on:
             if self.isMinimized():
@@ -21485,6 +21862,8 @@ class MainWindow(QMainWindow):
             self._earth_leave_cover()
 
     def _earth_push_content_under(self) -> None:
+        if self._earth_is_window():
+            return
         b = self._earth_box
         cp = getattr(self, "_content_panel", None)
         cw = self.centralWidget()
@@ -21504,7 +21883,19 @@ class MainWindow(QMainWindow):
         self._earth_hold_cover()
 
     def _earth_hold_cover(self) -> None:
-        # Also catches panels that open (or re-show) while God's Eye is up.
+        # Keep floating panels visible in the background behind a floating
+        # OSIRIS window instead of hiding or fading them out.
+        if self._earth_is_window():
+            b = getattr(self, "_earth_box", None)
+            if b is not None:
+                try:
+                    b.raise_()
+                except RuntimeError:
+                    pass
+            MainWindow._raise_notification_panel_if_visible(self)
+            MainWindow._raise_room_settings_if_visible(self)
+            return
+        # Legacy child-widget fallback: also catches panels that open while up.
         self._earth_push_content_under()
         for p in self._earth_float_panels():
             if not p.isVisible() or getattr(p, "_mo_fading", False):
@@ -22605,7 +22996,7 @@ class MainWindow(QMainWindow):
                 self.showMaximized()
             else:
                 self.showNormal()
-        else:
+        elif not self.isVisible():
             self.showMaximized()
         if hasattr(self, "hud") and hasattr(self.hud, "_tmr"):
             if not self.hud._tmr.isActive():
@@ -22613,7 +23004,18 @@ class MainWindow(QMainWindow):
         self._apply_state("LISTENING")
         self.raise_()
         self.activateWindow()
+        try:
+            import platform_bg
+            platform_bg.bring_window_to_front(self)
+        except Exception:
+            pass
         QTimer.singleShot(180, self._ensure_default_workspace)
+
+    def _wake_main_hud(self):
+        was_hidden_or_min = (not self.isVisible()) or self.isMinimized()
+        self._bring_to_front()
+        if was_hidden_or_min:
+            self.show_cinematic_opening()
 
     def show_background_orb(self):
         orb = self._background_orb
@@ -22708,6 +23110,12 @@ class MainWindow(QMainWindow):
             self._log.append_log(f"ERR: Could not save setup: {exc}")
             return
         self._ready = True
+        alerts = getattr(self, "_room_alerts", None)
+        if alerts is not None:
+            try:
+                alerts.reload_config()
+            except Exception:
+                pass
         if self.on_brain_change:
             self.on_brain_change()
         if self._overlay:
@@ -22778,6 +23186,7 @@ class AuraUI:
         )
         self.on_system_control_action = None
         self.on_show_main_window = None
+        self.on_wake_main_hud = None
         self.on_quit_requested = None
         if show_window:
             self._win.showMaximized()
@@ -22790,6 +23199,19 @@ class AuraUI:
             self.on_show_main_window()
         else:
             self._win._show_window_sig.emit()
+
+    def wake_main_hud(self) -> None:
+        """Open/restore main HUD above all windows (never the background orb)."""
+        cb = getattr(self, "on_wake_main_hud", None)
+        if cb is not None:
+            cb()
+        elif hasattr(self, "_win") and self._win is not None:
+            if hasattr(self._win, "_wake_hud_sig"):
+                self._win._wake_hud_sig.emit()
+            else:
+                self._win._show_window_sig.emit()
+        else:
+            self.show_main_window()
 
     # [AURA-FEATURE: cinematic-opening]
     def show_cinematic_opening(self, on_finish: Any = None) -> None:
@@ -22977,6 +23399,11 @@ class AuraUI:
                               destination: str = "") -> None:
         """Thread-safe Earth controls for action handlers running off the UI thread."""
         self._win.request_earth_command(command, origin, destination)
+
+    def get_osiris_bridge(self):
+        """Return the thread-safe OSIRIS control bridge attached to EarthWidget."""
+        getter = getattr(self._win, "get_osiris_bridge", None)
+        return getter() if callable(getter) else None
 
     @property
     def get_plugins(self):

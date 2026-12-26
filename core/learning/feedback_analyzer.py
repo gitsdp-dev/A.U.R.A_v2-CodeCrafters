@@ -102,7 +102,17 @@ class FeedbackAnalyzer:
     @classmethod
     def analyze(cls, text: str, current_project: str | None = None) -> AnalyzedFeedback:
         """Parse user utterance and determine if it contains learning instructions."""
-        clean_text = redact_secrets(text.strip())
+        raw = (text or "").strip()
+        # Strip any injected learning-context block so retrieved preferences can
+        # never feed back into the analyzer and recursively corrupt themselves.
+        for marker in (
+            "[PAST EXPERIENCE & LEARNED PREFERENCES]",
+            "(Notes from verified prior interactions.",
+        ):
+            idx = raw.find(marker)
+            if idx != -1:
+                raw = raw[:idx].strip()
+        clean_text = redact_secrets(raw)
         if not clean_text or len(clean_text) < 3:
             return cls._empty_feedback(clean_text)
 

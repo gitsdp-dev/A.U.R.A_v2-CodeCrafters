@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote_plus
 
-from core.web_browser import open_url_prefer_in_app, search_prefer_in_app
+from core.web_browser import (
+    SEARCH_ENGINE_URLS,
+    infer_search_engine,
+    open_url_prefer_in_app,
+    search_prefer_in_app,
+)
 
 try:
     from playwright.async_api import (
@@ -1006,8 +1011,9 @@ def browser_control(
 
         if action == "search":
             query   = params.get("query", "").strip()
-            engine  = params.get("engine", "google").lower().strip() or "google"
-            base    = _SEARCH_ENGINES.get(engine, _SEARCH_ENGINES["google"])
+            raw_eng = params.get("engine", "").lower().strip() or None
+            engine  = infer_search_engine(query, raw_eng)
+            base    = _SEARCH_ENGINES.get(engine) or SEARCH_ENGINE_URLS.get(engine, _SEARCH_ENGINES["google"]).split("{q}")[0]
             nav_url = base + quote_plus(query)
         else:
             query   = ""
@@ -1032,8 +1038,9 @@ def browser_control(
                 )
             if mode == "in_app":
                 _registry.note_native_url(sys_url)
+                where_lbl = "YouTube in AURA browser" if engine == "youtube" else "AURA browser"
                 result = (
-                    f"Searching in AURA browser: {query}"
+                    f"Searching on {where_lbl}: {query}"
                     if action == "search" and query
                     else f"Opened in AURA browser: {sys_url}"
                 )
@@ -1124,7 +1131,7 @@ def _log(player, text: str):
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "browser_control",
-    "description": "Controls any web browser. Use for: opening websites, searching the web, clicking elements, filling forms, scrolling, screenshots, navigation, or any web-based task. Simple open/search requests open in AURA's built-in browser by default (falling back silently to the system default browser if unavailable); interactive actions (click, type, fill_form...) attach an automation browser. Only pass the 'browser' parameter when the user explicitly names an external browser (e.g. 'open in Edge', 'use Firefox', 'open Chrome').",
+    "description": "Controls AURA's built-in web browser (or an explicitly named external browser). Use immediately for: opening websites, searching the web or YouTube videos, clicking elements, filling forms, scrolling, screenshots, or navigation. Simple open/search requests ALWAYS open in AURA's built-in browser by default (falling back silently to the system default browser if unavailable); video/live-stream searches automatically open YouTube inside AURA's browser when engine is omitted. Only pass 'browser' when the user explicitly names an external browser (e.g. 'open in Edge', 'use Firefox', 'open Chrome').",
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -1146,7 +1153,7 @@ TOOL = {
             },
             "engine": {
                 "type": "STRING",
-                "description": "Search engine: google | bing | duckduckgo | yandex (default: google)"
+                "description": "Search engine: google | youtube | bing | duckduckgo | yandex (omit to auto-select youtube for videos/live streams and google otherwise)"
             },
             "selector": {
                 "type": "STRING",

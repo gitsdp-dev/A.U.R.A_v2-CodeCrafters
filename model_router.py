@@ -32,11 +32,13 @@ TIERS: dict[str, tuple[str, ...]] = {
         "gemini-2.5-flash-lite",
     ),
     "smart": (
+        "gemini-helium",
         "gemini-3-flash-preview",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
     ),
     "deep": (
+        "gemini-helium",
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -46,9 +48,12 @@ TIERS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_HELIUM_MODEL = "gemini-helium"
+
 # These standard inference models have a published Free Tier. Deep requests
 # never fall through to a model outside this reviewed set.
 _FREE_DEEP_MODELS = frozenset({
+    "gemini-helium",
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -63,6 +68,7 @@ DEEP_TASK_TYPES = frozenset({
     "multi_file_refactor",
     "long_agent_plan",
     "long_document_generation",
+    "heavy_task",
 })
 
 _CHEAP_TASK_TYPES = frozenset({
@@ -78,6 +84,7 @@ _CHEAP_TASK_TYPES = frozenset({
     "formatting",
 })
 _MODEL_RPM = {
+    "gemini-helium": 5.0,
     "gemini-4-hydrogen": 5.0,
     "gemini-3.8-flash": 10.0,
     "gemini-3.6-flash": 15.0,
@@ -87,6 +94,7 @@ _MODEL_RPM = {
     "gemini-2.5-flash": 15.0,
 }
 _MODEL_DAILY_FREE_LIMITS = {
+    "gemini-helium": 50,
     "gemini-4-hydrogen": 50,
     "gemini-3.8-flash": 50,
     "gemini-3.6-flash": 50,
@@ -289,7 +297,7 @@ def classify_task(
         return "deep"
     if normalized in _CHEAP_TASK_TYPES:
         return "fast"
-    if normalized in {"debugging", "file_task", "ide_task", "long_reasoning"}:
+    if normalized in {"debugging", "file_task", "ide_task", "long_reasoning", "reasoning"}:
         return "smart"
 
     sample = " ".join(
@@ -353,6 +361,8 @@ class ModelRouter:
         self._last_refresh = 0.0
         self._refresh_running = False
         self._last_model: str | None = None
+        self._active_notice_task_id = 0
+        self._announced_by_task: dict[str, set[str]] = {}
         self._last_notice: float | None = None
         self._pending_notice: str | None = None
         self._notice_timer: threading.Timer | None = None
@@ -478,6 +488,7 @@ class ModelRouter:
             config=config,
             timeout_ms=timeout_ms,
             key=key,
+            skip_models=(_HELIUM_MODEL,),
         )
 
     def auto_enabled(self) -> bool:
@@ -621,6 +632,8 @@ class ModelRouter:
             allow_local_fallback and not _contains_nontext_content(contents)
         )
         config = kwargs.get("config")
+        legacy_tier = kwargs.pop("legacy_tier", None)
+        uses_paid_grounding = _uses_paid_grounding(config, legacy_tier)
         system_prompt = str(
             kwargs.pop("system_instruction", "")
             or _system_instruction_from_config(config)
@@ -631,9 +644,13 @@ class ModelRouter:
             task_prompt,
             context,
         )
+        session_supplied = session is not None
         session = session or TaskSession(
             task_type=task_type or tier,
             system_prompt=system_prompt,
+        )
+        notice_task_key = self._current_notice_task_key(
+            session if session_supplied else None
         )
         if system_prompt:
             session.system_prompt = system_prompt
@@ -683,6 +700,12 @@ class ModelRouter:
                 or (not is_critical and self._budget_near_limit(model))
             )
         }
+        if tier == "smart" and _HELIUM_MODEL in chains.get("smart", ()):
+            if (
+                self._budget_exhausted(_HELIUM_MODEL)
+                or (not is_critical and self._budget_near_limit(_HELIUM_MODEL))
+            ):
+                budget_excluded.add(_HELIUM_MODEL)
         with self._lock:
             disabled = self._disabled.setdefault(key_id, set())
         for chain_tier in order:
@@ -691,6 +714,12 @@ class ModelRouter:
                     model in disabled
                     or model in seen_models
                     or model in budget_excluded
+                ):
+                    continue
+                if model == _HELIUM_MODEL and (
+                    tier == "fast"
+                    or uses_paid_grounding
+                    or (tier == "smart" and available is None)
                 ):
                     continue
                 candidates.append((chain_tier, model))
@@ -704,13 +733,19 @@ class ModelRouter:
                 if can_local_fallback else None
             )
             if local is not None:
-                return self._finish(local, "local", tier, session, "unavailable")
+                return self._finish(
+                    local, "local", tier, session, "unavailable",
+                    notice_task_key=notice_task_key,
+                )
             if tier != "deep":
                 legacy = self._try_legacy_fallback(
                     contents, config, timeout_ms, key, tier, session, on_chunk
                 )
                 if legacy is not None:
-                    return self._finish(legacy, "legacy", tier, session, "unavailable")
+                    return self._finish(
+                        legacy, "legacy", tier, session, "unavailable",
+                        notice_task_key=notice_task_key,
+                    )
             raise RetryLaterError("Please try again in a moment.")
 
         previous = session.current_model or self._last_model
@@ -728,11 +763,21 @@ class ModelRouter:
                     if can_local_fallback else None
                 )
                 if local is not None:
-                    return self._finish(local, "local", tier, session, "rate_limit")
+                    return self._finish(
+                        local, "local", tier, session, "rate_limit",
+                        notice_task_key=notice_task_key,
+                    )
                 raise RetryLaterError("Please try again in a moment.")
             try:
                 config = _merge_system_instruction(
                     kwargs.get("config"), session.system_prompt
+                )
+                self._announce_model(
+                    model,
+                    chain_tier,
+                    task_label,
+                    failure_reason or "task",
+                    task_key=notice_task_key,
                 )
                 if generator is not None:
                     response = generator(model, contents, config, key, timeout_ms)
@@ -742,6 +787,7 @@ class ModelRouter:
                         response = self._generate_stream(
                             client, model, contents, config, session, on_chunk,
                             key_id, key, candidates, chain_tier, timeout_ms,
+                            notice_task_key=notice_task_key,
                         )
                         model = response.model_used or model
                         chain_tier = response.tier or chain_tier
@@ -756,10 +802,13 @@ class ModelRouter:
                             if session.partial_output else contents,
                             **({"config": config} if config is not None else {}),
                         )
-                if tier == "deep":
+                if tier == "deep" or model == _HELIUM_MODEL:
                     self._increment_budget(model)
                 reason = failure_reason or getattr(response, "reason", "task")
-                return self._finish(response, model, chain_tier, session, reason, previous)
+                return self._finish(
+                    response, model, chain_tier, session, reason, previous,
+                    notice_task_key=notice_task_key,
+                )
             except Exception as error:
                 if isinstance(error, RetryLaterError):
                     failure_reason = failure_reason or "unavailable"
@@ -797,7 +846,8 @@ class ModelRouter:
         )
         if local is not None:
             return self._finish(
-                local, "local", tier, session, failure_reason or "unavailable", previous
+                local, "local", tier, session, failure_reason or "unavailable", previous,
+                notice_task_key=notice_task_key,
             )
         if tier != "deep":
             legacy = self._try_legacy_fallback(
@@ -811,7 +861,8 @@ class ModelRouter:
             )
             if legacy is not None:
                 return self._finish(
-                    legacy, "legacy", tier, session, failure_reason or "unavailable", previous
+                    legacy, "legacy", tier, session, failure_reason or "unavailable", previous,
+                    notice_task_key=notice_task_key,
                 )
         raise RetryLaterError("Please try again in a moment.")
 
@@ -861,6 +912,8 @@ class ModelRouter:
         candidates: list[tuple[str, str]],
         tier: str,
         timeout_ms: int,
+        *,
+        notice_task_key: str | None = None,
     ) -> GenerationResponse:
         parts: list[str] = []
         previous_output = session.partial_output
@@ -879,6 +932,14 @@ class ModelRouter:
                     break
                 client = self._get_or_create_client(key, key_id, timeout_ms, True)
             try:
+                if index != start:
+                    self._announce_model(
+                        active_model,
+                        active_tier,
+                        session.task_type,
+                        failure_reason,
+                        task_key=notice_task_key,
+                    )
                 stream = client.models.generate_content_stream(
                     model=active_model,
                     contents=self._handoff_contents(contents, session)
@@ -954,6 +1015,22 @@ class ModelRouter:
             self._client_cache[cache_key] = created
         return created
 
+    def begin_task(self) -> int:
+        """Start a new command/task scope for model-selection notifications."""
+        with self._lock:
+            self._active_notice_task_id += 1
+            task_key = f"cmd:{self._active_notice_task_id}"
+            self._announced_by_task[task_key] = set()
+            while len(self._announced_by_task) > 64:
+                self._announced_by_task.pop(next(iter(self._announced_by_task)))
+            return self._active_notice_task_id
+
+    def _current_notice_task_key(self, session: TaskSession | None = None) -> str:
+        if session is not None:
+            return f"session:{session.task_id}"
+        with self._lock:
+            return f"cmd:{self._active_notice_task_id}"
+
     def _finish(
         self,
         response: Any,
@@ -962,6 +1039,8 @@ class ModelRouter:
         session: TaskSession,
         reason: str,
         previous: str | None = None,
+        *,
+        notice_task_key: str | None = None,
     ) -> tuple[Any, GenerationMetadata]:
         prior = previous if previous is not None else self._last_model
         switched = prior is not None and prior != model
@@ -975,8 +1054,13 @@ class ModelRouter:
         with self._lock:
             self._pending_sessions.pop(session.task_id, None)
             self._last_model = model
-        if switched:
-            self._queue_notice(_notice_text(reason, tier))
+        self._announce_model(
+            model,
+            tier,
+            session.task_type,
+            reason,
+            task_key=notice_task_key,
+        )
         return response, GenerationMetadata(
             model_used=model,
             switched=switched,
@@ -985,25 +1069,61 @@ class ModelRouter:
             tier=tier,
         )
 
-    def _queue_notice(self, message: str) -> None:
+    def _announce_model(
+        self,
+        model: str,
+        tier: str,
+        task_type: str | None,
+        reason: str,
+        *,
+        task_key: str | None = None,
+    ) -> None:
+        clean_model = str(model or "").strip().removeprefix("models/")
+        if not clean_model:
+            return
+        with self._lock:
+            key = task_key or f"cmd:{self._active_notice_task_id}"
+            announced = self._announced_by_task.setdefault(key, set())
+            if clean_model in announced:
+                return
+            is_switch = bool(announced)
+            announced.add(clean_model)
+            while len(self._announced_by_task) > 64:
+                self._announced_by_task.pop(next(iter(self._announced_by_task)))
+        message = _notice_text(
+            reason,
+            tier,
+            model=clean_model,
+            task_type=task_type,
+            switched=is_switch,
+        )
+        self._queue_notice(message, immediate=True)
+
+    def _queue_notice(self, message: str, *, immediate: bool = False) -> None:
         now = self._notice_clock()
+        emit_now = False
         with self._lock:
             elapsed = (
                 None if self._last_notice is None else now - self._last_notice
             )
-            if elapsed is None or elapsed >= _NOTICE_INTERVAL:
+            if immediate or elapsed is None or elapsed >= _NOTICE_INTERVAL:
                 self._last_notice = now
                 self._pending_notice = None
-                self.signals.model_switched.emit(message)
-                return
-            self._pending_notice = message
-            if self._notice_timer is not None:
-                self._notice_timer.cancel()
-            self._notice_timer = threading.Timer(
-                max(0.01, _NOTICE_INTERVAL - float(elapsed)), self._deliver_notice
-            )
-            self._notice_timer.daemon = True
-            self._notice_timer.start()
+                if self._notice_timer is not None:
+                    self._notice_timer.cancel()
+                    self._notice_timer = None
+                emit_now = True
+            else:
+                self._pending_notice = message
+                if self._notice_timer is not None:
+                    self._notice_timer.cancel()
+                self._notice_timer = threading.Timer(
+                    max(0.01, _NOTICE_INTERVAL - float(elapsed)), self._deliver_notice
+                )
+                self._notice_timer.daemon = True
+                self._notice_timer.start()
+        if emit_now:
+            self.signals.model_switched.emit(message)
 
     def _deliver_notice(self) -> None:
         with self._lock:
@@ -1225,6 +1345,29 @@ def _merge_system_instruction(config: Any, system_prompt: str) -> Any:
     return config
 
 
+def _uses_paid_grounding(config: Any, legacy_tier: str | None = None) -> bool:
+    """Detect Search/Maps grounding tools that are excluded from the Free Tier."""
+    if str(legacy_tier or "").strip().casefold() == "search":
+        return True
+    if config is None:
+        return False
+    tools = (
+        config.get("tools")
+        if isinstance(config, dict)
+        else getattr(config, "tools", None)
+    )
+    if not tools or not isinstance(tools, (list, tuple)):
+        return False
+    grounding_keys = ("google_search", "google_search_retrieval", "google_maps")
+    for tool in tools:
+        if isinstance(tool, dict):
+            if any(key in tool and tool[key] is not None for key in grounding_keys):
+                return True
+        elif any(getattr(tool, attr, None) is not None for attr in grounding_keys):
+            return True
+    return False
+
+
 def _system_instruction_from_config(config: Any) -> Any:
     if isinstance(config, dict):
         return config.get("system_instruction")
@@ -1396,8 +1539,30 @@ def _retry_after_seconds(error: Exception) -> float | None:
     return float(match.group(1)) if match else None
 
 
-def _notice_text(reason: str, tier: str) -> str:
-    if reason == "task" and tier == "fast":
+def _notice_text(
+    reason: str,
+    tier: str,
+    model: str | None = None,
+    task_type: str | None = None,
+    *,
+    switched: bool = True,
+) -> str:
+    clean_model = str(model or "").strip().removeprefix("models/")
+    tier_label = str(tier or "").strip().casefold()
+    if clean_model:
+        if reason == "rate_limit":
+            return f"Switched to {clean_model} ({tier_label}) · rate limit."
+        if reason == "unavailable":
+            return f"Switched to {clean_model} ({tier_label}) · unavailable."
+        prefix = "Switched to" if switched else "Using"
+        raw_task = str(task_type or "").strip().casefold()
+        pretty_task = " ".join(
+            raw_task.replace("_", " ").replace("-", " ").split()
+        )
+        if pretty_task and pretty_task != tier_label and len(pretty_task) <= 22:
+            return f"{prefix} {clean_model} ({tier_label}) for {pretty_task}."
+        return f"{prefix} {clean_model} ({tier_label})."
+    if reason == "task" and tier_label == "fast":
         return "Using a faster model for this task."
     if reason == "task":
         return "Using a more capable model for this task."

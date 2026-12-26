@@ -54,9 +54,13 @@ class NotificationCenter:
             return
         if notification.category == "model_router":
             notification.priority = min(15, max(0, notification.priority))
+            stored = self.store.add(
+                notification,
+                deduplicate=(notification.title != "Model selected"),
+            )
         else:
             score_notification(notification, self.config)
-        stored = self.store.add(notification)
+            stored = self.store.add(notification)
         if stored is not notification:
             return
         for callback in tuple(self._callbacks):

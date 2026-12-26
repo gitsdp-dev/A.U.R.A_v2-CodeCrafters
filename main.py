@@ -103,6 +103,7 @@ from core.audio_buffer         import (
     AudioJitterBuffer, MicBandwidthGate, coalesce_realtime_audio,
 )
 from core.action_loader        import discover_actions
+from core.web_browser import parse_direct_search_command, search_prefer_in_app
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
 from core.agent.registry       import AgentToolRegistry
@@ -110,6 +111,14 @@ from screen_agent.config import settings_section as screen_agent_settings_sectio
 from screen_agent.fastpath import is_screen_agent_request
 from core.screen_intelligence.screen_settings import settings_section as screen_intelligence_settings_section
 # [AURA-FEATURE: presence-awareness]
+from aura_clap import (
+    DADDYS_HOME_REPLY,
+    YOU_UP_REPLY,
+    is_daddys_home_partial_prefix,
+    is_daddys_home_phrase,
+    is_you_up_partial_prefix,
+    is_you_up_phrase,
+)
 from aura_features import get_feature_registry
 from aura_presence import match_presence_intent
 
@@ -898,6 +907,10 @@ class AuraLive:
         self._wake_requested_event = threading.Event()
         self._wake_async_event: asyncio.Event | None = None
         self._wake_greeting_pending = threading.Event()
+        self._you_up_greeting_pending = threading.Event()
+        self._daddys_home_greeting_pending = threading.Event()
+        self._wake_briefing_pending = threading.Event()
+        self._briefing_lock = threading.Lock()
         self._session_end_event = threading.Event()
         self._session_active_event = threading.Event()
         self._session_end_reason = ""
@@ -995,6 +1008,9 @@ class AuraLive:
         # "yesterday we talked about…" line silently disappears.
         self._resume_handle: str | None = None
         self._turn_done_event: asyncio.Event | None = None
+        self._pending_text_commands: list[str] = []
+        self._pending_text_lock = threading.Lock()
+        self._turn_spoke_before_tool = False
         self._dashboard     = None
         self._briefing_sent    = False          # morning briefing fires once per process
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
@@ -1119,18 +1135,211 @@ class AuraLive:
             except RuntimeError:
                 pass
 
+    def _claim_morning_briefing(self) -> bool:
+        """Atomically claim the one-time morning briefing for this process."""
+        if getattr(self, "_briefing_sent", None) is not False:
+            return False
+        if not get_brief_enabled():
+            return False
+        lock = getattr(self, "_briefing_lock", None)
+        if lock is not None:
+            with lock:
+                if self._briefing_sent:
+                    return False
+                self._briefing_sent = True
+                return True
+        if self._briefing_sent:
+            return False
+        self._briefing_sent = True
+        return True
+
+    def _take_wake_briefing(self) -> bool:
+        ev = getattr(self, "_wake_briefing_pending", None)
+        if ev is None or not ev.is_set():
+            return False
+        ev.clear()
+        return True
+
     def wake_from_word(self, greeting: bool = False) -> None:
         if not self._shutdown_event.is_set() and not self._manual_pause_event.is_set():
-            if greeting:
+            daddys_pending = (
+                getattr(self, "_daddys_home_greeting_pending", None) is not None
+                and self._daddys_home_greeting_pending.is_set()
+            )
+            briefing_pending = (
+                getattr(self, "_wake_briefing_pending", None) is not None
+                and self._wake_briefing_pending.is_set()
+            )
+            if (
+                greeting
+                and not self._you_up_greeting_pending.is_set()
+                and not daddys_pending
+                and not briefing_pending
+            ):
                 self._wake_greeting_pending.set()
             self._wake_requested_event.set()
             self._signal_wake_loop()
+
+    def wake_from_you_up(self) -> bool:
+        """Wake via 'AURA, You Up?' — speak exact reply, and brief on first wake."""
+        if self._shutdown_event.is_set() or self._manual_pause_event.is_set():
+            return False
+        self._wake_greeting_pending.clear()
+        if getattr(self, "_daddys_home_greeting_pending", None) is not None:
+            self._daddys_home_greeting_pending.clear()
+        self._you_up_greeting_pending.set()
+        run_briefing = self._claim_morning_briefing()
+        if run_briefing and getattr(self, "_wake_briefing_pending", None) is not None:
+            self._wake_briefing_pending.set()
+        self._wake_requested_event.set()
+        self._signal_wake_loop()
+        return run_briefing
+
+    def wake_from_daddys_home(self) -> bool:
+        """Wake via 'Wake Up, Daddy's Home' — speak exact reply, and brief on first wake."""
+        if self._shutdown_event.is_set() or self._manual_pause_event.is_set():
+            return False
+        self._wake_greeting_pending.clear()
+        self._you_up_greeting_pending.clear()
+        if getattr(self, "_daddys_home_greeting_pending", None) is not None:
+            self._daddys_home_greeting_pending.set()
+        run_briefing = self._claim_morning_briefing()
+        if run_briefing and getattr(self, "_wake_briefing_pending", None) is not None:
+            self._wake_briefing_pending.set()
+        self._wake_requested_event.set()
+        self._signal_wake_loop()
+        return run_briefing
+
+    def wake_from_clap(self) -> bool:
+        """Wake via double-clap — trigger morning briefing on first wake only."""
+        if self._shutdown_event.is_set() or self._manual_pause_event.is_set():
+            return False
+        run_briefing = self._claim_morning_briefing()
+        if run_briefing:
+            self._wake_greeting_pending.clear()
+            self._you_up_greeting_pending.clear()
+            if getattr(self, "_daddys_home_greeting_pending", None) is not None:
+                self._daddys_home_greeting_pending.clear()
+            loop = getattr(self, "_loop", None)
+            if loop is not None and not loop.is_closed():
+                if getattr(self, "_local_mode_active", False) and getattr(self, "_local_brain", None) is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._send_local_morning_briefing(), loop
+                    )
+                    self._wake_requested_event.set()
+                    self._signal_wake_loop()
+                    return True
+                if getattr(self, "session", None) is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._send_startup_briefing(), loop
+                    )
+                    self._wake_requested_event.set()
+                    self._signal_wake_loop()
+                    return True
+            if getattr(self, "_wake_briefing_pending", None) is not None:
+                self._wake_briefing_pending.set()
+        self._wake_requested_event.set()
+        self._signal_wake_loop()
+        return run_briefing
 
     def _take_wake_greeting(self) -> bool:
         if not self._wake_greeting_pending.is_set():
             return False
         self._wake_greeting_pending.clear()
         return True
+
+    def _take_you_up_greeting(self) -> bool:
+        if not self._you_up_greeting_pending.is_set():
+            return False
+        self._you_up_greeting_pending.clear()
+        return True
+
+    def _take_daddys_home_greeting(self) -> bool:
+        ev = getattr(self, "_daddys_home_greeting_pending", None)
+        if ev is None or not ev.is_set():
+            return False
+        ev.clear()
+        return True
+
+    def _wake_main_hud(self) -> None:
+        """Open/restore main HUD above all windows without opening the background orb."""
+        fn = getattr(self.ui, "wake_main_hud", None)
+        if callable(fn):
+            fn()
+        else:
+            self.ui.show_main_window()
+
+    async def _deliver_you_up_and_maybe_briefing(
+        self, run_briefing: bool, phrase: str = YOU_UP_REPLY
+    ) -> None:
+        await self._deliver_wake_greeting(phrase)
+        if run_briefing and not self._session_end_event.is_set():
+            await asyncio.sleep(0.5)
+            await self._send_startup_briefing()
+
+    async def _handle_you_up_local(self) -> None:
+        self.set_background_idle_mode(False)
+        self._wake_main_hud()
+        self.ui.write_log(f"{self._asst_name}: {YOU_UP_REPLY}")
+        self._local_first_audio_pending = False
+        if self._turn_done_event is not None:
+            self._turn_done_event.clear()
+        self.set_speaking(True)
+        spoken = await self._local_speak_sentence(YOU_UP_REPLY)
+        if self._turn_done_event is not None:
+            self._turn_done_event.set()
+        if not spoken:
+            self.set_speaking(False)
+        if self._claim_morning_briefing():
+            await asyncio.sleep(0.3)
+            await self._send_local_morning_briefing()
+
+    def _handle_you_up_command(self) -> None:
+        self.set_background_idle_mode(False)
+        self._wake_main_hud()
+        if self._local_mode_active and self._local_brain is not None and self._loop:
+            asyncio.run_coroutine_threadsafe(self._handle_you_up_local(), self._loop)
+            return
+        if self.session is not None and self._loop:
+            run_briefing = self._claim_morning_briefing()
+            asyncio.run_coroutine_threadsafe(
+                self._deliver_you_up_and_maybe_briefing(run_briefing, YOU_UP_REPLY),
+                self._loop,
+            )
+            return
+        self.wake_from_you_up()
+
+    async def _handle_daddys_home_local(self) -> None:
+        self.set_background_idle_mode(False)
+        self._wake_main_hud()
+        self.ui.write_log(f"{self._asst_name}: {DADDYS_HOME_REPLY}")
+        self._local_first_audio_pending = False
+        if self._turn_done_event is not None:
+            self._turn_done_event.clear()
+        self.set_speaking(True)
+        spoken = await self._local_speak_sentence(DADDYS_HOME_REPLY)
+        if self._turn_done_event is not None:
+            self._turn_done_event.set()
+        if not spoken:
+            self.set_speaking(False)
+        if self._claim_morning_briefing():
+            await asyncio.sleep(0.3)
+            await self._send_local_morning_briefing()
+
+    def _handle_daddys_home_command(self) -> None:
+        self.set_background_idle_mode(False)
+        self._wake_main_hud()
+        if self._local_mode_active and self._local_brain is not None and self._loop:
+            asyncio.run_coroutine_threadsafe(self._handle_daddys_home_local(), self._loop)
+            return
+        if self.session is not None and self._loop:
+            run_briefing = self._claim_morning_briefing()
+            asyncio.run_coroutine_threadsafe(
+                self._deliver_you_up_and_maybe_briefing(run_briefing, DADDYS_HOME_REPLY),
+                self._loop,
+            )
+            return
+        self.wake_from_daddys_home()
 
     def _show_background_feedback(self, message: str) -> None:
         if self._background_idle_mode:
@@ -1146,7 +1355,7 @@ class AuraLive:
         self.ui.write_log(f"SYS: Background assistant {state}: {reason}")
         self.ui.set_state(state)
 
-    async def _deliver_wake_greeting(self) -> None:
+    async def _deliver_wake_greeting(self, phrase: str = _WAKE_GREETING) -> None:
         session = self.session
         if session is None or self._session_end_event.is_set():
             return
@@ -1159,7 +1368,7 @@ class AuraLive:
                     "role": "user",
                     "parts": [{
                         "text": (
-                            f'Say exactly this and nothing else: "{_WAKE_GREETING}" '
+                            f'Say exactly this and nothing else: "{phrase}" '
                             "Then listen for the user's request."
                         )
                     }],
@@ -1201,6 +1410,11 @@ class AuraLive:
         self._sleep_until_wake = True
         self._wake_requested_event.clear()
         self._wake_greeting_pending.clear()
+        self._you_up_greeting_pending.clear()
+        if getattr(self, "_daddys_home_greeting_pending", None) is not None:
+            self._daddys_home_greeting_pending.clear()
+        if getattr(self, "_wake_briefing_pending", None) is not None:
+            self._wake_briefing_pending.clear()
         self._end_active_session("dismiss")
 
     def request_shutdown(self) -> None:
@@ -1208,6 +1422,11 @@ class AuraLive:
         self._wake_requested_event.set()
         self._signal_wake_loop()
         self._wake_greeting_pending.clear()
+        self._you_up_greeting_pending.clear()
+        if getattr(self, "_daddys_home_greeting_pending", None) is not None:
+            self._daddys_home_greeting_pending.clear()
+        if getattr(self, "_wake_briefing_pending", None) is not None:
+            self._wake_briefing_pending.clear()
         self._end_active_session("shutdown")
 
     def _end_active_session(self, reason: str) -> None:
@@ -1855,6 +2074,12 @@ class AuraLive:
         if background_idle and _is_close_background_command(text):
             self.ui.dismiss_background_orb("voice command")
             return
+        if is_daddys_home_phrase(text):
+            await self._handle_daddys_home_local()
+            return
+        if is_you_up_phrase(text):
+            await self._handle_you_up_local()
+            return
         if _is_open_aura_command(text):
             self._open_aura_window()
             return
@@ -1878,11 +2103,13 @@ class AuraLive:
                     "Answer directly based strictly on the past conversation above. If nothing was found, state so honestly."
                 )
         # [AURA-FEATURE: adaptive-learning]
+        raw_text = text
+        prompt_text = text
         try:
             from core.learning import get_learning_engine
-            _l_ctx = get_learning_engine().retrieve_relevant_experience(text)
+            _l_ctx = get_learning_engine().retrieve_relevant_experience(raw_text)
             if _l_ctx:
-                text = f"{text}\n\n{_l_ctx}"
+                prompt_text = f"{raw_text}\n\n{_l_ctx}"
         except Exception:
             pass
         if self._local_brain is None:
@@ -1911,6 +2138,14 @@ class AuraLive:
             self.ui.handle_notification_command(notification_intent)
             return
         system_intent = match_system_control_intent(text)
+        if system_intent:
+            # Never swallow conversational yes/no/cancel replies when no OS
+            # change is actually waiting for confirmation.
+            if (
+                system_intent.get("operation") == "confirm"
+                and self._pending_system_change is None
+            ):
+                system_intent = None
         if system_intent:
             threading.Thread(
                 target=self._dispatch_system_intent,
@@ -1946,6 +2181,8 @@ class AuraLive:
             pass
         if not hasattr(self, "_local_turn_lock"):
             self._local_turn_lock = asyncio.Lock()
+        if log_user:
+            self._begin_model_task()
         async with self._local_turn_lock:
             self._local_turn_task = asyncio.current_task()
             self._local_turn_active.set()
@@ -1960,17 +2197,17 @@ class AuraLive:
             if not background_idle:
                 self.ui.set_state("THINKING")
             if log_user:
-                self.ui.write_log(f"You: {text}")
+                self.ui.write_log(f"You: {raw_text}")
             self._last_user_speech = time.monotonic()
             try:
                 timeout = background_settings["response_timeout_seconds"]
                 reply = ""
                 # [AURA-FEATURE: parallel-orchestration]
-                if getattr(self, "_orchestrator", None) is not None and self._orchestrator.should_handle(text):
+                if getattr(self, "_orchestrator", None) is not None and self._orchestrator.should_handle(raw_text):
                     try:
                         _launch = await asyncio.wait_for(
                             self._orchestrator.start_background(
-                                text,
+                                raw_text,
                                 on_complete=self._on_background_orchestration_done,
                             ),
                             timeout=timeout,
@@ -1984,7 +2221,7 @@ class AuraLive:
                     for attempt in range(2):
                         try:
                             reply = await asyncio.wait_for(
-                                self._local_brain.ask(text), timeout=timeout
+                                self._local_brain.ask(prompt_text), timeout=timeout
                             )
                             break
                         except asyncio.CancelledError:
@@ -2000,21 +2237,22 @@ class AuraLive:
                     self.ui.write_log(f"{self._asst_name}: {reply}")
                     self.ui.show_background_reply(reply)
                     if record_user:
-                        self._session_log.append(f"User: {text}")
+                        self._session_log.append(f"User: {raw_text}")
                     self._session_log.append(f"{self._asst_name}: {reply}")
                     # [AURA-FEATURE: conversation-recall]
                     cm = get_feature_registry().chat_memory_manager
                     if cm:
                         if record_user:
-                            cm.log_turn("user", text)
+                            cm.log_turn("user", raw_text)
                         cm.log_turn("assistant", reply)
                     # [AURA-FEATURE: adaptive-learning]
                     try:
                         from core.learning import get_learning_engine
                         _le = get_learning_engine()
-                        _le.process_feedback(text)
+                        if record_user:
+                            _le.process_feedback(raw_text)
                         _le.record_experience(
-                            task=text, outcome=reply, task_type="local_turn",
+                            task=raw_text, outcome=reply, task_type="local_turn",
                             duration_ms=int((time.perf_counter() - self._local_turn_started_at) * 1000),
                             success=True,
                         )
@@ -2226,6 +2464,8 @@ class AuraLive:
                                     transcript,
                                     re.IGNORECASE,
                                 )
+                                and not is_you_up_phrase(transcript)
+                                and not is_daddys_home_phrase(transcript)
                             ):
                                 self.ui.show_background_orb()
                             self.ui.write_log(
@@ -2334,8 +2574,11 @@ class AuraLive:
             if self._dashboard:
                 await self._dashboard.broadcast({"type": "status", "state": "active"})
             self._last_user_speech = time.monotonic()
+            you_up_greeting = self._take_you_up_greeting()
+            daddys_home_greeting = self._take_daddys_home_greeting()
+            wake_briefing = self._take_wake_briefing()
             wake_greeting = self._take_wake_greeting()
-            if wake_greeting:
+            if you_up_greeting or daddys_home_greeting or wake_greeting or wake_briefing:
                 self._face_welcome_pending = False
             self._session_active_event.set()
             started_at = asyncio.get_running_loop().time()
@@ -2343,12 +2586,35 @@ class AuraLive:
                 asyncio.create_task(self._listen_local_audio()),
                 asyncio.create_task(self._play_audio()),
             }
-            if self._face_welcome_pending and not wake_greeting:
+            if (
+                self._face_welcome_pending
+                and not wake_greeting
+                and not you_up_greeting
+                and not daddys_home_greeting
+                and not wake_briefing
+            ):
                 tasks.add(asyncio.create_task(self._speak_face_welcome()))
             reconnect = asyncio.create_task(self._reconnect_event.wait())
             lifecycle = asyncio.create_task(self._watch_session_lifecycle())
             try:
-                if wake_greeting:
+                if you_up_greeting or daddys_home_greeting:
+                    wake_reply = YOU_UP_REPLY if you_up_greeting else DADDYS_HOME_REPLY
+                    self._local_first_audio_pending = False
+                    self.ui.write_log(f"{self._asst_name}: {wake_reply}")
+                    if self._turn_done_event is not None:
+                        self._turn_done_event.clear()
+                    self.set_speaking(True)
+                    greeting_spoken = await self._local_speak_sentence(wake_reply)
+                    if self._turn_done_event is not None:
+                        self._turn_done_event.set()
+                    if not greeting_spoken:
+                        self.set_speaking(False)
+                    if wake_briefing:
+                        await asyncio.sleep(0.3)
+                        tasks.add(asyncio.create_task(self._send_local_morning_briefing()))
+                elif wake_briefing:
+                    tasks.add(asyncio.create_task(self._send_local_morning_briefing()))
+                elif wake_greeting:
                     self.ui.show_background_reply(_WAKE_GREETING)
                     self._local_first_audio_pending = False
                     if self._turn_done_event is not None:
@@ -2441,6 +2707,12 @@ class AuraLive:
         return url, key, f"{url}/auto-login?key={key}", manual
 
     def _on_text_command(self, text: str):
+        if is_daddys_home_phrase(text):
+            self._handle_daddys_home_command()
+            return
+        if is_you_up_phrase(text):
+            self._handle_you_up_command()
+            return
         if _is_open_aura_command(text):
             self._open_aura_window()
             return
@@ -2465,6 +2737,14 @@ class AuraLive:
                 )
         system_intent = match_system_control_intent(text)
         if system_intent:
+            # Never swallow conversational yes/no/cancel replies when no OS
+            # change is actually waiting for confirmation.
+            if (
+                system_intent.get("operation") == "confirm"
+                and self._pending_system_change is None
+            ):
+                system_intent = None
+        if system_intent:
             threading.Thread(
                 target=self._dispatch_system_intent,
                 args=(system_intent, text),
@@ -2476,6 +2756,7 @@ class AuraLive:
         if intent and (intent not in {"stop", "skip"} or self._notification_read_active()):
             self.ui.handle_notification_command(intent)
             return
+        self._begin_model_task()
         if self._cad_hooks.handle_text(text, speak=self.speak):
             return
         # [AURA-FEATURE: advanced-vision]
@@ -2515,6 +2796,7 @@ class AuraLive:
             ).start()
             return
         if not self._loop:
+            self._queue_pending_text_command(text)
             return
         protocol = self._memory_service.resolve_protocol(text)
         if protocol is not None:
@@ -2542,14 +2824,56 @@ class AuraLive:
                 self._local_turn(text, log_user=False), self._loop
             )
             return
-        if not self.session:
-            if self._background_idle_mode:
-                self.ui.show_background_reply(
-                    "AURA is reconnecting and can't accept a text request yet."
+        # Proactively open A.U.R.A's built-in browser for direct search commands
+        # so the browser responds immediately instead of waiting on a tool round-trip.
+        search_note = ""
+        direct_search = parse_direct_search_command(text)
+        if direct_search is not None:
+            search_query, search_engine = direct_search
+            open_mode = search_prefer_in_app(
+                search_query, engine=search_engine, player=self.ui
+            )
+            if open_mode == "in_app":
+                where = (
+                    "YouTube inside my built-in browser"
+                    if search_engine == "youtube"
+                    else "my built-in browser"
                 )
+                ack = f"Right away — opening {where} and searching for '{search_query}'."
+                self.ui.write_log(f"{self._asst_name}: {ack}")
+                self.ui.show_background_reply(ack)
+                search_note = (
+                    f"[BROWSER_ALREADY_OPENED] You have already opened {where} "
+                    f"with results for '{search_query}'. Do NOT call browser_control "
+                    "or web_search to reopen it; briefly and warmly confirm it is "
+                    "open on screen and offer to play or summarize anything they like."
+                )
+            elif open_mode == "system":
+                where = "YouTube in your default browser" if search_engine == "youtube" else "your default browser"
+                ack = f"Opening {where} and searching for '{search_query}' now."
+                self.ui.write_log(f"{self._asst_name}: {ack}")
+                self.ui.show_background_reply(ack)
+                search_note = (
+                    f"[BROWSER_ALREADY_OPENED] You have already opened {where} "
+                    f"with results for '{search_query}'. Do NOT reopen it; briefly "
+                    "and warmly confirm it is open and offer help with the results."
+                )
+        if not self.session:
+            if not search_note:
+                self._queue_pending_text_command(text)
             return
+        self._record_user_text_turn(text)
+        if not self._background_idle_mode:
+            self.ui.set_state("THINKING")
+        prompt_to_send = (
+            f"{text}\n\n{search_note}" if search_note else text
+        )
         # [AURA-FEATURE: parallel-orchestration]
-        if getattr(self, "_orchestrator", None) is not None and self._orchestrator.should_handle(text):
+        if (
+            not search_note
+            and getattr(self, "_orchestrator", None) is not None
+            and self._orchestrator.should_handle(text)
+        ):
             async def _dispatch_gemini_or_orchestrate() -> None:
                 try:
                     launch = await asyncio.wait_for(
@@ -2568,23 +2892,92 @@ class AuraLive:
                     pass
                 if self._background_idle_mode:
                     await self._send_background_text(text)
-                elif self.session is not None:
-                    await self.session.send_client_content(
-                        turns={"role": "user", "parts": [{"text": text}]},
-                        turn_complete=True,
-                    )
+                else:
+                    await self._send_text_to_session(text, prompt_override=prompt_to_send)
 
             asyncio.run_coroutine_threadsafe(_dispatch_gemini_or_orchestrate(), self._loop)
             return
         request = (
-            self._send_background_text(text)
+            self._send_background_text(prompt_to_send)
             if self._background_idle_mode
-            else self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True,
-            )
+            else self._send_text_to_session(text, prompt_override=prompt_to_send)
         )
         asyncio.run_coroutine_threadsafe(request, self._loop)
+
+    def _queue_pending_text_command(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        with self._pending_text_lock:
+            if len(self._pending_text_commands) >= 10:
+                self._pending_text_commands.pop(0)
+            self._pending_text_commands.append(cleaned)
+        notice = "Still connecting — I've queued your message and will handle it the moment I'm online."
+        self.ui.write_log(f"SYS: {notice}")
+        if self._background_idle_mode:
+            self.ui.show_background_reply(notice)
+
+    def _record_user_text_turn(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self._last_user_speech = time.monotonic()
+        self._last_out_logged = ""
+        self._session_log.append(f"User: {cleaned}")
+        try:
+            cm = get_feature_registry().chat_memory_manager
+            if cm:
+                cm.log_turn("user", cleaned)
+        except Exception:
+            pass
+        try:
+            from core.learning import get_learning_engine
+            get_learning_engine().process_feedback(cleaned)
+        except Exception:
+            pass
+
+    async def _send_text_to_session(self, text: str, *, prompt_override: str | None = None) -> None:
+        session = self.session
+        if session is None:
+            self._queue_pending_text_command(text)
+            return
+        payload = prompt_override if prompt_override is not None else text
+        try:
+            await session.send_client_content(
+                turns={"role": "user", "parts": [{"text": payload}]},
+                turn_complete=True,
+            )
+        except Exception as exc:
+            print(f"[AURA] ❌ Text send failed: {exc}")
+            self.ui.write_log(f"ERR: Could not send message to {self._asst_name} ({exc}).")
+            self._queue_pending_text_command(text)
+            if not self._background_idle_mode and not self.ui.muted:
+                self.ui.set_state("LISTENING")
+
+    async def _flush_pending_text_commands(self) -> None:
+        await asyncio.sleep(0.25)
+        if self._session_end_event.is_set() or self.session is None:
+            return
+        with self._pending_text_lock:
+            queued = list(self._pending_text_commands)
+            self._pending_text_commands.clear()
+        for cmd in queued:
+            if self.session is None or self._session_end_event.is_set():
+                self._queue_pending_text_command(cmd)
+                return
+            self._record_user_text_turn(cmd)
+            if not self._background_idle_mode:
+                self.ui.set_state("THINKING")
+            await self._send_text_to_session(cmd)
+
+    def _begin_model_task(self) -> None:
+        """Start a fresh model-selection notification scope for a new command."""
+        try:
+            from model_router import router as model_router
+
+            model_router.begin_task()
+        except Exception:
+            pass
 
     def _on_voice_text(self, text: str) -> bool:
         return self._cad_hooks.handle_voice_text(text)
@@ -3423,12 +3816,98 @@ class AuraLive:
 
         return out
 
+    @staticmethod
+    def _describe_tool_progress(name: str, args: dict) -> str:
+        """Return a brief, warm, task-specific status line while a tool runs."""
+        query = str(args.get("query") or args.get("url") or args.get("topic") or "").strip()
+        short_q = query[:70] + ("…" if len(query) > 70 else "")
+        if name == "browser_control":
+            action = str(args.get("action") or "").lower().strip()
+            if action == "search" and short_q:
+                return f"Opening my browser and searching for '{short_q}'."
+            if action in ("go_to", "new_tab") and short_q:
+                return f"Opening '{short_q}' in my browser."
+            if action == "close":
+                return "Closing the browser now."
+            return "Working in my browser now."
+        if name == "web_search":
+            mode = str(args.get("mode") or "search").lower().strip()
+            if short_q:
+                if mode == "news":
+                    return f"Checking the latest news on '{short_q}' and pulling it up."
+                if mode == "price":
+                    return f"Looking up current prices for '{short_q}'."
+                if mode == "research":
+                    return f"Researching '{short_q}' thoroughly now."
+                return f"Searching the web for '{short_q}' and opening the results."
+            return "Running that web search now."
+        if name == "youtube_video":
+            action = str(args.get("action") or "play").lower().strip()
+            if short_q and action == "play":
+                return f"Pulling up '{short_q}' on YouTube for you."
+            if action == "summarize":
+                return "Fetching the transcript and putting together a summary."
+            if action == "trending":
+                return "Checking what's trending on YouTube right now."
+            return "Checking YouTube now."
+        if name == "weather_report":
+            city = str(args.get("city") or "").strip()
+            return f"Checking the weather{f' in {city}' if city else ''} now."
+        if name == "flight_finder":
+            return "Checking flight options now — this takes a moment."
+        if name == "open_app":
+            app = str(args.get("app_name") or "").strip()
+            return f"Opening {app} now." if app else "Opening that for you now."
+        if name == "code_helper":
+            return "Working through the code now."
+        if name == "dev_agent":
+            return "Building that project now — I'll keep you posted."
+        if name == "file_processor":
+            return "Reading through that file now."
+        if name == "screen_agent":
+            return "Taking care of that on screen now."
+        if name == "send_message":
+            return "Preparing that message now."
+        if name == "orchestrate_task":
+            return "Coordinating those tasks in parallel now."
+        if name == "cad_design":
+            return "Preparing the CAD design now."
+        if name in ("earth_control", "earth_inspect"):
+            return "Updating the Earth view now."
+        return ""
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
 
         print(f"[AURA] 🔧 {name}  {args}")
         self.ui.set_state("THINKING")
+
+        _silent_tools = {
+            "save_memory", "memory_save", "memory_update", "memory_delete",
+            "memory_list", "memory_recall", "recall_memory",
+            "recall_conversation", "screen_process",
+        }
+        _progress_msg = "" if name in _silent_tools else self._describe_tool_progress(name, args)
+        if _progress_msg and not getattr(self, "_turn_spoke_before_tool", False):
+            # Gemini occasionally jumps straight to a tool call with zero speech.
+            # Surface an immediate, human status line so the UI never feels silent.
+            self.ui.write_log(f"{self._asst_name}: {_progress_msg}")
+            self.ui.show_background_reply(_progress_msg)
+
+        async def _slow_tool_heartbeat() -> None:
+            try:
+                await asyncio.sleep(2.5)
+                if _progress_msg:
+                    self.ui.write_log(f"SYS: Still working — {_progress_msg}")
+            except asyncio.CancelledError:
+                pass
+
+        _heartbeat_task = (
+            asyncio.create_task(_slow_tool_heartbeat())
+            if _progress_msg
+            else None
+        )
 
 
         if name == "save_memory":
@@ -3740,6 +4219,9 @@ class AuraLive:
             result = f"Tool '{name}' failed: {e}"
             traceback.print_exc()
             self.speak_error(name, e)
+        finally:
+            if _heartbeat_task is not None and not _heartbeat_task.done():
+                _heartbeat_task.cancel()
 
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -4137,6 +4619,8 @@ class AuraLive:
         print("[AURA] 👂 Recv started")
         out_buf, in_buf = [], []
         gemini_audio_buffer: list[bytes] = []
+        you_up_handled_for_turn = False
+        daddys_home_handled_for_turn = False
 
         try:
             while True:
@@ -4172,11 +4656,12 @@ class AuraLive:
                         asyncio.create_task(_graceful_go_away_reconnect())
 
                     if response.data:
+                        self._turn_spoke_before_tool = True
                         if self._background_response_started is not None:
                             self._background_response_started.set()
                             self._background_retrying = False
-                        if self._interrupted:
-                            pass  # discard: interrupted
+                        if self._interrupted or you_up_handled_for_turn or daddys_home_handled_for_turn:
+                            pass  # discard: interrupted or superseded by main-HUD wake phrase
                         elif (
                             self._background_idle_mode
                             and not self._background_assistant_config[
@@ -4202,6 +4687,9 @@ class AuraLive:
                         sc = response.server_content
 
                         if getattr(sc, "interrupted", False):
+                            self._turn_spoke_before_tool = False
+                            you_up_handled_for_turn = False
+                            daddys_home_handled_for_turn = False
                             if self.audio_in_queue is not None:
                                 while True:
                                     try:
@@ -4221,6 +4709,8 @@ class AuraLive:
 
                         if (
                             not self._interrupted
+                            and not you_up_handled_for_turn
+                            and not daddys_home_handled_for_turn
                             and sc.output_transcription
                             and sc.output_transcription.text
                         ):
@@ -4233,6 +4723,7 @@ class AuraLive:
                             # sailed straight back in, which logged the answer
                             # twice AND made the avatar mouth it twice.
                             if txt and not _is_repeat_chunk(txt, out_buf):
+                                self._turn_spoke_before_tool = True
                                 out_buf.append(txt)
                                 if self._background_response_started is not None:
                                     self._background_response_started.set()
@@ -4255,6 +4746,8 @@ class AuraLive:
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt:
+                                if not in_buf:
+                                    self._begin_model_task()
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
                                 self._set_background_state(
@@ -4277,13 +4770,68 @@ class AuraLive:
                                                 " ".join(in_buf)
                                             )
                                         )
+                                partial_in = " ".join(in_buf).strip()
                                 if (
+                                    not daddys_home_handled_for_turn
+                                    and not you_up_handled_for_turn
+                                    and is_daddys_home_phrase(partial_in)
+                                ):
+                                    daddys_home_handled_for_turn = True
+                                    self._finish_background_response_watch()
+                                    self.set_background_idle_mode(False)
+                                    self._wake_main_hud()
+                                    self.ui.write_log(
+                                        "SYS: 'Wake Up, Daddy's Home' detected — opening main HUD."
+                                    )
+                                    if self.audio_in_queue is not None:
+                                        while True:
+                                            try:
+                                                self.audio_in_queue.get_nowait()
+                                            except asyncio.QueueEmpty:
+                                                break
+                                    if self._jitter_buffer is not None:
+                                        self._jitter_buffer.reset()
+                                    gemini_audio_buffer.clear()
+                                    out_buf = []
+                                    self._visemes.reset()
+                                    self._play_cursor = 0.0
+                                    self.set_speaking(False)
+                                elif (
+                                    not you_up_handled_for_turn
+                                    and not daddys_home_handled_for_turn
+                                    and is_you_up_phrase(partial_in)
+                                ):
+                                    you_up_handled_for_turn = True
+                                    self._finish_background_response_watch()
+                                    self.set_background_idle_mode(False)
+                                    self._wake_main_hud()
+                                    self.ui.write_log(
+                                        "SYS: 'AURA, You Up?' detected — routing reply to Gemini."
+                                    )
+                                    if self.audio_in_queue is not None:
+                                        while True:
+                                            try:
+                                                self.audio_in_queue.get_nowait()
+                                            except asyncio.QueueEmpty:
+                                                break
+                                    if self._jitter_buffer is not None:
+                                        self._jitter_buffer.reset()
+                                    gemini_audio_buffer.clear()
+                                    out_buf = []
+                                    self._visemes.reset()
+                                    self._play_cursor = 0.0
+                                    self.set_speaking(False)
+                                elif (
                                     self._background_idle_mode
                                     and re.search(
                                         r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?(?:aura|ora|aurora)\b",
-                                        txt,
+                                        partial_in,
                                         re.IGNORECASE,
                                     )
+                                    and not is_you_up_phrase(partial_in)
+                                    and not is_you_up_partial_prefix(partial_in)
+                                    and not is_daddys_home_phrase(partial_in)
+                                    and not is_daddys_home_partial_prefix(partial_in)
                                 ):
                                     self.ui.show_background_orb()
 
@@ -4293,12 +4841,44 @@ class AuraLive:
                             # flag and skip all further processing for that turn.
                             if self._interrupted:
                                 self._interrupted = False
+                                you_up_handled_for_turn = False
+                                daddys_home_handled_for_turn = False
                                 in_buf    = []
                                 out_buf   = []
                                 gemini_audio_buffer.clear()
                                 self._visemes.reset()
                                 if self._turn_done_event:
                                     self._turn_done_event.set()
+                                continue
+
+                            if daddys_home_handled_for_turn:
+                                daddys_home_handled_for_turn = False
+                                in_buf    = []
+                                out_buf   = []
+                                gemini_audio_buffer.clear()
+                                self._visemes.reset()
+                                if self._turn_done_event:
+                                    self._turn_done_event.set()
+                                run_briefing = self._claim_morning_briefing()
+                                asyncio.create_task(
+                                    self._deliver_you_up_and_maybe_briefing(
+                                        run_briefing, DADDYS_HOME_REPLY
+                                    )
+                                )
+                                continue
+
+                            if you_up_handled_for_turn:
+                                you_up_handled_for_turn = False
+                                in_buf    = []
+                                out_buf   = []
+                                gemini_audio_buffer.clear()
+                                self._visemes.reset()
+                                if self._turn_done_event:
+                                    self._turn_done_event.set()
+                                run_briefing = self._claim_morning_briefing()
+                                asyncio.create_task(
+                                    self._deliver_you_up_and_maybe_briefing(run_briefing)
+                                )
                                 continue
 
                             full_in = " ".join(in_buf).strip()
@@ -4436,6 +5016,7 @@ class AuraLive:
                                     )
                             gemini_audio_buffer.clear()
                             out_buf = []
+                            self._turn_spoke_before_tool = False
                             if self._turn_done_event:
                                 self._turn_done_event.set()
 
@@ -4459,6 +5040,7 @@ class AuraLive:
                             print(f"[AURA] 📞 {fc.name}")
                             fr = await self._execute_tool(fc)
                             fn_responses.append(fr)
+                        self._turn_spoke_before_tool = False
                         await self.session.send_tool_response(
                             function_responses=fn_responses
                         )
@@ -4858,6 +5440,78 @@ class AuraLive:
 
         asyncio.create_task(_deliver_news())
 
+    async def _send_local_morning_briefing(self) -> None:
+        """Deliver morning briefing and news in Local AI mode."""
+        loop = asyncio.get_running_loop()
+        news_future = loop.run_in_executor(None, _fetch_news_sync, "top world news today")
+
+        def _fetch_calendar_briefing_sync() -> str:
+            try:
+                from core.calendar.service import get_calendar_service
+
+                return get_calendar_service().briefing_section()
+            except Exception:
+                return ""
+
+        cal_future = loop.run_in_executor(None, _fetch_calendar_briefing_sync)
+        time_str = datetime.now().strftime("%H:%M")
+        last = await asyncio.to_thread(pop_last_session)
+        greeting = f"Good day. It is {time_str}. I am fetching today's news now."
+        if last and last.get("summary"):
+            greeting += f" Last time: {last['summary']}"
+
+        self.ui.write_log(f"{self._asst_name}: {greeting}")
+        self._local_first_audio_pending = False
+        if self._turn_done_event is not None:
+            self._turn_done_event.clear()
+        self.set_speaking(True)
+        spoken = await self._local_speak_sentence(greeting)
+        if self._turn_done_event is not None:
+            self._turn_done_event.set()
+        if not spoken:
+            self.set_speaking(False)
+
+        try:
+            news_text = await asyncio.wait_for(asyncio.wrap_future(news_future), timeout=8.0)
+        except Exception as e:
+            self.ui.write_log(f"SYS: News fetch timed out/failed: {e!r}")
+            news_text = ""
+
+        try:
+            cal_text = await asyncio.wait_for(asyncio.wrap_future(cal_future), timeout=1.5)
+        except Exception:
+            cal_text = ""
+
+        cal_clause = f"\n\nSchedule: {cal_text}" if cal_text else ""
+        failed = (not news_text) or news_text.startswith(
+            ("No news found", "Search failed", "Please provide")
+        )
+        if not failed:
+            self.ui.show_content("NEWS — top world news today", news_text + cal_clause)
+            first_line = next(
+                (ln.strip().lstrip("•-*0123456789.) ") for ln in news_text.splitlines() if ln.strip()),
+                "",
+            )
+            news_speech = (
+                f"Top headline: {first_line}. The full news list is displayed on screen."
+                if first_line
+                else "Today's top news headlines are displayed on screen."
+            )
+        else:
+            news_speech = "News headlines could not be fetched right now."
+        if cal_text:
+            news_speech += f" Schedule: {cal_text}"
+
+        self.ui.write_log(f"{self._asst_name}: {news_speech}")
+        if self._turn_done_event is not None:
+            self._turn_done_event.clear()
+        self.set_speaking(True)
+        spoken = await self._local_speak_sentence(news_speech)
+        if self._turn_done_event is not None:
+            self._turn_done_event.set()
+        if not spoken:
+            self.set_speaking(False)
+
     # ── Session memory ──────────────────────────────────────────────────────────
 
     async def _save_session_summary(self) -> None:
@@ -5238,8 +5892,11 @@ class AuraLive:
                     self._interrupted          = False
                     self._go_away_reconnect_pending = False
                     self._last_user_speech     = time.monotonic()
+                    you_up_greeting = self._take_you_up_greeting()
+                    daddys_home_greeting = self._take_daddys_home_greeting()
+                    wake_briefing = self._take_wake_briefing()
                     wake_greeting = self._take_wake_greeting()
-                    if wake_greeting:
+                    if you_up_greeting or daddys_home_greeting or wake_greeting or wake_briefing:
                         self._face_welcome_pending = False
                     self._session_active_event.set()
 
@@ -5257,6 +5914,7 @@ class AuraLive:
                     if not self._background_idle_mode:
                         self.ui.set_state("LISTENING")
                     self.ui.write_log("SYS: AURA online.")
+                    tg.create_task(self._flush_pending_text_commands())
 
                     if self._dashboard:
                         await self._dashboard.broadcast({"type": "status", "state": "active"})
@@ -5272,21 +5930,33 @@ class AuraLive:
                     tg.create_task(self._run_background_monitor())
                     tg.create_task(self._run_proactive_mode())
                     tg.create_task(self._run_calendar_loop())
-                    if wake_greeting:
+                    # Morning briefing — fires once per process launch (if enabled):
+                    #   - normal (non-background) launch, OR
+                    #   - first wake-up via 'AURA, You Up?', 'Wake Up, Daddy's Home', or double-clap.
+                    run_briefing = wake_briefing or (
+                        not self._background_mode
+                        and self._claim_morning_briefing()
+                    )
+                    if you_up_greeting:
+                        tg.create_task(
+                            self._deliver_you_up_and_maybe_briefing(
+                                run_briefing, YOU_UP_REPLY
+                            )
+                        )
+                    elif daddys_home_greeting:
+                        tg.create_task(
+                            self._deliver_you_up_and_maybe_briefing(
+                                run_briefing, DADDYS_HOME_REPLY
+                            )
+                        )
+                    elif run_briefing:
+                        tg.create_task(self._send_startup_briefing())
+                    elif wake_greeting:
                         tg.create_task(self._deliver_wake_greeting())
                     if self._face_welcome_pending:
                         tg.create_task(self._speak_face_welcome())
                     if self._dashboard:
                         tg.create_task(self._relay_phone_audio())
-
-                    # Morning briefing — fires once per process launch (if enabled).
-                    if (
-                        not self._background_mode
-                        and not self._briefing_sent
-                        and get_brief_enabled()
-                    ):
-                        self._briefing_sent = True
-                        tg.create_task(self._send_startup_briefing())
 
             except KeyboardInterrupt:
                 raise

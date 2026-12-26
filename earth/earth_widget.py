@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, QUrl
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QThread, QTimer, QUrl
 from PyQt6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QPolygon, QRegion, QShortcut
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkInformation, QNetworkRequest
 from PyQt6.QtWidgets import (
@@ -161,6 +161,10 @@ class _EarthHeader(QWidget):
         try:
             if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
                 point = event.globalPosition().toPoint() - self._drag_offset
+                if not self._owner.isWindow():
+                    parent = self._owner.parentWidget()
+                    if parent is not None:
+                        point = parent.mapFromGlobal(point)
                 self._owner.move_clamped(point)
                 self._owner.user_moved = True
                 event.accept()
@@ -205,11 +209,24 @@ class EarthWidget(QWidget):
 
     _MIN_SIZE = (360, 300)
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, *, floating: bool = False):
+        if floating:
+            super().__init__(
+                parent,
+                Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint,
+            )
+        else:
+            super().__init__(parent)
+        self._floating = bool(floating)
         self.setObjectName("EarthWidget")
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet("QWidget#EarthWidget { background: transparent; border: none; }")
+        if self._floating:
+            # Avoid WS_EX_LAYERED on a top-level QWebEngineView window on Windows;
+            # the chamfered HUD frame uses setMask(), matching NewsVideoPanel.
+            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+            self.setStyleSheet("QWidget#EarthWidget { background: #040302; border: none; }")
+        else:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self.setStyleSheet("QWidget#EarthWidget { background: transparent; border: none; }")
         self._last_accent = ""
         self._last_mask_key = None
         self._hud_cut = 11.0
@@ -228,6 +245,7 @@ class EarthWidget(QWidget):
         self._retry_when_visible = False
         self._edge_fallback_attempted = False
         self._profile_storage_error = ""
+        self._osiris_bridge = None
 
         self._profile = self._create_profile()
         self._page = _GodseyePage(self._profile, self)
@@ -260,6 +278,16 @@ class EarthWidget(QWidget):
 
         self.resize(*self._MIN_SIZE)
         self.hide()
+
+        # Construct the bridge on the Qt GUI thread so worker-thread actions
+        # always dispatch QWebEnginePage calls onto the correct thread.
+        try:
+            from earth.osiris_bridge import OsirisBridge
+
+            self._osiris_bridge = OsirisBridge(self)
+        except Exception:
+            self._osiris_bridge = None
+            _LOGGER.exception("Could not initialize the OSIRIS control bridge")
 
     def _create_profile(self) -> QWebEngineProfile:
         profile = QWebEngineProfile("aura_godseye", self)
@@ -536,10 +564,30 @@ class EarthWidget(QWidget):
         host = url.host().lower().rstrip(".")
         return host == _SITE_HOST or host.endswith("." + _SITE_HOST)
 
+    def _host_window(self):
+        main_window = self.window()
+        if main_window is self:
+            parent = self.parentWidget()
+            if parent is not None:
+                return parent.window()
+        return main_window
+
+    def _parent_area(self) -> QRect:
+        parent = self.parentWidget()
+        if parent is None:
+            return QRect(0, 0, 1280, 800)
+        if self.isWindow():
+            return QRect(parent.mapToGlobal(QPoint(0, 0)), parent.size())
+        return parent.rect()
+
     def _open_external_in_aura(self, url: QUrl) -> None:
         try:
             target = url.toString()
             main_window = self.window()
+            if main_window is self:
+                parent = self.parentWidget()
+                if parent is not None:
+                    main_window = parent.window()
             if is_stream_url(target):
                 stream_signal = getattr(main_window, "_stream_cmd_sig", None)
                 if stream_signal is not None:
@@ -618,6 +666,8 @@ class EarthWidget(QWidget):
             self._last_load_error = ""
             if self._suppressed_abort_url:
                 return
+            if self._osiris_bridge is not None:
+                self._osiris_bridge.notify_page_loading()
             self._show_loading()
         except Exception:
             _LOGGER.exception("Could not handle the OSIRIS load-started event")
@@ -643,6 +693,8 @@ class EarthWidget(QWidget):
                     self._suppressed_abort_url = ""
                     return
                 self._suppressed_abort_url = ""
+                if self._osiris_bridge is not None:
+                    self._osiris_bridge.notify_page_loaded(False)
                 self._show_error(self._human_error(self._last_load_error))
                 self._schedule_retry()
                 return
@@ -650,6 +702,8 @@ class EarthWidget(QWidget):
             self._loaded_once = True
             self._retry_count = 0
             self._retry_timer.stop()
+            if self._osiris_bridge is not None:
+                self._osiris_bridge.notify_page_loaded(True)
             self._verifying_response = True
             self._overlay_title.setText("VERIFYING SITE RESPONSE…")
             self._overlay_detail.setText("Checking the OSIRIS server response")
@@ -788,7 +842,7 @@ class EarthWidget(QWidget):
 
     def _open_edge_fallback(self) -> bool:
         try:
-            main_window = self.window()
+            main_window = self._host_window()
             if getattr(main_window, "_edge_broken", False):
                 return False
             from ui import _edge_available
@@ -818,6 +872,8 @@ class EarthWidget(QWidget):
                 status,
                 exit_code,
             )
+            if self._osiris_bridge is not None:
+                self._osiris_bridge.notify_page_loading()
             self._show_error("The OSIRIS renderer stopped unexpectedly. Retrying…")
             self._schedule_retry()
         except Exception:
@@ -912,6 +968,8 @@ class EarthWidget(QWidget):
             self._apply_header_theme()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.isWindow():
+            p.fillRect(self.rect(), QColor(4, 3, 2))
         if self._fullscreen:
             r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
             p.fillRect(self.rect(), QColor(4, 3, 2, 250))
@@ -989,6 +1047,8 @@ class EarthWidget(QWidget):
     def closeEvent(self, event) -> None:
         try:
             self._retry_timer.stop()
+            if self._osiris_bridge is not None:
+                self._osiris_bridge.shutdown()
             self._set_lifecycle_state("Frozen")
             super().closeEvent(event)
         except Exception:
@@ -997,8 +1057,7 @@ class EarthWidget(QWidget):
 
     def _expanded_rect(self) -> QRect:
         """Compute Neural Map-style centered floating geometry (84% x 82%)."""
-        parent = self.parentWidget()
-        area = parent.rect() if parent is not None else QRect(0, 0, 1280, 800)
+        area = self._parent_area()
         w = min(area.width(), max(self._MIN_SIZE[0], int(area.width() * 0.84)))
         h = min(area.height(), max(self._MIN_SIZE[1], int(area.height() * 0.82)))
         return QRect(
@@ -1039,8 +1098,9 @@ class EarthWidget(QWidget):
         if hasattr(self, "_layout"):
             self._layout.setContentsMargins(2, 2, 2, 2)
         self.clearMask()
-        self._last_mask_key = (True, parent.width(), parent.height())
-        self.setGeometry(parent.rect())
+        area = self._parent_area()
+        self._last_mask_key = (True, area.width(), area.height())
+        self.setGeometry(area)
         self.raise_()
         self._sync_view_geometry()
         self.update()
@@ -1092,7 +1152,16 @@ class EarthWidget(QWidget):
             if parent is None:
                 return
             room = parent.findChild(QWidget, "RoomWatchBox")
-            if room is not None and room.isVisible():
+            if self.isWindow():
+                origin = parent.mapToGlobal(QPoint(0, 0))
+                if room is not None and room.isVisible():
+                    room_tl = room.mapToGlobal(QPoint(0, 0))
+                    x = room_tl.x() + room.width() - self.width()
+                    y = room_tl.y() + room.height() + 8
+                else:
+                    x = origin.x() + parent.width() - self.width() - 16
+                    y = origin.y() + 64
+            elif room is not None and room.isVisible():
                 x = room.x() + room.width() - self.width()
                 y = room.y() + room.height() + 8
             else:
@@ -1107,8 +1176,15 @@ class EarthWidget(QWidget):
             if parent is None:
                 self.move(point)
                 return
-            x = max(0, min(point.x(), max(0, parent.width() - self.width())))
-            y = max(0, min(point.y(), max(0, parent.height() - self.height())))
+            if self.isWindow():
+                origin = parent.mapToGlobal(QPoint(0, 0))
+                min_x, min_y = origin.x(), origin.y()
+            else:
+                min_x, min_y = 0, 0
+            max_x = min_x + max(0, parent.width() - self.width())
+            max_y = min_y + max(0, parent.height() - self.height())
+            x = max(min_x, min(point.x(), max_x))
+            y = max(min_y, min(point.y(), max_y))
             self.move(x, y)
         except Exception:
             _LOGGER.exception("Could not move the God's Eye panel")
@@ -1119,7 +1195,7 @@ class EarthWidget(QWidget):
             if parent is None:
                 return
             if self._fullscreen:
-                self.setGeometry(parent.rect())
+                self.setGeometry(self._parent_area())
             elif self._maximized:
                 self.setGeometry(self._expanded_rect())
             elif self.isVisible():
@@ -1151,6 +1227,17 @@ class EarthWidget(QWidget):
         except Exception:
             _LOGGER.exception("Could not handle a God's Eye route request")
 
+    def get_osiris_bridge(self):
+        """Return the thread-safe OSIRIS control bridge bound to the Qt GUI thread."""
+        if self._osiris_bridge is None:
+            if self.thread() == QThread.currentThread():
+                from earth.osiris_bridge import OsirisBridge
+
+                self._osiris_bridge = OsirisBridge(self)
+            else:
+                _LOGGER.warning("OSIRIS bridge requested off the GUI thread before initialization")
+        return self._osiris_bridge
+
     def handle_command(self, command, origin="", destination="") -> None:
         try:
             if command == "hide":
@@ -1163,6 +1250,10 @@ class EarthWidget(QWidget):
             elif command == "maximize":
                 self.show()
                 self.maximize()
+            elif command == "fullscreen":
+                self.show()
+                if not self._fullscreen:
+                    self.toggle_fullscreen()
             elif command == "route" and origin and destination:
                 self.request_route(origin, destination)
             elif command == "toggle":

@@ -24,8 +24,8 @@ class ProactiveEngine:
 
     def __init__(
         self,
-        min_silence_secs: int = 900,
-        check_cooldown:   int = 1200,
+        min_silence_secs: int = 600,
+        check_cooldown:   int = 900,
     ):
         self.min_silence_secs = min_silence_secs
         self.check_cooldown   = check_cooldown

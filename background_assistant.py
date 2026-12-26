@@ -22,6 +22,13 @@ from PyQt6.QtWidgets import (
 )
 
 import platform_bg
+from aura_clap import (
+    YOU_UP_REPLY,
+    is_daddys_home_partial_prefix,
+    is_daddys_home_phrase,
+    is_you_up_partial_prefix,
+    is_you_up_phrase,
+)
 from core import audio_devices
 from memory.config_manager import (
     get_background_assistant_config,
@@ -43,10 +50,58 @@ _WAKE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _WAKE_GREETING = "Hey, how can I help you today?"
+_YOU_UP_GRACE_S = 1.2
 
 
 def _contains_wake_phrase(text: str) -> bool:
     return bool(_WAKE_PATTERN.search(str(text or "")))
+
+
+def _update_wake_detection_state(
+    text: str,
+    accepted: bool,
+    now: float,
+    pending_wake_since: float | None,
+    pending_wake_text: str,
+    grace_s: float = _YOU_UP_GRACE_S,
+) -> tuple[str | None, float | None, str]:
+    """Classify Vosk output into 'daddys_home', 'you_up', 'wake', or None.
+
+    When the user says "AURA, You Up?" or "AURA, Wake Up, Daddy's Home",
+    streaming Vosk often emits "aura" first. Holding a brief grace window only
+    for bare wake prefixes prevents opening the background assistant orb before
+    the full phrase completes.
+    """
+    cleaned = str(text or "").strip()
+    combined = f"{pending_wake_text} {cleaned}".strip() if pending_wake_text else cleaned
+
+    if is_daddys_home_phrase(cleaned) or is_daddys_home_phrase(combined):
+        return "daddys_home", None, ""
+
+    if is_you_up_phrase(cleaned) or is_you_up_phrase(combined):
+        return "you_up", None, ""
+
+    if _contains_wake_phrase(cleaned):
+        if is_you_up_partial_prefix(cleaned) or is_daddys_home_partial_prefix(cleaned):
+            since = now if pending_wake_since is None else pending_wake_since
+            if now - since >= grace_s:
+                return "wake", None, ""
+            return None, since, cleaned
+        return "wake", None, ""
+
+    if pending_wake_since is not None:
+        if now - pending_wake_since >= grace_s:
+            return "wake", None, ""
+        # Keep waiting if the combined utterance could still complete into a
+        # full main-HUD wake phrase.
+        if is_daddys_home_partial_prefix(combined) or is_you_up_partial_prefix(combined):
+            return None, pending_wake_since, combined
+        # Clear pending text only if the user clearly moved past a known phrase
+        # on a finalized non-matching utterance.
+        if accepted and cleaned:
+            return "wake", None, ""
+
+    return None, pending_wake_since, pending_wake_text
 
 
 def _is_main_window_open(window) -> bool:
@@ -147,6 +202,8 @@ class SingleInstance(QObject):
 
 class _WakeSignals(QObject):
     wake_detected = pyqtSignal()
+    you_up_detected = pyqtSignal()
+    daddys_home_detected = pyqtSignal()
     microphone_active = pyqtSignal(bool)
     error = pyqtSignal(str)
 
@@ -239,6 +296,20 @@ class WakeWordListener:
                     model,
                     16000,
                     json.dumps([
+                        "aura you up",
+                        "aura are you up",
+                        "hey aura you up",
+                        "hey aura are you up",
+                        "ora you up",
+                        "orra you up",
+                        "aurora you up",
+                        "a u r a you up",
+                        "wake up daddy's home",
+                        "wake up daddys home",
+                        "wake up daddy is home",
+                        "wake up daddy home",
+                        "aura wake up daddy's home",
+                        "hey aura wake up daddy's home",
                         "hey aura",
                         "hey ora",
                         "hey orra",
@@ -249,6 +320,15 @@ class WakeWordListener:
                         "orra",
                         "aurora",
                         "a u r a",
+                        "are",
+                        "you",
+                        "up",
+                        "wake",
+                        "daddy's",
+                        "daddys",
+                        "daddy",
+                        "is",
+                        "home",
                         "[unk]",
                     ]),
                 )
@@ -336,7 +416,11 @@ class WakeWordListener:
         clap_blocksize = max(256, round(stream_rate * 0.02))
         vosk_batch_bytes = max(1024, round(stream_rate * 0.25)) * 2
         while not self._stop.is_set():
-            detected = False
+            detected_kind: str | None = None
+            pending_wake_since: float | None = None
+            pending_wake_text = ""
+            pending_daddys_since: float | None = None
+            pending_daddys_text = ""
             vosk_buf = bytearray()
             self.signals.microphone_active.emit(True)
             try:
@@ -352,6 +436,12 @@ class WakeWordListener:
                         try:
                             chunk = frames.get(timeout=0.15)
                         except queue.Empty:
+                            if pending_wake_since is not None:
+                                now = time.monotonic()
+                                if now - pending_wake_since >= _YOU_UP_GRACE_S and now - self._last_trigger >= 2.5:
+                                    self._last_trigger = now
+                                    detected_kind = "wake"
+                                    break
                             continue
                         if chunk is None:
                             break
@@ -372,16 +462,48 @@ class WakeWordListener:
                             noise_floor = 0.95 * noise_floor + 0.05 * rms
                         audio = _resample_for_vosk(samples, stream_rate)
                         accepted = recognizer.AcceptWaveform(audio)
-                        if now <= speech_seen_until and now - self._last_trigger >= 2.5:
+                        if now - self._last_trigger >= 2.5 and (
+                            now <= speech_seen_until or pending_wake_since is not None
+                        ):
                             if accepted:
                                 text = json.loads(recognizer.Result()).get("text", "")
                             else:
                                 text = json.loads(
                                     recognizer.PartialResult()
                                 ).get("partial", "")
-                            if _contains_wake_phrase(text):
+                            if pending_daddys_since is not None and now - pending_daddys_since > 3.5:
+                                pending_daddys_since = None
+                                pending_daddys_text = ""
+                            daddys_combined = (
+                                f"{pending_daddys_text} {text}".strip()
+                                if pending_daddys_text
+                                else str(text or "").strip()
+                            )
+                            if is_daddys_home_phrase(text) or is_daddys_home_phrase(daddys_combined):
                                 self._last_trigger = now
-                                detected = True
+                                detected_kind = "daddys_home"
+                                break
+                            if is_daddys_home_partial_prefix(daddys_combined):
+                                pending_daddys_since = now
+                                pending_daddys_text = daddys_combined
+                            elif is_daddys_home_partial_prefix(text):
+                                pending_daddys_since = now
+                                pending_daddys_text = str(text or "").strip()
+                            elif accepted and text:
+                                pending_daddys_since = None
+                                pending_daddys_text = ""
+                            kind, pending_wake_since, pending_wake_text = (
+                                _update_wake_detection_state(
+                                    text,
+                                    accepted,
+                                    now,
+                                    pending_wake_since,
+                                    pending_wake_text,
+                                )
+                            )
+                            if kind is not None:
+                                self._last_trigger = now
+                                detected_kind = kind
                                 break
             except Exception as exc:  # noqa: BLE001 - capture PortAudio and recognizer failures
                 if self._stop.is_set():
@@ -391,7 +513,17 @@ class WakeWordListener:
                 self._stop.wait(5.0)
             finally:
                 self.signals.microphone_active.emit(False)
-            if detected:
+            if detected_kind == "daddys_home":
+                # Emit only after the input stream is closed so the active
+                # engine can grab the microphone immediately.
+                self.signals.daddys_home_detected.emit()
+                return
+            if detected_kind == "you_up":
+                # Emit only after the input stream is closed so the active
+                # engine can grab the microphone immediately.
+                self.signals.you_up_detected.emit()
+                return
+            if detected_kind == "wake":
                 # Emit only after the input stream is closed so the live
                 # session can grab the microphone immediately.
                 self.signals.wake_detected.emit()
@@ -487,6 +619,7 @@ class BackgroundController(QObject):
     """Owns tray residency, the floating orb, wake listener, and app shutdown."""
 
     _show_window_signal = pyqtSignal()
+    _wake_hud_signal = pyqtSignal()
     _quit_requested_signal = pyqtSignal()
 
     def __init__(
@@ -525,8 +658,10 @@ class BackgroundController(QObject):
         self._permission_warning_shown = False
         self._accessibility_warning_shown = False
         self._show_window_signal.connect(self._show_main_window)
+        self._wake_hud_signal.connect(self._wake_main_hud_from_controller)
         self._quit_requested_signal.connect(self.quit)
         self.ui.on_show_main_window = self._show_window_signal.emit
+        self.ui.on_wake_main_hud = self._wake_hud_signal.emit
         self.ui.on_quit_requested = self._quit_requested_signal.emit
         self.single_instance.bind_show_callback(self._show_window_signal.emit)
 
@@ -578,7 +713,7 @@ class BackgroundController(QObject):
         self.startup_action.setCheckable(True)
         startup_enabled = platform_bg.autostart_is_enabled()
         if platform_bg.is_windows():
-            startup_enabled = get_start_at_login_enabled()
+            startup_enabled = get_start_at_login_enabled() and startup_enabled
         self.startup_action.setChecked(startup_enabled)
         self.startup_action.setEnabled(platform_bg.autostart_supported())
         self.startup_action.toggled.connect(self._toggle_startup)
@@ -593,7 +728,7 @@ class BackgroundController(QObject):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self._show_window_signal.emit()
 
-    def _show_main_window(self) -> None:
+    def _show_main_window(self, _emit_sig_name: str = "_show_window_sig") -> None:
         platform_bg.configure_background_app(False)
         if hasattr(self.aura, "set_background_idle_mode"):
             self.aura.set_background_idle_mode(False)
@@ -601,8 +736,11 @@ class BackgroundController(QObject):
             self._wake_listener, "request_stop"
         ):
             self._wake_listener.request_stop()
-        if hasattr(self.ui, "_win") and hasattr(self.ui._win, "_show_window_sig"):
-            self.ui._win._show_window_sig.emit()
+        if hasattr(self.ui, "_win"):
+            win = self.ui._win
+            sig = getattr(win, _emit_sig_name, None) or getattr(win, "_show_window_sig", None)
+            if sig is not None:
+                sig.emit()
         if getattr(self, "_overlay_active", False) and hasattr(self, "_dismiss_overlay"):
             self._dismiss_overlay("main window opened", cancel_session=False)
         if hasattr(self, "_stop_wake_listener"):
@@ -616,6 +754,9 @@ class BackgroundController(QObject):
             self.aura.wake_from_word()
         if hasattr(self.ui, "set_state"):
             self.ui.set_state("LISTENING")
+
+    def _wake_main_hud_from_controller(self) -> None:
+        BackgroundController._show_main_window(self, "_wake_hud_sig")
 
     def _main_window_shown(self) -> None:
         if hasattr(self, "app") and self.app.property("_aura_quitting"):
@@ -744,6 +885,8 @@ class BackgroundController(QObject):
             closing.wait_closed(timeout=1.5)
         listener = WakeWordListener(sensitivity)
         listener.signals.wake_detected.connect(self._wake_detected)
+        listener.signals.you_up_detected.connect(self._you_up_detected)
+        listener.signals.daddys_home_detected.connect(self._daddys_home_detected)
         listener.signals.microphone_active.connect(self._microphone_active)
         listener.signals.error.connect(self._wake_error)
         self._wake_listener = listener
@@ -780,6 +923,43 @@ class BackgroundController(QObject):
             return
         self.ui.show_background_reply(_WAKE_GREETING)
         self.aura.wake_from_word(greeting=True)
+
+    def _you_up_detected(self) -> None:
+        if self.paused or self.app.property("_aura_quitting"):
+            return
+        _LOG.info("Voice wake 'AURA, You Up?' detected in background.")
+        # Arm the exact 'AURA, You Up?' reply BEFORE waking the main window so
+        # _show_main_window cannot race and start the session without it.
+        if hasattr(self.aura, "wake_from_you_up"):
+            self.aura.wake_from_you_up()
+        elif hasattr(self.aura, "wake_from_word"):
+            self.aura.wake_from_word(greeting=True)
+        # Never open the background assistant orb — open the main HUD directly.
+        if hasattr(self, "_wake_main_hud_from_controller"):
+            self._wake_main_hud_from_controller()
+        else:
+            self._show_main_window()
+        if hasattr(self.ui, "write_log"):
+            self.ui.write_log("SYS: 'AURA, You Up?' detected — opening main HUD.")
+
+    def _daddys_home_detected(self) -> None:
+        if self.paused or self.app.property("_aura_quitting"):
+            return
+        _LOG.info("Voice wake 'Wake Up, Daddy's Home' detected in background.")
+        # Arm the exact 'Wake Up, Daddy's Home' reply (and one-time morning
+        # briefing on first wake) BEFORE waking the main window so
+        # _show_main_window cannot race and start with a generic wake greeting.
+        if hasattr(self.aura, "wake_from_daddys_home"):
+            self.aura.wake_from_daddys_home()
+        elif hasattr(self.aura, "wake_from_word"):
+            self.aura.wake_from_word(greeting=False)
+        # Never open the background assistant orb — open the main HUD directly.
+        if hasattr(self, "_wake_main_hud_from_controller"):
+            self._wake_main_hud_from_controller()
+        else:
+            self._show_main_window()
+        if hasattr(self.ui, "write_log"):
+            self.ui.write_log("SYS: 'Wake Up, Daddy's Home' detected — opening main HUD.")
 
     def _show_overlay(self) -> bool:
         if self.paused or self.app.property("_aura_quitting"):

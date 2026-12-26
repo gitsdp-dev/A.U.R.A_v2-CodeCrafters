@@ -184,12 +184,12 @@ class MicBandwidthGate:
         self,
         *,
         enabled: bool = True,
-        preroll_blocks: int = 3,
+        preroll_blocks: int = 5,
         hangover_seconds: float = 2.0,
         initial_warmup_seconds: float = 1.5,
-        noise_floor_init: float = 18.0,
-        min_speech_rms: float = 42.0,
-        speech_multiplier: float = 2.4,
+        noise_floor_init: float = 15.0,
+        min_speech_rms: float = 30.0,
+        speech_multiplier: float = 2.0,
         created_at: float | None = None,
     ) -> None:
         self.enabled = bool(enabled)

@@ -117,8 +117,8 @@ LIVE = "live"
 
 _LADDERS = {
     FAST: (LIVE, "gemini-2.5-flash-lite", "gemini-2.5-flash"),
-    SMART: (LIVE, "gemini-4-hydrogen", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
-    DEEP: ("gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"),
+    SMART: (LIVE, "gemini-helium", "gemini-4-hydrogen", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    DEEP: ("gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"),
     # Grounded search needs response.candidates[...].grounding_metadata, which a
     # Live turn does not produce. REST only, and it says so rather than silently
     # returning an answer with no sources behind it.
@@ -399,8 +399,32 @@ def _live_call(contents, config, timeout_ms: int, key: str):
     return _Reply(text) if text else None
 
 
+def _config_uses_paid_grounding(config, tier: str = "") -> bool:
+    """True when a request uses Search/Maps grounding (excluded from Free Tier)."""
+    if str(tier or "").strip().casefold() == SEARCH:
+        return True
+    if config is None:
+        return False
+    tools = (
+        config.get("tools")
+        if isinstance(config, dict)
+        else getattr(config, "tools", None)
+    )
+    if not tools or not isinstance(tools, (list, tuple)):
+        return False
+    grounding_keys = ("google_search", "google_search_retrieval", "google_maps")
+    for tool in tools:
+        if isinstance(tool, dict):
+            if any(key in tool and tool[key] is not None for key in grounding_keys):
+                return True
+        elif any(getattr(tool, attr, None) is not None for attr in grounding_keys):
+            return True
+    return False
+
+
 def _legacy_call(contents, tier: str = FAST, config=None,
-                 timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
+                 timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = "",
+                 skip_models: tuple[str, ...] = ()):
     """Run the pre-router generation ladder, retained for settings compatibility.
 
     Returns the SDK's own response object, so callers that need more than the
@@ -416,6 +440,12 @@ def _legacy_call(contents, tier: str = FAST, config=None,
     ladder = _LADDERS.get(tier)
     if ladder is None:
         ladder = (tier,) + tuple(m for m in _LADDERS[SMART] if m != tier)
+
+    excluded = set(skip_models or ())
+    if _config_uses_paid_grounding(config, tier):
+        excluded.add("gemini-helium")
+    if excluded:
+        ladder = tuple(m for m in ladder if m not in excluded)
 
     resolved_key = key or api_key()
     if not resolved_key:

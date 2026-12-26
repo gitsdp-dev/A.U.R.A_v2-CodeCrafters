@@ -1,0 +1,18 @@
+{
+  "name": "aura-roomwatch-relay",
+  "version": "2.8.1",
+  "private": true,
+  "type": "module",
+  "description": "Free-plan Cloudflare Worker + D1 relay connecting A.U.R.A v2 Room Watch alerts to a single shared Telegram bot.",
+  "scripts": {
+    "test": "node --test test/relay.test.mjs",
+    "types": "wrangler types",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:apply:remote": "wrangler d1 execute aura-roomwatch --remote --file=./schema.sql",
+    "db:apply:local": "wrangler d1 execute aura-roomwatch --local --file=./schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}

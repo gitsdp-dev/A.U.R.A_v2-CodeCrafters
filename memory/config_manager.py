@@ -1153,4 +1153,216 @@ def save_network_efficiency_config(values: dict) -> dict:
     return get_network_efficiency_config()
 
 
+# [AURA-FEATURE: osiris-universal-control]
+_OSIRIS_VERBOSITIES = ("concise", "standard", "detailed")
+_OSIRIS_CONFIRMATION_LEVELS = ("minimal", "standard", "detailed")
+_OSIRIS_NAV_MODES = ("auto", "confirm")
+_OSIRIS_EXPLANATION_DETAILS = ("brief", "standard", "detailed")
+_OSIRIS_INTERACTION_MODES = ("voice", "text", "auto")
+
+_OSIRIS_DEFAULTS = {
+    "response_verbosity": "standard",
+    "spoken_confirmation": "standard",
+    "navigation_mode": "auto",
+    "context_retention_minutes": 60,
+    "capability_rediscovery_seconds": 60,
+    "operation_timeout_seconds": 12.0,
+    "explanation_detail": "standard",
+    "preferred_interaction_mode": "auto",
+}
+
+
+def get_osiris_config() -> dict:
+    """Return validated God's Eye / OSIRIS preferences with safe defaults."""
+    raw = load_api_keys().get("osiris")
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def _choice(key: str, allowed: tuple[str, ...]) -> str:
+        val = str(raw.get(key, _OSIRIS_DEFAULTS[key])).strip().lower()
+        return val if val in allowed else _OSIRIS_DEFAULTS[key]
+
+    def _bounded_int(key: str, lo: int, hi: int) -> int:
+        default = _OSIRIS_DEFAULTS[key]
+        try:
+            return max(lo, min(hi, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    try:
+        timeout = max(2.0, min(30.0, float(raw.get("operation_timeout_seconds", 12.0))))
+    except (TypeError, ValueError):
+        timeout = 12.0
+
+    return {
+        "response_verbosity": _choice("response_verbosity", _OSIRIS_VERBOSITIES),
+        "spoken_confirmation": _choice("spoken_confirmation", _OSIRIS_CONFIRMATION_LEVELS),
+        "navigation_mode": _choice("navigation_mode", _OSIRIS_NAV_MODES),
+        "context_retention_minutes": _bounded_int("context_retention_minutes", 5, 240),
+        "capability_rediscovery_seconds": _bounded_int("capability_rediscovery_seconds", 10, 600),
+        "operation_timeout_seconds": timeout,
+        "explanation_detail": _choice("explanation_detail", _OSIRIS_EXPLANATION_DETAILS),
+        "preferred_interaction_mode": _choice("preferred_interaction_mode", _OSIRIS_INTERACTION_MODES),
+    }
+
+
+def save_osiris_config(values: dict) -> dict:
+    """Merge validated OSIRIS preferences without disturbing unrelated config."""
+    if not isinstance(values, dict):
+        raise TypeError("OSIRIS settings must be a dictionary")
+    unknown = set(values) - set(_OSIRIS_DEFAULTS)
+    if unknown:
+        raise ValueError(f"Unknown OSIRIS setting(s): {', '.join(sorted(unknown))}")
+    current = get_osiris_config()
+    current.update(values)
+
+    for key, allowed in (
+        ("response_verbosity", _OSIRIS_VERBOSITIES),
+        ("spoken_confirmation", _OSIRIS_CONFIRMATION_LEVELS),
+        ("navigation_mode", _OSIRIS_NAV_MODES),
+        ("explanation_detail", _OSIRIS_EXPLANATION_DETAILS),
+        ("preferred_interaction_mode", _OSIRIS_INTERACTION_MODES),
+    ):
+        val = str(current[key]).strip().lower()
+        if val not in allowed:
+            raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+        current[key] = val
+
+    for key, lo, hi in (
+        ("context_retention_minutes", 5, 240),
+        ("capability_rediscovery_seconds", 10, 600),
+    ):
+        try:
+            ival = int(current[key])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be an integer between {lo} and {hi}") from exc
+        if not lo <= ival <= hi:
+            raise ValueError(f"{key} must be between {lo} and {hi}")
+        current[key] = ival
+
+    try:
+        timeout = float(current["operation_timeout_seconds"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("operation_timeout_seconds must be between 2.0 and 30.0") from exc
+    if not 2.0 <= timeout <= 30.0:
+        raise ValueError("operation_timeout_seconds must be between 2.0 and 30.0")
+    current["operation_timeout_seconds"] = timeout
+
+    ensure_config_dir()
+    data: dict = {}
+    if CONFIG_FILE.exists():
+        try:
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    data["osiris"] = current
+    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    invalidate_config_cache()
+    return get_osiris_config()
+
+
+# [AURA-FEATURE: room-watch-alerts]
+# Non-secret configuration only. Device secrets are stored exclusively in the
+# OS credential store (keyring) via core/room_watch_alerts/secrets.py.
+# Developer defaults (relay_url / bot_username) remain blank until configured.
+_ROOM_WATCH_ALERTS_DEFAULTS = {
+    "enabled": False,
+    "relay_url": "",
+    "bot_username": "",
+    "device_id": "",
+    "paired": False,
+    "paired_username": "",
+    "cooldown_seconds": 120,
+    "confirm_frames": 3,
+    "unidentified_after_seconds": 4.0,
+}
+
+_ROOM_WATCH_ALERTS_FORBIDDEN_KEYS = frozenset(
+    {"device_secret", "bot_token", "webhook_secret", "secret", "token"}
+)
+
+
+def get_room_watch_alerts_config() -> dict:
+    """Return validated Room Watch Telegram alerts settings (OFF by default)."""
+    raw = load_api_keys().get("room_watch_alerts")
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def _bounded_int(key: str, lo: int, hi: int) -> int:
+        default = _ROOM_WATCH_ALERTS_DEFAULTS[key]
+        try:
+            return max(lo, min(hi, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    try:
+        unid_secs = max(
+            1.0,
+            min(30.0, float(raw.get("unidentified_after_seconds", 4.0))),
+        )
+    except (TypeError, ValueError):
+        unid_secs = 4.0
+
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "relay_url": str(raw.get("relay_url", "") or "").strip().rstrip("/"),
+        "bot_username": str(raw.get("bot_username", "") or "").strip().lstrip("@"),
+        "device_id": str(raw.get("device_id", "") or "").strip(),
+        "paired": bool(raw.get("paired", False)),
+        "paired_username": str(raw.get("paired_username", "") or "").strip(),
+        "cooldown_seconds": _bounded_int("cooldown_seconds", 30, 3600),
+        "confirm_frames": _bounded_int("confirm_frames", 1, 15),
+        "unidentified_after_seconds": unid_secs,
+    }
+
+
+def save_room_watch_alerts_config(values: dict) -> dict:
+    """Merge non-secret Room Watch alerts settings into config/api_keys.json."""
+    if not isinstance(values, dict):
+        raise TypeError("Room Watch alerts settings must be a dictionary")
+    forbidden = set(values) & _ROOM_WATCH_ALERTS_FORBIDDEN_KEYS
+    if forbidden:
+        raise ValueError(
+            "Secrets must not be stored in api_keys.json: "
+            + ", ".join(sorted(forbidden))
+        )
+    unknown = set(values) - set(_ROOM_WATCH_ALERTS_DEFAULTS)
+    if unknown:
+        raise ValueError(
+            f"Unknown Room Watch alerts setting(s): {', '.join(sorted(unknown))}"
+        )
+
+    current = get_room_watch_alerts_config()
+    current.update(values)
+
+    normalized = {
+        "enabled": bool(current["enabled"]),
+        "relay_url": str(current["relay_url"] or "").strip().rstrip("/"),
+        "bot_username": str(current["bot_username"] or "").strip().lstrip("@"),
+        "device_id": str(current["device_id"] or "").strip(),
+        "paired": bool(current["paired"]),
+        "paired_username": str(current["paired_username"] or "").strip(),
+        "cooldown_seconds": max(30, min(3600, int(current["cooldown_seconds"]))),
+        "confirm_frames": max(1, min(15, int(current["confirm_frames"]))),
+        "unidentified_after_seconds": max(
+            1.0, min(30.0, float(current["unidentified_after_seconds"]))
+        ),
+    }
+
+    ensure_config_dir()
+    data: dict = {}
+    if CONFIG_FILE.exists():
+        try:
+            parsed = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+    data["room_watch_alerts"] = normalized
+    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+    invalidate_config_cache()
+    return get_room_watch_alerts_config()
+
+
+
 

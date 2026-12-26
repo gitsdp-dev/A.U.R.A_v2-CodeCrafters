@@ -440,3 +440,70 @@ def test_pure_tonal_beep_rejected():
     t = np.arange(1600) / sr
     beep = (np.sin(2 * np.pi * 1000 * t) * np.exp(-t / 0.015) * 16000).astype(np.int16)
     assert len(_run_clap_pair(beep, beep, gap_s=0.35, sensitivity=0.75)) == 0
+
+
+def test_natural_clap_styles_and_room_conditions_wake():
+    sr = 16000
+    t = np.arange(1600) / sr
+    rng = np.random.default_rng(29)
+
+    # Deep cupped palm clap (~550 Hz cavity resonance + broadband slap burst)
+    deep_cupped = (
+        (0.7 * np.sin(2 * np.pi * 550 * t) * np.exp(-t / 0.015)
+         + 0.8 * rng.normal(0, 1, 1600) * np.exp(-t / 0.008)) * 10000
+    ).astype(np.int16)
+    assert len(_run_clap_pair(deep_cupped, deep_cupped, gap_s=0.35, sensitivity=0.65)) == 1
+
+    # Semi-cupped clap (1.2-1.8 kHz palm cavity peak) with low-pass / muffled mic rolloff
+    muffled_raw = (
+        0.55 * np.sin(2 * np.pi * 1550 * t) * np.exp(-t / 0.014)
+        + 0.45 * np.sin(2 * np.pi * 1300 * t) * np.exp(-t / 0.012)
+        + 0.55 * rng.normal(0, 1, 1600) * np.exp(-t / 0.009)
+    )
+    # Apply simple moving-average low-pass to attenuate >3 kHz like a muffled laptop/phone mic
+    muffled_lp = np.convolve(muffled_raw, np.ones(5) / 5.0, mode="same")
+    muffled = (muffled_lp / (np.max(np.abs(muffled_lp)) + 1e-6) * 14000).astype(np.int16)
+    assert len(_run_clap_pair(muffled, muffled, gap_s=0.35, sensitivity=0.65)) == 1
+
+    # Bright flat-palm clap (2.4 kHz + 4.8 kHz slap harmonics)
+    bright = (
+        (0.7 * np.sin(2 * np.pi * 2400 * t) * np.exp(-t / 0.010)
+         + 0.4 * np.sin(2 * np.pi * 4800 * t) * np.exp(-t / 0.005)
+         + 0.8 * rng.normal(0, 1, 1600) * np.exp(-t / 0.008)) * 9000
+    ).astype(np.int16)
+    assert len(_run_clap_pair(bright, bright, gap_s=0.35, sensitivity=0.65)) == 1
+
+    # Natural reverberant room clap (sharp attack + early reflections + decay tail)
+    dry = (
+        0.6 * np.sin(2 * np.pi * 1550 * t) * np.exp(-t / 0.012)
+        + 0.8 * rng.normal(0, 1, 1600) * np.exp(-t / 0.008)
+    )
+    ir = np.zeros(int(sr * 0.15), dtype=np.float32)
+    ir[0] = 1.0
+    ir[int(sr * 0.018)] = 0.35
+    ir[int(sr * 0.032)] = 0.22
+    ir_t = np.arange(len(ir)) / sr
+    ir[int(sr * 0.008):] += rng.normal(0, 1, len(ir) - int(sr * 0.008)) * np.exp(-ir_t[int(sr * 0.008):] / 0.045) * 0.07
+    reverb_f = np.convolve(dry, ir)[:int(sr * 0.18)]
+    reverb = (reverb_f / (np.max(np.abs(reverb_f)) + 1e-6) * 18000).astype(np.int16)
+    assert len(_run_clap_pair(reverb, reverb, gap_s=0.25, sensitivity=0.65)) == 1
+
+    # Moderately asymmetric natural pair (first clap softer, ~0.28x of second)
+    soft_first = make_transient(peak_amplitude=5500.0)
+    loud_second = make_transient(peak_amplitude=19000.0)
+    assert len(_run_clap_pair(soft_first, loud_second, gap_s=0.35, sensitivity=0.65)) == 1
+
+
+def test_door_knock_and_sustained_noise_burst_rejected():
+    sr = 16000
+    t = np.arange(1600) / sr
+    rng = np.random.default_rng(31)
+
+    knock = (
+        12000 * np.sin(2 * np.pi * 300 * t) * np.exp(-t / 0.014)
+        + 3000 * rng.normal(0, 1, 1600) * np.exp(-t / 0.008)
+    ).astype(np.int16)
+    noise_burst = (rng.normal(0, 1, 1600) * 6000).astype(np.int16)
+
+    for sound in (knock, noise_burst):
+        assert len(_run_clap_pair(sound, sound, gap_s=0.35, sensitivity=1.0)) == 0

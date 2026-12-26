@@ -281,3 +281,57 @@ def test_genuine_load_failure_still_shows_error_and_schedules_retry(monkeypatch)
         assert widget._retry_timer.isActive()
     finally:
         _cleanup_widget(main, widget)
+
+
+def test_floating_earth_widget_uses_global_geometry_and_opaque_paint(monkeypatch):
+    from PyQt6.QtCore import QPoint, QRect, Qt
+    from PyQt6.QtWebEngineCore import QWebEngineProfile
+
+    monkeypatch.setattr(
+        EarthWidget,
+        "_create_profile",
+        lambda self: QWebEngineProfile(self),
+    )
+
+    main = _FakeMainWindow()
+    main.resize(1280, 800)
+    main.move(80, 60)
+    central = QWidget(main)
+    main.setCentralWidget(central)
+    stream_calls = []
+    main._stream_cmd_sig.connect(lambda *args: stream_calls.append(args))
+
+    widget = EarthWidget(central, floating=True)
+    widget._started = True
+    try:
+        main.show()
+        widget.show()
+        _APP.processEvents()
+
+        assert widget.isWindow()
+        assert widget.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        assert not widget.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        assert widget._host_window() is main
+
+        origin = central.mapToGlobal(QPoint(0, 0))
+        widget.maximize()
+        _APP.processEvents()
+        expected_w = int(central.width() * 0.84)
+        expected_h = int(central.height() * 0.82)
+        assert widget.width() == expected_w
+        assert widget.height() == expected_h
+        assert widget.x() == origin.x() + (central.width() - expected_w) // 2
+        assert widget.y() == origin.y() + (central.height() - expected_h) // 2
+        assert not widget.mask().isEmpty()
+
+        widget.toggle_fullscreen()
+        _APP.processEvents()
+        assert widget.geometry() == QRect(origin, central.size())
+        assert widget.mask().isEmpty()
+
+        widget._open_external_in_aura(QUrl("https://www.youtube.com/watch?v=IimtbuqYIE8"))
+        assert stream_calls == [
+            ("open", "https://www.youtube.com/watch?v=IimtbuqYIE8", "www.youtube.com")
+        ]
+    finally:
+        _cleanup_widget(main, widget)

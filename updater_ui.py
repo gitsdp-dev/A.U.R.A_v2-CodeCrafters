@@ -23,7 +23,9 @@ Public API used by ui.py is unchanged:
 from __future__ import annotations
 
 import logging
+import math
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -47,6 +49,7 @@ from updater import (
     ReleaseDownloader,
     SemVer,
     clear_updater_badge,
+    consume_last_update_status,
     has_updater_badge,
     launch_helper,
     set_updater_badge,
@@ -60,9 +63,10 @@ log = logging.getLogger("aura.updater_ui")
 # ─────────────────────────────────────────────────────────────────────────────
 
 _FALLBACK = {
-    "BG": "#000000", "PRI": "#ff9224", "BORDER": "#5a341a",
+    "BG": "#000000", "PRI": "#ff9224", "PRI_DIM": "#9a5416", "PRI_GHO": "#2c1400",
+    "BORDER": "#5a341a", "BORDER_A": "#8a4f22", "BORDER_B": "#ff9224",
     "TEXT": "#ffdcb0", "TEXT_DIM": "#8a5a34", "TEXT_MED": "#cf9a5c",
-    "ACC2": "#ffcc00", "GREEN": "#00ff88", "RED": "#ff3355",
+    "ACC2": "#ffcc00", "GREEN": "#00ff88", "RED": "#ff3355", "MUTED_C": "#ff3366",
 }
 
 
@@ -113,19 +117,24 @@ class _Theme:
     """A snapshot of the palette, with a few derived surface colours."""
 
     def __init__(self) -> None:
-        self.pri    = _pal("PRI")
-        self.bg     = _pal("BG")
-        self.text   = _pal("TEXT")
-        self.dim    = _pal("TEXT_DIM")
-        self.med    = _pal("TEXT_MED")
-        self.ok     = _pal("GREEN")
-        self.err    = _pal("RED")
-        self.card    = _mix(self.bg, self.pri, 0.055)   # dialog surface
-        self.surface = _mix(self.bg, self.pri, 0.100)   # inset panels
-        self.line    = _mix(self.bg, self.pri, 0.280)   # hairlines
-        self.pri_hi  = self.pri.lighter(118)
-        self.pri_lo  = self.pri.darker(112)
-        self.on_pri  = _mix(self.bg, self.pri, 0.07)    # text on filled buttons
+        self.pri      = _pal("PRI")
+        self.pri_dim  = _pal("PRI_DIM")
+        self.pri_gho  = _pal("PRI_GHO")
+        self.bg       = _pal("BG")
+        self.border   = _pal("BORDER")
+        self.border_a = _pal("BORDER_A")
+        self.border_b = _pal("BORDER_B")
+        self.text     = _pal("TEXT")
+        self.dim      = _pal("TEXT_DIM")
+        self.med      = _pal("TEXT_MED")
+        self.ok       = _pal("GREEN")
+        self.err      = _pal("RED")
+        self.card     = _mix(self.bg, self.pri, 0.045)   # dialog surface
+        self.surface  = _mix(self.bg, self.pri, 0.085)   # inset panels
+        self.line     = _mix(self.bg, self.pri, 0.340)   # hairlines
+        self.pri_hi   = self.pri.lighter(118)
+        self.pri_lo   = self.pri.darker(115)
+        self.on_pri   = _mix(self.bg, self.pri, 0.07)    # text on filled buttons
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -406,46 +415,204 @@ class _BrandGlyph(QWidget):
 
 
 class _IconBadge(QWidget):
-    """Round hero icon — 'sync', 'ok' or 'alert' — tinted with a tone colour."""
+    """Futuristic orbital HUD emblem — 'sync', 'ok' or 'alert'."""
 
-    def __init__(self, kind: str, tone: QColor, size: int = 56,
+    def __init__(self, kind: str, tone: QColor, size: int = 74,
                  parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._kind, self._tone = kind, tone
+        self._phase = 0.0
+        self._last_tick = time.monotonic()
         self.setFixedSize(size, size)
+        self._tmr = QTimer(self)
+        self._tmr.setInterval(33)
+        self._tmr.timeout.connect(self._step)
+
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        self._last_tick = time.monotonic()
+        if not self._tmr.isActive():
+            self._tmr.start()
+
+    def hideEvent(self, ev) -> None:
+        self._tmr.stop()
+        super().hideEvent(ev)
+
+    def _step(self) -> None:
+        now = time.monotonic()
+        dt = max(0.001, min(0.1, now - self._last_tick))
+        self._last_tick = now
+        self._phase += dt
+        self.update()
 
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         W = float(self.width())
         c = W / 2.0
-        fill = QRadialGradient(QPointF(c, c * 0.8), W * 0.7)
-        fill.setColorAt(0.0, _alpha(self._tone, 0.26))
-        fill.setColorAt(1.0, _alpha(self._tone, 0.08))
-        p.setBrush(QBrush(fill))
-        p.setPen(QPen(_alpha(self._tone, 0.55), 1.4))
-        p.drawEllipse(QRectF(1, 1, W - 2, W - 2))
-        s = W * 0.21
+        tone = self._tone
+
+        # Outer radial atmospheric aura
+        aura = QRadialGradient(QPointF(c, c), c)
+        aura.setColorAt(0.0, _alpha(tone, 0.28))
+        aura.setColorAt(0.62, _alpha(tone, 0.09))
+        aura.setColorAt(1.0, _alpha(tone, 0.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(aura))
+        p.drawEllipse(QPointF(c, c), c - 1.0, c - 1.0)
+
+        # Outer rotating tick ring
+        r_outer = c - 3.5
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_alpha(tone, 0.30), 1.0, Qt.PenStyle.DashLine))
+        p.drawEllipse(QPointF(c, c), r_outer, r_outer)
+
+        rot = (self._phase * 22.0) % 360.0
+        p.setPen(QPen(_alpha(tone, 0.72), 1.1))
+        for deg in range(0, 360, 30):
+            a = math.radians(deg + rot)
+            r0 = r_outer - (4.5 if deg % 90 == 0 else 2.5)
+            p.drawLine(
+                QPointF(c + r0 * math.cos(a), c + r0 * math.sin(a)),
+                QPointF(c + (r_outer + 1.0) * math.cos(a), c + (r_outer + 1.0) * math.sin(a)),
+            )
+
+        # Counter-rotating segmented arc brackets
+        r_mid = c - 9.0
+        rot_mid = -(self._phase * 36.0) % 360.0
+        p.setPen(QPen(_alpha(tone, 0.85), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        for deg in (0, 120, 240):
+            p.drawArc(
+                QRectF(c - r_mid, c - r_mid, r_mid * 2.0, r_mid * 2.0),
+                int((deg + rot_mid - 22) * 16), int(44 * 16),
+            )
+
+        # Inner core disc
+        r_core = c - 14.5
+        core_fill = QRadialGradient(QPointF(c, c * 0.85), r_core * 1.2)
+        core_fill.setColorAt(0.0, _alpha(tone, 0.24))
+        core_fill.setColorAt(1.0, _alpha(tone, 0.06))
+        p.setBrush(QBrush(core_fill))
+        p.setPen(QPen(_alpha(tone, 0.65), 1.3))
+        p.drawEllipse(QPointF(c, c), r_core, r_core)
+
+        s = r_core * 0.48
         if self._kind == "ok":
-            _paint_check(p, c, c, s * 1.25, self._tone)
+            _paint_check(p, c, c, s * 1.15, tone)
         elif self._kind == "alert":
-            _paint_exclaim(p, c, c, s * 1.25, self._tone)
+            _paint_exclaim(p, c, c, s * 1.15, tone)
         else:
-            _paint_sync_icon(p, c, c, W * 0.2, self._tone, 0.0, 3.0)
+            _paint_sync_icon(p, c, c, r_core * 0.46, tone, 0.0, 2.7)
+        p.end()
+
+
+class _HudCard(QFrame):
+    """Chamfered futuristic HUD frame container for updater dialogs."""
+
+    def __init__(self, theme: _Theme, tone: Optional[QColor] = None,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._t = theme
+        self._tone = tone or theme.pri
+        self.setObjectName("card")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        c = max(8.0, min(14.0, min(r.width(), r.height()) * 0.12))
+        acc = self._tone
+        border_col = self._t.border_a
+
+        path = QPainterPath()
+        path.moveTo(r.left() + c, r.top())
+        path.lineTo(r.right() - c * 0.45, r.top())
+        path.lineTo(r.right(), r.top() + c * 0.45)
+        path.lineTo(r.right(), r.bottom() - c)
+        path.lineTo(r.right() - c, r.bottom())
+        path.lineTo(r.left() + c * 0.45, r.bottom())
+        path.lineTo(r.left(), r.bottom() - c * 0.45)
+        path.lineTo(r.left(), r.top() + c)
+        path.closeSubpath()
+
+        body = QLinearGradient(r.topLeft(), r.bottomLeft())
+        body.setColorAt(0.0, QColor(8, 7, 5, 245))
+        body.setColorAt(1.0, QColor(2, 2, 3, 250))
+        p.fillPath(path, QBrush(body))
+
+        top_glow = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 88.0))
+        top_glow.setColorAt(0.0, _alpha(acc, 0.14))
+        top_glow.setColorAt(1.0, _alpha(acc, 0.0))
+        p.fillPath(path, QBrush(top_glow))
+
+        # Subtle HUD scanlines inside the card
+        p.save()
+        p.setClipPath(path)
+        p.setPen(QPen(_alpha(acc, 0.03), 1.0))
+        y_line = int(r.top())
+        y_end = int(r.bottom())
+        while y_line < y_end:
+            p.drawLine(int(r.left()), y_line, int(r.right()), y_line)
+            y_line += 4
+        p.restore()
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_alpha(border_col, 0.85), 1.1))
+        p.drawPath(path)
+
+        # Bright chamfer highlights & top/bottom accent strips
+        hi = QPen(_alpha(acc, 0.92), 2.0)
+        hi.setCapStyle(Qt.PenCapStyle.FlatCap)
+        p.setPen(hi)
+        p.drawLine(QPointF(r.left(), r.top() + c), QPointF(r.left() + c, r.top()))
+        p.drawLine(QPointF(r.right(), r.bottom() - c), QPointF(r.right() - c, r.bottom()))
+        bar_len = min(64.0, max(22.0, (r.width() - 2.0 * c) * 0.24))
+        p.drawLine(QPointF(r.left() + c + 8.0, r.top()), QPointF(r.left() + c + 8.0 + bar_len, r.top()))
+        p.drawLine(QPointF(r.right() - c - 8.0 - bar_len, r.bottom()), QPointF(r.right() - c - 8.0, r.bottom()))
+
+        # Slim header separator line
+        hy = r.top() + 42.0
+        if r.height() > 56.0:
+            h_grad = QLinearGradient(r.left(), hy, r.right(), hy)
+            h_grad.setColorAt(0.0, _alpha(acc, 0.65))
+            h_grad.setColorAt(0.55, _alpha(self._t.border, 0.55))
+            h_grad.setColorAt(1.0, _alpha(acc, 0.20))
+            p.setPen(QPen(QBrush(h_grad), 1.0))
+            p.drawLine(QPointF(r.left() + 8.0, hy), QPointF(r.right() - 8.0, hy))
+
+        # Technical corner & edge micro-ticks
+        p.setPen(QPen(_alpha(acc, 0.60), 1.0))
+        t = 6.0
+        p.drawLine(QPointF(r.right() - t - c * 0.45, r.top() + 3.0),
+                   QPointF(r.right() - c * 0.45, r.top() + 3.0))
+        p.drawLine(QPointF(r.left() + 3.0, r.bottom() - t - c * 0.45),
+                   QPointF(r.left() + 3.0, r.bottom() - c * 0.45))
+        if r.height() > 110.0:
+            p.setPen(QPen(_alpha(acc, 0.36), 1.0))
+            mid_y = r.center().y()
+            for dy in (-24.0, -16.0, -8.0, 0.0, 8.0, 16.0, 24.0):
+                yy = mid_y + dy
+                if r.top() + c + 12.0 < yy < r.bottom() - c - 12.0:
+                    ln = 5.0 if dy == 0.0 else 3.2
+                    p.drawLine(QPointF(r.left() + 2.0, yy), QPointF(r.left() + 2.0 + ln, yy))
         p.end()
 
 
 class _ThemedDialog(QDialog):
-    """Frameless, rounded, shadowed, draggable dialog skeleton.
+    """Frameless, chamfered HUD, shadowed, draggable dialog skeleton.
 
     Subclasses fill ``self.content`` (a QVBoxLayout) and call ``_btn()`` for
-    consistent buttons.  The palette is snapshotted once, when the dialog is
-    created, so it always matches the colour currently chosen on the wheel.
+    consistent angular HUD buttons.  The palette is snapshotted once, when the
+    dialog is created, so it always matches the colour currently chosen on the wheel.
     """
 
-    def __init__(self, parent: Optional[QWidget], width: int, caption: str) -> None:
+    def __init__(self, parent: Optional[QWidget], width: int, caption: str,
+                 tone_key: str = "pri",
+                 protocol_tag: str = "OTA // SYNC") -> None:
         super().__init__(parent, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.t = _Theme()
+        self._tone = getattr(self.t, tone_key, self.t.pri)
         self._placed = False
         self._fade: Optional[QPropertyAnimation] = None
         self.setModal(True)
@@ -456,13 +623,12 @@ class _ThemedDialog(QDialog):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(_PAD, _PAD, _PAD, _PAD)
 
-        self._card = QFrame()
-        self._card.setObjectName("card")
+        self._card = _HudCard(t, self._tone, self)
         self._card.setStyleSheet(self._stylesheet())
         shadow = QGraphicsDropShadowEffect(self)
         shadow.setBlurRadius(38)
         shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 190))
+        shadow.setColor(QColor(0, 0, 0, 210))
         self._card.setGraphicsEffect(shadow)
         outer.addWidget(self._card)
 
@@ -474,14 +640,18 @@ class _ThemedDialog(QDialog):
         bar = _DragBar()
         bar.setFixedHeight(42)
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(18, 0, 10, 0)
+        bl.setContentsMargins(18, 0, 12, 0)
         bl.setSpacing(8)
-        bl.addWidget(_BrandGlyph(t.pri))
-        bl.addWidget(_label(caption, 11, t.med, QFont.Weight.DemiBold, spacing=0.8))
+        bl.addWidget(_BrandGlyph(self._tone))
+        bl.addWidget(_label(caption, 10, t.pri, QFont.Weight.Bold, mono=True, spacing=0.9))
         bl.addStretch()
+        if protocol_tag:
+            tag_lbl = _label(protocol_tag, 9, t.dim, QFont.Weight.Bold, mono=True, spacing=0.8)
+            bl.addWidget(tag_lbl)
+            bl.addSpacing(8)
         close = QPushButton("✕")
         close.setObjectName("close")
-        close.setFixedSize(26, 26)
+        close.setFixedSize(20, 20)
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setToolTip("Close")
         close.clicked.connect(self.reject)
@@ -490,7 +660,7 @@ class _ThemedDialog(QDialog):
 
         body = QWidget()
         self.content = QVBoxLayout(body)
-        self.content.setContentsMargins(28, 6, 28, 24)
+        self.content.setContentsMargins(28, 16, 28, 24)
         self.content.setSpacing(0)
         card_l.addWidget(body, 1)
 
@@ -498,52 +668,77 @@ class _ThemedDialog(QDialog):
 
     def _stylesheet(self) -> str:
         t = self.t
+        tone = self._tone
         return f"""
             QFrame#card {{
-                background: {t.card.name()};
-                border: 1px solid {_rgba(t.pri, 0.38)};
-                border-radius: 16px;
+                background: transparent;
+                border: none;
             }}
             QPushButton#close {{
                 background: transparent; color: {t.dim.name()};
-                border: none; border-radius: 7px;
-                font-family: {_UI_CSS}; font-size: 12px;
+                border: 1px solid {t.border.name()}; border-radius: 0px;
+                font-family: 'Cascadia Mono','Consolas','Courier New',monospace;
+                font-size: 10px; font-weight: 700; padding: 0px;
             }}
             QPushButton#close:hover {{
-                background: {_rgba(t.pri, 0.16)}; color: {t.text.name()};
+                background: {_rgba(t.err, 0.14)}; color: {t.err.name()};
+                border-color: {t.err.name()};
             }}
             QPushButton#primary {{
-                color: {t.on_pri.name()}; border: none; border-radius: 10px;
-                padding: 0 22px; font-family: {_UI_CSS};
-                font-size: 13px; font-weight: 600;
-                background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                    stop:0 {t.pri_hi.name()}, stop:1 {t.pri_lo.name()});
+                color: {t.pri.name()};
+                background: {_rgba(t.pri, 0.14)};
+                border: 1px solid {_rgba(t.pri, 0.85)};
+                border-radius: 0px; padding: 0 14px;
+                font-family: 'Cascadia Mono','Consolas','Courier New',monospace;
+                font-size: 12px; font-weight: 700; letter-spacing: 1px;
             }}
             QPushButton#primary:hover {{
-                background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-                    stop:0 {t.pri.lighter(135).name()}, stop:1 {t.pri.name()});
+                color: {t.text.name()};
+                background: {_rgba(t.pri, 0.28)};
+                border-color: {t.pri_hi.name()};
             }}
-            QPushButton#primary:pressed {{ background: {t.pri_lo.name()}; }}
+            QPushButton#primary:pressed {{
+                background: {_rgba(t.pri, 0.36)};
+            }}
             QPushButton#primary:disabled {{
-                background: {_rgba(t.pri, 0.30)}; color: {_rgba(t.on_pri, 0.65)};
+                background: {_rgba(t.pri, 0.06)};
+                border-color: {_rgba(t.pri, 0.25)};
+                color: {_rgba(t.dim, 0.70)};
+            }}
+            QPushButton#accent_ok {{
+                color: {t.ok.name()};
+                background: {_rgba(t.ok, 0.12)};
+                border: 1px solid {_rgba(t.ok, 0.78)};
+                border-radius: 0px; padding: 0 24px;
+                font-family: 'Cascadia Mono','Consolas','Courier New',monospace;
+                font-size: 12px; font-weight: 700; letter-spacing: 1px;
+            }}
+            QPushButton#accent_ok:hover {{
+                color: #ffffff;
+                background: {_rgba(t.ok, 0.24)};
+                border-color: {t.ok.name()};
+            }}
+            QPushButton#accent_ok:pressed {{
+                background: {_rgba(t.ok, 0.34)};
             }}
             QPushButton#ghost {{
                 color: {t.med.name()}; background: transparent;
-                border: 1px solid {t.line.name()}; border-radius: 10px;
-                padding: 0 20px; font-family: {_UI_CSS};
-                font-size: 13px; font-weight: 500;
+                border: 1px solid {t.border_a.name()}; border-radius: 0px;
+                padding: 0 14px;
+                font-family: 'Cascadia Mono','Consolas','Courier New',monospace;
+                font-size: 11px; font-weight: 700; letter-spacing: 0.8px;
             }}
             QPushButton#ghost:hover {{
-                color: {t.text.name()}; background: {_rgba(t.pri, 0.10)};
-                border-color: {_rgba(t.pri, 0.60)};
+                color: {t.pri.name()}; background: {_rgba(tone, 0.10)};
+                border-color: {t.pri.name()};
             }}
             QPushButton#ghost:disabled {{ color: {_rgba(t.dim, 0.55)}; }}
         """
 
     def _btn(self, text: str, kind: str, width: int = 0) -> QPushButton:
         b = QPushButton(text)
-        b.setObjectName(kind)            # "primary" | "ghost"
-        b.setFixedHeight(38)
+        b.setObjectName(kind)            # "primary" | "accent_ok" | "ghost"
+        b.setFixedHeight(36)
         if width:
             b.setMinimumWidth(width)
         b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -589,7 +784,8 @@ class UpdateDialog(_ThemedDialog):
 
     def __init__(self, local_ver_str: str, release: dict,
                  parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent, 560, "A.U.R.A  ·  UPDATER")
+        super().__init__(parent, 580, "A.U.R.A  //  UPDATER",
+                         tone_key="pri", protocol_tag="OTA // RELEASE")
         self._release       = release
         self._local_ver_str = local_ver_str
         self._new_ver_str   = release.get("tag_name", "?")
@@ -604,27 +800,31 @@ class UpdateDialog(_ThemedDialog):
     def _build(self) -> None:  # noqa: C901
         t, lay = self.t, self.content
 
-        # Hero row — icon + headline
+        # Hero row — animated orbital emblem + headline
         hero = QHBoxLayout()
         hero.setSpacing(16)
-        hero.addWidget(_IconBadge("sync", t.pri), 0, Qt.AlignmentFlag.AlignTop)
+        hero.addWidget(_IconBadge("sync", t.pri, 68), 0, Qt.AlignmentFlag.AlignVCenter)
         col = QVBoxLayout()
         col.setSpacing(4)
-        col.addWidget(_label("A fresh update is ready", 22, t.text, QFont.Weight.DemiBold))
+        col.addWidget(_label("SYSTEM UPDATE // DETECTED", 10, t.pri,
+                             QFont.Weight.Bold, mono=True, spacing=1.6))
+        col.addWidget(_label("A fresh update is ready", 17, t.text,
+                             QFont.Weight.Bold, mono=True, wrap=True))
         when = _nice_date(self._release.get("published_at", ""))
-        sub = f"Version {self._new_ver_str} is out"
+        sub = f"Version {self._new_ver_str} is available"
         sub += f" — released {when}." if when else "."
-        col.addWidget(_label(sub, 13, t.med, wrap=True))
+        col.addWidget(_label(sub, 12, t.med, wrap=True))
         hero.addLayout(col, 1)
         lay.addLayout(hero)
-        lay.addSpacing(20)
+        lay.addSpacing(18)
 
         # Version strip — "installed → available"
         lay.addWidget(self._version_strip())
-        lay.addSpacing(20)
+        lay.addSpacing(18)
 
         # Release notes
-        lay.addWidget(_label("WHAT'S NEW", 11, t.dim, QFont.Weight.DemiBold, spacing=1.4))
+        lay.addWidget(_label("▸  WHAT'S NEW // RELEASE NOTES", 10, t.dim,
+                             QFont.Weight.Bold, mono=True, spacing=1.4))
         lay.addSpacing(8)
         self._notes = self._make_notes()
         lay.addWidget(self._notes, 1)
@@ -636,19 +836,24 @@ class UpdateDialog(_ThemedDialog):
         pl.setContentsMargins(0, 0, 0, 14)
         pl.setSpacing(7)
         row = QHBoxLayout()
-        self._status_lbl = _label("", 12, t.med)
-        self._pct_lbl = _label("0%", 12, t.pri, QFont.Weight.DemiBold, mono=True)
+        self._status_lbl = _label("", 11, t.med, mono=True)
+        self._pct_lbl = _label("0%", 11, t.pri, QFont.Weight.Bold, mono=True)
         row.addWidget(self._status_lbl, 1)
         row.addWidget(self._pct_lbl)
         pl.addLayout(row)
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
         self._progress.setTextVisible(False)
-        self._progress.setFixedHeight(6)
+        self._progress.setFixedHeight(8)
         self._progress.setStyleSheet(f"""
-            QProgressBar {{ background: {_rgba(t.pri, 0.16)}; border: none; border-radius: 3px; }}
+            QProgressBar {{
+                background: {t.bg.name()};
+                border: 1px solid {t.border_a.name()};
+                border-radius: 0px;
+                padding: 1px;
+            }}
             QProgressBar::chunk {{
-                border-radius: 3px;
+                border-radius: 0px;
                 background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
                     stop:0 {t.pri_lo.name()}, stop:1 {t.pri_hi.name()});
             }}
@@ -660,11 +865,11 @@ class UpdateDialog(_ThemedDialog):
         # Footer
         foot = QHBoxLayout()
         foot.setSpacing(10)
-        foot.addWidget(_label("A.U.R.A restarts on its own\nonce the update is installed.",
-                              11, t.dim), 1)
-        self._later_btn = self._btn("Maybe later", "ghost", 120)
+        foot.addWidget(_label("PRESERVES MEMORIES,\nLEARNINGS & KEYS",
+                              10, t.dim, mono=True, spacing=0.6), 1)
+        self._later_btn = self._btn("MAYBE LATER", "ghost", 118)
         self._later_btn.clicked.connect(self._on_later)
-        self._download_btn = self._btn("Download && install", "primary", 170)
+        self._download_btn = self._btn("▸  DOWNLOAD && INSTALL", "primary", 198)
         self._download_btn.clicked.connect(self._on_download)
         self._download_btn.setDefault(True)
         foot.addWidget(self._later_btn)
@@ -678,12 +883,12 @@ class UpdateDialog(_ThemedDialog):
         frame.setStyleSheet(f"""
             QFrame#strip {{
                 background: {t.surface.name()};
-                border: 1px solid {t.line.name()};
-                border-radius: 12px;
+                border: 1px solid {t.border_a.name()};
+                border-radius: 0px;
             }}
         """)
         h = QHBoxLayout(frame)
-        h.setContentsMargins(20, 14, 20, 14)
+        h.setContentsMargins(20, 12, 20, 12)
         h.setSpacing(0)
 
         def block(caption: str, value: str, color: QColor, tip: str = "") -> QWidget:
@@ -691,8 +896,8 @@ class UpdateDialog(_ThemedDialog):
             v = QVBoxLayout(w)
             v.setContentsMargins(0, 0, 0, 0)
             v.setSpacing(3)
-            v.addWidget(_label(caption, 10, t.dim, QFont.Weight.DemiBold, spacing=1.3))
-            val = _label(value, 17, color, QFont.Weight.Bold, mono=True)
+            v.addWidget(_label(caption, 10, t.dim, QFont.Weight.Bold, mono=True, spacing=1.3))
+            val = _label(value, 16, color, QFont.Weight.Bold, mono=True)
             if tip:
                 val.setToolTip(tip)
             v.addWidget(val)
@@ -704,7 +909,7 @@ class UpdateDialog(_ThemedDialog):
         else:
             h.addWidget(block("INSTALLED", local, t.text))
         h.addStretch(1)
-        h.addWidget(_label("→", 20, t.pri, QFont.Weight.DemiBold))
+        h.addWidget(_label("▸▸▸", 15, t.pri, QFont.Weight.Bold, mono=True))
         h.addStretch(1)
         h.addWidget(block("AVAILABLE", self._new_ver_str, t.pri))
         return frame
@@ -717,7 +922,7 @@ class UpdateDialog(_ThemedDialog):
         nb.setOpenExternalLinks(False)
         nb.setFrameShape(QFrame.Shape.NoFrame)
         nb.setMinimumHeight(170)
-        nb.setFont(_font(13))
+        nb.setFont(_font(12))
         pal = nb.palette()
         pal.setColor(QPalette.ColorRole.Link, t.pri)
         pal.setColor(QPalette.ColorRole.Text, t.text)
@@ -725,15 +930,15 @@ class UpdateDialog(_ThemedDialog):
         nb.setStyleSheet(f"""
             QTextBrowser {{
                 background: {t.surface.name()}; color: {t.text.name()};
-                border: 1px solid {t.line.name()}; border-radius: 12px;
+                border: 1px solid {t.border_a.name()}; border-radius: 0px;
                 padding: 10px 14px; font-family: {_UI_CSS}; font-size: 13px;
                 selection-background-color: {_rgba(t.pri, 0.35)};
             }}
-            QScrollBar:vertical {{ background: transparent; width: 8px; margin: 6px 2px; border: none; }}
+            QScrollBar:vertical {{ background: transparent; width: 6px; margin: 4px 2px; border: none; }}
             QScrollBar::handle:vertical {{
-                background: {_rgba(t.pri, 0.40)}; border-radius: 3px; min-height: 28px;
+                background: {_rgba(t.pri, 0.45)}; border-radius: 0px; min-height: 28px;
             }}
-            QScrollBar::handle:vertical:hover {{ background: {_rgba(t.pri, 0.70)}; }}
+            QScrollBar::handle:vertical:hover {{ background: {_rgba(t.pri, 0.78)}; }}
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         """)
@@ -798,8 +1003,6 @@ class UpdateDialog(_ThemedDialog):
         self._pct_lbl.setText("100%")
         self._download_btn.setText("Installing…")
         self._set_status("All set — A.U.R.A will restart in a moment.", self.t.ok)
-        self.apply_requested.emit(self._new_ver_str)
-
         entry = BASE_DIR / "main.py"
         try:
             launch_helper(
@@ -807,6 +1010,7 @@ class UpdateDialog(_ThemedDialog):
                 new_version=self._new_ver_str,
                 entry_point=entry,
             )
+            self.apply_requested.emit(self._new_ver_str)
         except Exception as exc:
             log.exception("launch_helper failed")
             self._on_download_error(f"Couldn't start the update helper: {exc}")
@@ -814,7 +1018,7 @@ class UpdateDialog(_ThemedDialog):
     def _reset_after_stop(self) -> None:
         self._applying = False
         self._set_buttons_enabled(True)
-        self._download_btn.setText("Download && install")
+        self._download_btn.setText("▸  DOWNLOAD && INSTALL")
         self._progress.setValue(0)
         self._pct_lbl.setText("0%")
 
@@ -859,23 +1063,54 @@ class UpToDateDialog(_ThemedDialog):
     """Friendly confirmation shown when the installed version is the latest."""
 
     def __init__(self, version_str: str = "", parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent, 440, "A.U.R.A  ·  UPDATER")
+        super().__init__(parent, 490, "A.U.R.A  //  UPDATER",
+                         tone_key="ok", protocol_tag="SYNC // VERIFIED")
         t, lay = self.t, self.content
-        lay.setContentsMargins(28, 4, 28, 24)
+        lay.setContentsMargins(28, 8, 28, 24)
 
-        lay.addWidget(_IconBadge("ok", t.ok, 64), 0, Qt.AlignmentFlag.AlignHCenter)
-        lay.addSpacing(16)
-        title = _label("No Latest Updates remaining Till now", 20, t.text, QFont.Weight.DemiBold, wrap=True)
+        lay.addWidget(_IconBadge("ok", t.ok, 84), 0, Qt.AlignmentFlag.AlignHCenter)
+        lay.addSpacing(14)
+
+        tag = _label("SYSTEM INTEGRITY // CURRENT", 10, t.ok,
+                     QFont.Weight.Bold, mono=True, spacing=2.2)
+        tag.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(tag)
+        lay.addSpacing(8)
+
+        title = _label("No Latest Updates remaining Till now", 18, t.text,
+                       QFont.Weight.Bold, mono=True, wrap=True)
         title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         lay.addWidget(title)
         lay.addSpacing(8)
+
         msg = _label("You are Up To Date. Feel Free to Continue",
                      13, t.med, wrap=True)
         msg.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         lay.addWidget(msg)
+        lay.addSpacing(16)
+
+        ver_txt = version_str.strip() or "LATEST"
+        pill = QFrame()
+        pill.setObjectName("status_pill")
+        pill.setStyleSheet(f"""
+            QFrame#status_pill {{
+                background: {_rgba(t.ok, 0.08)};
+                border: 1px solid {_rgba(t.ok, 0.42)};
+                border-radius: 0px;
+            }}
+        """)
+        pl = QHBoxLayout(pill)
+        pl.setContentsMargins(14, 7, 14, 7)
+        pl.setSpacing(10)
+        pl.addWidget(_label(f"BUILD // {ver_txt}", 10, t.ok,
+                            QFont.Weight.Bold, mono=True, spacing=1.2))
+        pl.addStretch()
+        pl.addWidget(_label("STATUS // UP TO DATE", 10, t.text,
+                            QFont.Weight.Bold, mono=True, spacing=1.0))
+        lay.addWidget(pill)
         lay.addSpacing(22)
 
-        ok = self._btn("Continue", "primary", 140)
+        ok = self._btn("▸  CONTINUE", "accent_ok", 176)
         ok.setDefault(True)
         ok.clicked.connect(self.accept)
         row = QHBoxLayout()
@@ -893,17 +1128,21 @@ class UpdateErrorDialog(_ThemedDialog):
     """Readable error message.  ``exec()`` returns Accepted on "Try again"."""
 
     def __init__(self, message: str, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent, 440, "A.U.R.A  ·  UPDATER")
+        super().__init__(parent, 490, "A.U.R.A  //  UPDATER",
+                         tone_key="err", protocol_tag="OTA // FAULT")
         t, lay = self.t, self.content
 
         head = QHBoxLayout()
         head.setSpacing(16)
-        head.addWidget(_IconBadge("alert", t.err, 52), 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(_IconBadge("alert", t.err, 64), 0, Qt.AlignmentFlag.AlignVCenter)
         col = QVBoxLayout()
         col.setSpacing(4)
-        col.addWidget(_label("Couldn't check for updates", 20, t.text, QFont.Weight.DemiBold))
+        col.addWidget(_label("TELEMETRY // CHECK FAILED", 10, t.err,
+                             QFont.Weight.Bold, mono=True, spacing=1.6))
+        col.addWidget(_label("Couldn't check for updates", 16, t.text,
+                             QFont.Weight.Bold, mono=True, wrap=True))
         col.addWidget(_label("Check your internet connection and give it another go.",
-                             13, t.med, wrap=True))
+                             12, t.med, wrap=True))
         head.addLayout(col, 1)
         lay.addLayout(head)
         lay.addSpacing(18)
@@ -913,8 +1152,8 @@ class UpdateErrorDialog(_ThemedDialog):
         box.setStyleSheet(f"""
             QFrame#errbox {{
                 background: {_rgba(t.err, 0.08)};
-                border: 1px solid {_rgba(t.err, 0.35)};
-                border-radius: 12px;
+                border: 1px solid {_rgba(t.err, 0.45)};
+                border-radius: 0px;
             }}
         """)
         bl = QVBoxLayout(box)
@@ -928,9 +1167,9 @@ class UpdateErrorDialog(_ThemedDialog):
         row = QHBoxLayout()
         row.setSpacing(10)
         row.addStretch()
-        close = self._btn("Close", "ghost", 110)
+        close = self._btn("CLOSE", "ghost", 116)
         close.clicked.connect(self.reject)
-        retry = self._btn("Try again", "primary", 130)
+        retry = self._btn("▸  TRY AGAIN", "primary", 148)
         retry.setDefault(True)
         retry.clicked.connect(self.accept)
         row.addWidget(close)
@@ -963,6 +1202,20 @@ class UpdaterController(QObject):
             self._btn.set_badge(True)
 
         self._btn.clicked.connect(self._on_button_clicked)
+        # If the previous detached update helper rolled back/failed, tell the user once.
+        QTimer.singleShot(800, self._check_last_update_status)
+
+    def _check_last_update_status(self) -> None:
+        report = consume_last_update_status()
+        if not report or report.get("status") != "failed":
+            return
+        ver = report.get("version") or "unknown"
+        err = report.get("error") or "See logs/updater.log for details."
+        log.warning("Previous update to %s failed and rolled back: %s", ver, err)
+        self._show_error(
+            f"The previous update to {ver} failed and was rolled back.\n"
+            f"Your memories, learnings, API keys, and settings were preserved.\n\n{err}"
+        )
 
     def _on_button_clicked(self) -> None:
         if not self._busy:

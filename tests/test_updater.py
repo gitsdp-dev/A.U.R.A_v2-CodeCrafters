@@ -366,15 +366,16 @@ class TestReleaseMatchesLocal:
 
         assert not release_matches_local(release, tmp_path)
 
-    def test_release_checker_compares_files_even_with_version_marker(
+    def test_release_checker_skips_file_compare_when_version_known(
         self, monkeypatch
     ):
+        """Fast check: when version.json is valid, do NOT download/hash the full ZIP."""
         import updater
 
-        release = {"tag_name": "v2.1.0"}
+        release = {"tag_name": "v2.2.0"}
         compared = []
         result = []
-        monkeypatch.setattr(updater, "fetch_releases", lambda: [release])
+        monkeypatch.setattr(updater, "fetch_latest_release", lambda: release)
         monkeypatch.setattr(
             updater, "read_version_json", lambda: SemVer(2, 1, 0)
         )
@@ -387,8 +388,41 @@ class TestReleaseMatchesLocal:
         worker.finished.connect(lambda *values: result.extend(values))
         worker.run()
 
+        assert compared == []
+        assert result == [SemVer(2, 1, 0), SemVer(2, 2, 0), release, False]
+
+    def test_release_checker_compares_files_when_version_missing_or_requested(
+        self, monkeypatch
+    ):
+        """Fallback: compare files when version.json is missing or verify_files=True."""
+        import updater
+
+        release = {"tag_name": "v2.1.0"}
+        compared = []
+        result = []
+        monkeypatch.setattr(updater, "fetch_latest_release", lambda: release)
+        monkeypatch.setattr(updater, "read_version_json", lambda: None)
+        monkeypatch.setattr(
+            updater, "release_matches_local",
+            lambda candidate, _tmp: compared.append(candidate) or True,
+        )
+
+        worker = updater.ReleaseChecker()
+        worker.finished.connect(lambda *values: result.extend(values))
+        worker.run()
+
         assert compared == [release]
-        assert result == [SemVer(2, 1, 0), SemVer(2, 1, 0), release, False]
+        assert result == [None, SemVer(2, 1, 0), release, True]
+
+        compared.clear()
+        result.clear()
+        monkeypatch.setattr(updater, "read_version_json", lambda: SemVer(2, 1, 0))
+        worker_deep = updater.ReleaseChecker(verify_files=True)
+        worker_deep.finished.connect(lambda *values: result.extend(values))
+        worker_deep.run()
+
+        assert compared == [release]
+        assert result == [SemVer(2, 1, 0), SemVer(2, 1, 0), release, True]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -745,4 +779,409 @@ class TestUpdaterUIAndBadge:
 
         assert uptodate_shown == []
         assert update_shown == [True]
+
+    def test_redesigned_hud_dialogs_render_and_animate_cleanly(self):
+        from updater_ui import UpToDateDialog, UpdateDialog, UpdateErrorDialog, _HudCard, _IconBadge
+
+        d_ok = UpToDateDialog("v2.3.0")
+        assert isinstance(d_ok._card, _HudCard)
+        badges = d_ok.findChildren(_IconBadge)
+        assert len(badges) == 1
+        d_ok.show()
+        self.app.processEvents()
+        assert badges[0]._tmr.isActive()
+        badges[0]._step()
+        d_ok.repaint()
+        d_ok.hide()
+        assert not badges[0]._tmr.isActive()
+        d_ok.close()
+
+        d_upd = UpdateDialog(
+            "v2.2.0",
+            {"tag_name": "v2.3.0", "published_at": "2026-12-20T09:00:00Z", "body": "- HUD update"},
+        )
+        assert isinstance(d_upd._card, _HudCard)
+        d_upd.show()
+        self.app.processEvents()
+        d_upd.repaint()
+        d_upd.close()
+
+        d_err = UpdateErrorDialog("Network timeout")
+        assert isinstance(d_err._card, _HudCard)
+        d_err.show()
+        self.app.processEvents()
+        d_err.repaint()
+        d_err.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data preservation, fast ETag check, and end-to-end helper tests
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestUserDataPreservationAndFastCheck:
+    def test_protected_patterns_stay_in_sync(self):
+        import updater
+        import updater_helper
+
+        assert updater.PROTECTED_PATHS == updater_helper._PROTECTED_PATTERNS
+        assert updater._UNPROTECTED_EXCEPTIONS == updater_helper._UNPROTECTED_EXCEPTIONS
+
+    def test_all_memories_learnings_keys_and_settings_protected(self):
+        import updater_helper
+
+        protected_samples = [
+            # API keys & settings
+            "config/api_keys.json",
+            "config.yaml",
+            "config/face_unlock.json",
+            "config/tg_chats.json",
+            "config/tg_chat_log.json",
+            "config/mail_watch.json",
+            "config/discord_channel_aliases.json",
+            "config/orchestration_settings.json",
+            "config/learning_settings.json",
+            "config/model_router_budget.json",
+            "config/certs/jarvis.key",
+            ".env",
+            ".env.local",
+            "custom.env",
+            ".aura-task.json",
+            "state/magi_state.json",
+            "state/discord_pending.json",
+            "workspace/notes.txt",
+            # Memories
+            "memory/long_term.json",
+            "memory/notifications.json",
+            "memory/away_queue.json",
+            "memory/agent_plans.json",
+            "memory/agent_schedule.json",
+            "memory/agent_task.json",
+            "memory/water_state.json",
+            "memory/aircraft_report_cache.json",
+            "memory/file_access_audit.jsonl",
+            "memory/chat_history.db",
+            "memory/chat_history.db-wal",
+            "memory/chat_history.db-shm",
+            "memory/orchestration.db",
+            "memory/orchestration.db-wal",
+            "memory/backups/long_term.json.bak",
+            "memory/tasks/t123.json",
+            # Learnings
+            "memory/learning.db",
+            "memory/learning.db-wal",
+            "memory/learning.db-shm",
+            "memory/learning.db-journal",
+            "memory/learning_state.json",
+            "learning_export_2026.json",
+            "learning_audit.log",
+        ]
+        for rel in protected_samples:
+            assert is_protected(rel), f"Expected protected in updater: {rel}"
+            assert updater_helper._is_protected(rel), f"Expected protected in helper: {rel}"
+
+        updatable_samples = [
+            "main.py",
+            "ui.py",
+            "updater.py",
+            "memory/memory_manager.py",
+            "memory/config_manager.py",
+            "memory/store.py",
+            "core/learning/learning_database.py",
+            "actions/web_search.py",
+            "requirements.txt",
+            ".env.example",
+        ]
+        for rel in updatable_samples:
+            assert not is_protected(rel), f"Expected updatable in updater: {rel}"
+            assert not updater_helper._is_protected(rel), f"Expected updatable in helper: {rel}"
+
+    def test_hash_local_files_prunes_excluded_dirs(self, tmp_path: Path):
+        import updater
+
+        (tmp_path / "main.py").write_text("print('hi')", encoding="utf-8")
+        (tmp_path / "config").mkdir()
+        (tmp_path / "config" / "secret.json").write_text("{}", encoding="utf-8")
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main", encoding="utf-8")
+        (tmp_path / "memory" / "backups").mkdir(parents=True)
+        (tmp_path / "memory" / "backups" / "old.bak").write_text("bak", encoding="utf-8")
+        (tmp_path / "memory" / "memory_manager.py").write_text("# code", encoding="utf-8")
+
+        visited_dirs: list[str] = []
+        real_walk = os.walk
+
+        def spying_walk(top, *args, **kwargs):
+            for root, dirs, files in real_walk(top, *args, **kwargs):
+                visited_dirs.append(Path(root).name)
+                yield root, dirs, files
+
+        with patch("updater.os.walk", side_effect=spying_walk):
+            hashes = updater._hash_local_files(tmp_path, lambda p: updater.is_protected(p))
+
+        assert set(hashes.keys()) == {"main.py", "memory/memory_manager.py"}
+        assert "config" not in visited_dirs
+        assert ".git" not in visited_dirs
+        assert "backups" not in visited_dirs
+
+    def test_fetch_latest_release_uses_etag_cache(self, tmp_path: Path, monkeypatch):
+        import io
+        import updater
+
+        monkeypatch.setattr(updater, "BASE_DIR", tmp_path)
+        payload = {
+            "tag_name": "v2.9.0",
+            "published_at": "2026-12-23T00:00:00Z",
+            "body": "Faster updater",
+            "draft": False,
+            "prerelease": False,
+            "zipball_url": "https://example.com/v2.9.0.zip",
+            "assets": [{
+                "name": "source_code10.zip",
+                "browser_download_url": "https://example.com/source_code10.zip",
+                "updated_at": "2026-12-23T00:00:00Z",
+                "size": 1024,
+            }],
+        }
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data: bytes, headers: dict):
+                super().__init__(data)
+                self.headers = headers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
+        calls = []
+
+        def fake_open_url(url, timeout=12, extra_headers=None, allow_not_modified=False):
+            calls.append((url, extra_headers, allow_not_modified))
+            if extra_headers and extra_headers.get("If-None-Match") == 'W/"abc"':
+                return None  # HTTP 304 Not Modified
+            return _FakeResp(json.dumps(payload).encode("utf-8"), {"ETag": 'W/"abc"'})
+
+        monkeypatch.setattr(updater, "_open_url", fake_open_url)
+
+        first = updater.fetch_latest_release()
+        assert first["tag_name"] == "v2.9.0"
+        assert calls[0][0] == updater.RELEASES_LATEST_API_URL
+        assert calls[0][1] is None
+
+        second = updater.fetch_latest_release()
+        assert second["tag_name"] == "v2.9.0"
+        assert calls[1][1] == {"If-None-Match": 'W/"abc"'}
+        assert calls[1][2] is True
+
+    def test_fetch_latest_release_falls_back_on_404(self, tmp_path: Path, monkeypatch):
+        import updater
+
+        monkeypatch.setattr(updater, "BASE_DIR", tmp_path)
+
+        def fake_open_url(url, timeout=12, extra_headers=None, allow_not_modified=False):
+            raise updater.NetworkError("HTTP 404: Not Found")
+
+        fallback_rel = {"tag_name": "v2.8.5", "draft": False, "prerelease": False}
+        monkeypatch.setattr(updater, "_open_url", fake_open_url)
+        monkeypatch.setattr(updater, "fetch_releases", lambda **_kw: [fallback_rel])
+
+        res = updater.fetch_latest_release()
+        assert res == fallback_rel
+
+    def test_helper_standalone_without_compat_import(self):
+        import subprocess
+
+        code = (
+            "import sys; sys.modules['compat'] = None; "
+            "import importlib.util; "
+            "spec = importlib.util.spec_from_file_location('uh', 'updater_helper.py'); "
+            "mod = importlib.util.module_from_spec(spec); "
+            "spec.loader.exec_module(mod); "
+            "assert mod._resolve_python_executable('.') is not None"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    def test_helper_user_data_guard_detects_and_restores(self, tmp_path: Path):
+        import updater_helper
+
+        base = tmp_path / "base"
+        backup = tmp_path / "backup"
+        (base / "memory").mkdir(parents=True)
+        (base / "config").mkdir(parents=True)
+        (base / "config" / "api_keys.json").write_text('{"gemini":"secret"}', encoding="utf-8")
+        (base / "memory" / "learning.db").write_bytes(b"sqlite-bytes")
+        (base / "memory" / "learning.db-wal").write_bytes(b"wal-bytes")
+        (base / "memory" / "long_term.json").write_text('{"identity":{"name":"Alex"}}', encoding="utf-8")
+        (base / "config.yaml").write_text("llm:\n  provider: ollama\n", encoding="utf-8")
+
+        manifest = updater_helper._snapshot_user_data(base, backup)
+        assert updater_helper._verify_user_data(base, manifest) == []
+
+        # Simulate corruption / deletion
+        (base / "memory" / "learning.db-wal").write_bytes(b"CORRUPTED")
+        (base / "config" / "api_keys.json").unlink()
+        altered = updater_helper._verify_user_data(base, manifest)
+        assert set(altered) == {"memory/learning.db-wal", "config/api_keys.json"}
+
+        updater_helper._restore_user_data(base, backup, altered)
+        assert updater_helper._verify_user_data(base, manifest) == []
+        assert (base / "memory" / "learning.db-wal").read_bytes() == b"wal-bytes"
+        assert (base / "config" / "api_keys.json").read_text(encoding="utf-8") == '{"gemini":"secret"}'
+
+    def test_helper_requirements_changed_ignores_line_endings(self, tmp_path: Path):
+        import updater_helper
+
+        req_new = tmp_path / "requirements.txt"
+        req_old = tmp_path / "requirements.old"
+        req_new.write_bytes(b"PyQt6==6.7.0\r\nrequests>=2.31.0\r\n")
+        req_old.write_bytes(b"PyQt6==6.7.0\nrequests>=2.31.0\n")
+        assert updater_helper._requirements_changed(req_new, req_old) is False
+
+        req_new.write_bytes(b"PyQt6==6.8.0\nrequests>=2.31.0\n")
+        assert updater_helper._requirements_changed(req_new, req_old) is True
+
+    def test_helper_self_update_validates_syntax(self, tmp_path: Path):
+        import updater_helper
+
+        base = tmp_path / "base"
+        staging = tmp_path / "staging"
+        base.mkdir()
+        staging.mkdir()
+        (base / "updater_helper.py").write_text("# old helper\n", encoding="utf-8")
+
+        # Invalid syntax must be rejected
+        (staging / "updater_helper.py").write_text("def broken(:\n", encoding="utf-8")
+        assert updater_helper._self_update_helper(base, staging) is False
+        assert (base / "updater_helper.py").read_text(encoding="utf-8") == "# old helper\n"
+
+        # Valid syntax updates cleanly
+        (staging / "updater_helper.py").write_text("# new helper\nVALUE = 1\n", encoding="utf-8")
+        assert updater_helper._self_update_helper(base, staging) is True
+        assert (base / "updater_helper.py").read_text(encoding="utf-8") == "# new helper\nVALUE = 1\n"
+
+    def test_helper_end_to_end_preserves_user_data_and_updates_code(self, tmp_path: Path, monkeypatch):
+        import updater_helper
+
+        base = tmp_path / "aura"
+        staging = base / ".update_staging"
+        (base / "config").mkdir(parents=True)
+        (base / "memory").mkdir(parents=True)
+        (base / "state").mkdir(parents=True)
+        (staging / "config").mkdir(parents=True)
+        (staging / "memory").mkdir(parents=True)
+        (staging / "state").mkdir(parents=True)
+
+        # User's live data
+        (base / "config" / "api_keys.json").write_text('{"gemini":"my-real-key"}', encoding="utf-8")
+        (base / "config.yaml").write_text("voice:\n  voice: custom_voice\n", encoding="utf-8")
+        (base / "memory" / "long_term.json").write_text('{"identity":{"name":"User"}}', encoding="utf-8")
+        (base / "memory" / "away_queue.json").write_text('[{"msg":"hi"}]', encoding="utf-8")
+        (base / "memory" / "learning.db").write_bytes(b"real-learning-db")
+        (base / "memory" / "learning.db-wal").write_bytes(b"real-learning-wal")
+        (base / "memory" / "learning.db-shm").write_bytes(b"real-learning-shm")
+        (base / "memory" / "chat_history.db").write_bytes(b"real-chat-db")
+        (base / "state" / "magi_state.json").write_text('{"active":true}', encoding="utf-8")
+        (base / "memory" / "memory_manager.py").write_text("# old memory_manager\n", encoding="utf-8")
+        (base / "main.py").write_text("# old main\n", encoding="utf-8")
+        (base / "requirements.txt").write_text("PyQt6\n", encoding="utf-8")
+        (base / "version.json").write_text('{"version":"v2.8.0"}', encoding="utf-8")
+        (base / ".updater_state.json").write_text('{"badge":true,"pending_tag":"v2.9.0"}', encoding="utf-8")
+        (base / "updater_helper.py").write_text("# old helper\n", encoding="utf-8")
+
+        # Staged release tries to ship defaults for protected files + new code
+        (staging / "config" / "api_keys.json").write_text('{"gemini":""}', encoding="utf-8")
+        (staging / "config.yaml").write_text("voice:\n  voice: default_voice\n", encoding="utf-8")
+        (staging / "memory" / "long_term.json").write_text('{}', encoding="utf-8")
+        (staging / "memory" / "away_queue.json").write_text('[]', encoding="utf-8")
+        (staging / "memory" / "learning.db").write_bytes(b"empty")
+        (staging / "memory" / "learning.db-wal").write_bytes(b"empty")
+        (staging / "memory" / "learning.db-shm").write_bytes(b"empty")
+        (staging / "memory" / "chat_history.db").write_bytes(b"empty")
+        (staging / "state" / "magi_state.json").write_text('{"active":false}', encoding="utf-8")
+        (staging / "memory" / "memory_manager.py").write_text("# NEW memory_manager\n", encoding="utf-8")
+        (staging / "main.py").write_text("# NEW main\n", encoding="utf-8")
+        (staging / "new_module.py").write_text("# added\n", encoding="utf-8")
+        (staging / "requirements.txt").write_text("PyQt6\r\n", encoding="utf-8")
+        (staging / "updater_helper.py").write_text("# NEW helper\n", encoding="utf-8")
+
+        relaunched = []
+        monkeypatch.setattr(updater_helper, "_relaunch", lambda entry, cwd: relaunched.append((entry, cwd)))
+        monkeypatch.setattr(updater_helper, "_wait_for_pid", lambda _pid, timeout=60.0: True)
+        monkeypatch.setattr(updater_helper.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(
+            sys, "argv",
+            [
+                "updater_helper.py",
+                "--staging", str(staging),
+                "--base", str(base),
+                "--version", "v2.9.0",
+                "--entry", str(base / "main.py"),
+                "--pid", "999999",
+            ],
+        )
+
+        rc = updater_helper.main()
+        assert rc == 0
+        assert relaunched == [(base / "main.py", base)]
+
+        # Code & version updated
+        assert (base / "main.py").read_text(encoding="utf-8") == "# NEW main\n"
+        assert (base / "memory" / "memory_manager.py").read_text(encoding="utf-8") == "# NEW memory_manager\n"
+        assert (base / "new_module.py").read_text(encoding="utf-8") == "# added\n"
+        assert (base / "updater_helper.py").read_text(encoding="utf-8") == "# NEW helper\n"
+        assert json.loads((base / "version.json").read_text(encoding="utf-8")) == {"version": "v2.9.0"}
+        state = json.loads((base / ".updater_state.json").read_text(encoding="utf-8"))
+        assert state["badge"] is False
+        assert state["last_status"] == "success"
+        assert "pending_tag" not in state
+        assert not staging.exists()
+        assert not (base / ".update_backup").exists()
+        assert (base / "logs" / "updater.log").is_file()
+
+        # ALL user data preserved byte-for-byte
+        assert (base / "config" / "api_keys.json").read_text(encoding="utf-8") == '{"gemini":"my-real-key"}'
+        assert (base / "config.yaml").read_text(encoding="utf-8") == "voice:\n  voice: custom_voice\n"
+        assert (base / "memory" / "long_term.json").read_text(encoding="utf-8") == '{"identity":{"name":"User"}}'
+        assert (base / "memory" / "away_queue.json").read_text(encoding="utf-8") == '[{"msg":"hi"}]'
+        assert (base / "memory" / "learning.db").read_bytes() == b"real-learning-db"
+        assert (base / "memory" / "learning.db-wal").read_bytes() == b"real-learning-wal"
+        assert (base / "memory" / "learning.db-shm").read_bytes() == b"real-learning-shm"
+        assert (base / "memory" / "chat_history.db").read_bytes() == b"real-chat-db"
+        assert (base / "state" / "magi_state.json").read_text(encoding="utf-8") == '{"active":true}'
+
+    def test_launch_helper_raises_when_no_python(self, tmp_path: Path, monkeypatch):
+        import updater
+
+        monkeypatch.setattr(updater, "BASE_DIR", tmp_path)
+        (tmp_path / "updater_helper.py").write_text("# stub\n", encoding="utf-8")
+        monkeypatch.setattr(updater, "get_python_executable", lambda _base: None)
+
+        with pytest.raises(RuntimeError, match="no Python interpreter"):
+            updater.launch_helper(tmp_path / "staging", "v2.9.0", tmp_path / "main.py")
+
+    def test_consume_last_update_status_reports_once(self, tmp_path: Path, monkeypatch):
+        import updater
+
+        monkeypatch.setattr(updater, "BASE_DIR", tmp_path)
+        updater.write_updater_state({
+            "badge": True,
+            "last_status": "failed",
+            "last_attempt_version": "v2.9.0",
+            "last_error": "pip failed",
+            "last_attempt_at": "2026-12-23T06:00:00Z",
+            "last_status_reported": False,
+        })
+        first = updater.consume_last_update_status()
+        assert first is not None
+        assert first["status"] == "failed"
+        assert first["version"] == "v2.9.0"
+        assert first["error"] == "pip failed"
+        assert updater.consume_last_update_status() is None
 

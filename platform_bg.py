@@ -157,9 +157,10 @@ def _windows_autostart(enabled: bool) -> None:
     shortcut = shell.CreateShortcut(str(shortcut_path))
     shortcut.TargetPath = target
     shortcut.Arguments = subprocess.list2cmdline(arguments)
-    shortcut.WorkingDirectory = str(APP_ROOT)
+    shortcut.WorkingDirectory = str(_working_directory())
     shortcut.IconLocation = str(APP_ROOT / "config" / "aura.ico")
     shortcut.Description = "Start A.U.R.A. in the background"
+    shortcut.WindowStyle = 7  # start minimized/silent without flashing a console
     shortcut.Save()
 
 
@@ -495,3 +496,118 @@ def configure_orb(widget) -> None:
             )
             return
         # Qt.Tool in FloatingOrbOverlay maps to the utility window type on X11.
+
+
+def bring_window_to_front(widget) -> None:
+    """Force a window above all other open windows on Windows; no-op elsewhere."""
+    if widget is None or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        hwnd_val = int(widget.winId())
+        if not hwnd_val:
+            return
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.BOOL,
+        ]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        hwnd = wintypes.HWND(hwnd_val)
+        hwnd_topmost = wintypes.HWND(-1)
+        hwnd_notopmost = wintypes.HWND(-2)
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        SWP_SHOWWINDOW = 0x0040
+        SW_SHOWMAXIMIZED = 3
+        SW_RESTORE = 9
+
+        # Restore if minimized while preserving maximized state.
+        if user32.IsIconic(hwnd):
+            state_fn = getattr(widget, "windowState", None)
+            try:
+                is_max = bool(int(state_fn()) & 0x00000002) if callable(state_fn) else False
+            except Exception:
+                is_max = False
+            user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED if is_max else SW_RESTORE)
+
+        # Jump directly above every open window without dropping maximized geometry.
+        user32.SetWindowPos(
+            hwnd,
+            hwnd_topmost,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        )
+
+        # Briefly attach to the current foreground window's thread to bypass Windows
+        # focus-stealing restrictions so AURA genuinely takes the front slot.
+        fg_hwnd = user32.GetForegroundWindow()
+        cur_tid = kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        attached = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+        # Release permanent topmost after Windows finishes compositing Z-order so
+        # the user can still switch away normally later.
+        def _clear_topmost() -> None:
+            try:
+                user32.SetWindowPos(
+                    hwnd,
+                    hwnd_notopmost,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+            except Exception:
+                pass
+
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(250, _clear_topmost)
+    except Exception as exc:  # noqa: BLE001 - native window handles vary by OS build
+        _LOG.warning("Could not force window to front: %s", exc)

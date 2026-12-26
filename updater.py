@@ -52,8 +52,13 @@ REPO_NAME  = "A.U.R.A_v2-CodeCrafters"
 RELEASES_API_URL = (
     f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases"
 )
+RELEASES_LATEST_API_URL = f"{RELEASES_API_URL}/latest"
+RELEASES_LIST_FALLBACK_URL = f"{RELEASES_API_URL}?per_page=15"
 
-#: Per-request timeout in seconds for all network calls.
+#: Timeout in seconds for lightweight API metadata calls.
+API_TIMEOUT = 8
+
+#: Per-request timeout in seconds for downloads and fallback network calls.
 NETWORK_TIMEOUT = 12
 
 #: Minimum tag we accept as a valid release (inclusive).
@@ -98,36 +103,84 @@ BASE_DIR = _base_dir()
 #: or deleted by an update.  Relative to BASE_DIR.
 #: Patterns use fnmatch syntax (case-insensitive on Windows).
 PROTECTED_PATHS: list[str] = [
-    # Core user data
+    # Core user data, API keys & settings
     "config",
     "config/*",
-    "memory/long_term.json",
-    "memory/notifications.json",
-    # Telegram plugin stores
+    "config.yaml",
+    "config/api_keys.json",
+    "config/face_unlock.json",
+    "config/face_unlock",
+    "config/face_unlock/*",
     "config/tg_chats.json",
     "config/tg_chat_log.json",
-    # Environment / credentials
-    ".env",
-    "*.env",
-    # Logs
-    "logs",
-    "logs/*",
-    # Vector stores / databases
+    "config/*.json",
+    "config/*.jsonl",
+    "config/*.tmp",
+    # User memories, task state & backups (memory/*.py source files remain updatable)
+    "memory/long_term.json",
+    "memory/notifications.json",
+    "memory/away_queue.json",
+    "memory/agent_plans.json",
+    "memory/agent_schedule.json",
+    "memory/agent_task.json",
+    "memory/water_state.json",
+    "memory/aircraft_report_cache.json",
+    "memory/*.json",
+    "memory/*.jsonl",
+    "memory/*.corrupt-*",
+    "memory/*.bak",
+    "memory/backups",
+    "memory/backups/*",
+    "memory/tasks",
+    "memory/tasks/*",
+    "memory_*",
+    # Adaptive learning & vector stores / SQLite databases + WAL/SHM/journal sidecars
     "*.db",
+    "*.db-*",
     "*.sqlite",
+    "*.sqlite-*",
     "*.sqlite3",
+    "*.sqlite3-*",
     "*.pkl",
     "*.pickle",
-    # Memory-pattern files
-    "memory_*",
-    # Models downloaded at runtime
+    "learning_export*.json",
+    "learning_audit*.log",
+    # Assistant / plugin runtime state & user workspace
+    "state",
+    "state/*",
+    "workspace",
+    "workspace/*",
+    ".aura-task.json",
+    # Environment / credentials / keys
+    ".env",
+    ".env.*",
+    "*.env",
+    "*.pem",
+    "*.key",
+    # Logs & local backups
+    "logs",
+    "logs/*",
+    "*.bak",
+    "*.backup",
+    "*.old",
+    # Models and user media downloaded/created at runtime
     "models/*",
     "vosk-model*",
-    # Virtual environments
+    "voice_models/*",
+    "tts_models/*",
+    "stt_models/*",
+    "voice_samples/*",
+    "voiceprints/*",
+    "recordings/*",
+    "downloads/*",
+    "screenshots/*",
+    # Virtual environments & JS dependencies
     "venv",
     "venv/*",
     ".venv",
     ".venv/*",
+    "node_modules",
+    "node_modules/*",
     # Git
     ".git",
     ".git/*",
@@ -142,22 +195,44 @@ PROTECTED_PATHS: list[str] = [
     BACKUP_DIR_NAME,
     BACKUP_DIR_NAME + "/*",
     HELPER_SCRIPT_NAME,
-    # API keys
-    "config/api_keys.json",
-    # Face-unlock data
-    "config/face_unlock.json",
-    "config/face_unlock",
-    "config/face_unlock/*",
-    # Plugin state / tokens stored in config
-    "config/*.json",
-    "config/*.tmp",
 ]
+
+#: Directory names that _hash_local_files() can prune immediately without descending.
+_PRUNABLE_DIRS: frozenset[str] = frozenset({
+    "config",
+    "logs",
+    "venv",
+    ".venv",
+    ".git",
+    "__pycache__",
+    "node_modules",
+    "state",
+    "workspace",
+    "models",
+    STAGING_DIR_NAME.lower(),
+    BACKUP_DIR_NAME.lower(),
+})
+
+#: Relative directory paths (lowercase POSIX) pruned during local scans.
+_PRUNABLE_REL_DIRS: frozenset[str] = frozenset({
+    "memory/backups",
+    "memory/tasks",
+})
+
+#: Exception patterns that should still be updatable even if matched broadly.
+_UNPROTECTED_EXCEPTIONS: tuple[str, ...] = (
+    ".env.example",
+    "*.env.example",
+)
 
 
 def is_protected(rel_path: str | Path) -> bool:
     """Return True if *rel_path* (relative to BASE_DIR) matches any protected pattern."""
     p = Path(rel_path).as_posix()  # normalise to forward slashes
     p_lower = p.lower()
+    for exc_pat in _UNPROTECTED_EXCEPTIONS:
+        if p_lower == exc_pat or fnmatch.fnmatch(p_lower, exc_pat):
+            return False
     for pat in PROTECTED_PATHS:
         pat_lower = pat.lower()
         # Exact prefix match for directories (e.g. "config" matches "config/foo")
@@ -283,6 +358,26 @@ def has_updater_badge() -> bool:
     return True
 
 
+def consume_last_update_status() -> Optional[dict]:
+    """Return and clear any unreported update result left by updater_helper.py."""
+    state = read_updater_state()
+    status = state.get("last_status")
+    if not status or state.get("last_status_reported"):
+        return None
+    report = {
+        "status": str(status),
+        "version": str(state.get("last_attempt_version") or ""),
+        "error": str(state.get("last_error") or ""),
+        "at": str(state.get("last_attempt_at") or ""),
+    }
+    state["last_status_reported"] = True
+    try:
+        write_updater_state(state)
+    except OSError as exc:
+        log.debug("Could not mark update status reported: %s", exc)
+    return report
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # GitHub API helpers
 # ─────────────────────────────────────────────────────────────────────────────
@@ -295,25 +390,38 @@ class RateLimitError(NetworkError):
     """Raised when GitHub returns 403/429 with rate-limit headers."""
 
 
-def _make_request(url: str) -> urllib.request.Request:
+def _make_request(
+    url: str,
+    extra_headers: Optional[dict[str, str]] = None,
+) -> urllib.request.Request:
     """Build a GET Request with the correct User-Agent and optional token."""
     headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     return urllib.request.Request(url, headers=headers)
 
 
-def _open_url(url: str, timeout: int = NETWORK_TIMEOUT) -> Any:
+def _open_url(
+    url: str,
+    timeout: int = NETWORK_TIMEOUT,
+    extra_headers: Optional[dict[str, str]] = None,
+    allow_not_modified: bool = False,
+) -> Any:
     """Open *url* with SSL verification and a graceful fallback for broken CA stores.
 
-    Returns the open response object.  Raises :class:`NetworkError` or one of
-    its subclasses on any problem.
+    Returns the open response object, or ``None`` if *allow_not_modified* is True
+    and the server responded with HTTP 304.  Raises :class:`NetworkError` or one
+    of its subclasses on any other problem.
     """
-    req = _make_request(url)
+    req = _make_request(url, extra_headers=extra_headers)
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
+        if allow_not_modified and exc.code == 304:
+            return None
         if exc.code in (403, 429):
             reset = exc.headers.get("X-RateLimit-Reset", "")
             remaining = exc.headers.get("X-RateLimit-Remaining", "?")
@@ -334,6 +442,10 @@ def _open_url(url: str, timeout: int = NETWORK_TIMEOUT) -> Any:
             ctx.verify_mode    = ssl.CERT_NONE
             try:
                 return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            except urllib.error.HTTPError as inner_http:
+                if allow_not_modified and inner_http.code == 304:
+                    return None
+                raise NetworkError(f"HTTP {inner_http.code}: {inner_http.reason} — {url}") from inner_http
             except Exception as inner:
                 raise NetworkError(f"SSL error and insecure retry failed: {inner}") from inner
         if "timed out" in reason.lower() or isinstance(exc.reason, TimeoutError):
@@ -343,14 +455,103 @@ def _open_url(url: str, timeout: int = NETWORK_TIMEOUT) -> Any:
         raise NetworkError("Request timed out — check your internet connection.") from exc
 
 
-def fetch_releases() -> list[dict]:
+def _compact_release(rel: dict) -> dict:
+    """Keep only the release fields needed by the updater to stay small on disk."""
+    assets = []
+    for asset in rel.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        assets.append({
+            "name": asset.get("name") or "",
+            "browser_download_url": asset.get("browser_download_url") or "",
+            "updated_at": asset.get("updated_at") or "",
+            "created_at": asset.get("created_at") or "",
+            "size": int(asset.get("size") or 0),
+        })
+    return {
+        "tag_name": rel.get("tag_name") or "",
+        "published_at": rel.get("published_at") or "",
+        "body": rel.get("body") or "",
+        "draft": bool(rel.get("draft")),
+        "prerelease": bool(rel.get("prerelease")),
+        "zipball_url": rel.get("zipball_url") or "",
+        "assets": assets,
+    }
+
+
+def _cache_latest_release(rel: dict, etag: str) -> None:
+    try:
+        state = read_updater_state()
+        if etag:
+            state["latest_etag"] = etag
+        else:
+            state.pop("latest_etag", None)
+        state["cached_latest_release"] = _compact_release(rel)
+        state["last_checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        write_updater_state(state)
+    except OSError as exc:
+        log.debug("Could not persist updater release cache: %s", exc)
+
+
+def fetch_latest_release(use_cache: bool = True) -> Optional[dict]:
+    """Fetch the latest valid release quickly via GitHub's ``/releases/latest``.
+
+    Uses HTTP ``If-None-Match`` ETag caching in ``.updater_state.json`` so repeat
+    checks return in a single round-trip with zero payload and do not count
+    against GitHub's rate limit.  Falls back to a small ``/releases?per_page=15``
+    listing if ``/releases/latest`` returns 404 or a tag below ``MIN_VERSION``.
+    """
+    state = read_updater_state() if use_cache else {}
+    cached_rel = state.get("cached_latest_release")
+    cached_etag = str(state.get("latest_etag") or "").strip()
+    extra_headers: dict[str, str] = {}
+    if use_cache and isinstance(cached_rel, dict) and cached_etag:
+        extra_headers["If-None-Match"] = cached_etag
+
+    try:
+        resp = _open_url(
+            RELEASES_LATEST_API_URL,
+            timeout=API_TIMEOUT,
+            extra_headers=extra_headers or None,
+            allow_not_modified=bool(extra_headers),
+        )
+        if resp is None:
+            log.debug("GitHub /releases/latest returned 304 Not Modified (using cached release).")
+            return cached_rel
+        with resp:
+            raw = resp.read()
+            etag = (resp.headers.get("ETag") or "").strip()
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict) and not data.get("draft") and not data.get("prerelease"):
+            ver = SemVer.parse(str(data.get("tag_name") or ""))
+            if ver is not None and ver.is_at_least_minimum():
+                _cache_latest_release(data, etag)
+                return data
+    except NetworkError as exc:
+        # 404 means no non-prerelease "latest" release exists — fall back to list.
+        if "HTTP 404" not in str(exc):
+            raise
+    except json.JSONDecodeError as exc:
+        raise NetworkError(f"GitHub returned malformed JSON: {exc}") from exc
+
+    releases = fetch_releases(url=RELEASES_LIST_FALLBACK_URL, timeout=API_TIMEOUT)
+    latest = get_latest_release(releases)
+    if latest is not None:
+        _cache_latest_release(latest, "")
+    return latest
+
+
+def fetch_releases(
+    url: str = RELEASES_API_URL,
+    timeout: int = API_TIMEOUT,
+) -> list[dict]:
     """Fetch the public releases list from the GitHub API.
 
     Returns the parsed JSON list.  Raises :class:`NetworkError` on failure.
     """
-    log.debug("Fetching releases from %s", RELEASES_API_URL)
+    log.debug("Fetching releases from %s", url)
     try:
-        with _open_url(RELEASES_API_URL) as resp:
+        with _open_url(url, timeout=timeout) as resp:
             raw = resp.read()
     except NetworkError:
         raise
@@ -405,6 +606,43 @@ _ASSET_NAME_RE = re.compile(
 )
 
 
+def get_release_asset_info(release: dict) -> tuple[Optional[str], int]:
+    """Return ``(browser_download_url, size_bytes)`` for the best zip asset."""
+    assets: list[dict] = release.get("assets") or []
+    if not assets:
+        return None, 0
+
+    # (match_priority, numeric_suffix, updated_at, url, size)
+    candidates: list[tuple[int, int, str, str, int]] = []
+
+    for asset in assets:
+        name = (asset.get("name") or "").strip()
+        url  = (asset.get("browser_download_url") or "").strip()
+        if not url:
+            continue
+
+        updated = str(asset.get("updated_at") or asset.get("created_at") or "")
+        size = int(asset.get("size") or 0)
+        m = _ASSET_NAME_RE.match(name)
+        if m:
+            num_str = m.group(1)
+            num = int(num_str) if num_str else 1
+            candidates.append((2, num, updated, url, size))
+        elif name.lower().endswith(".zip"):
+            num_m = re.search(r"(\d+)\.zip$", name, re.IGNORECASE)
+            num = int(num_m.group(1)) if num_m else 0
+            candidates.append((1, num, updated, url, size))
+
+    if not candidates:
+        return None, 0
+
+    # Sort descending: highest match priority, highest number, latest update timestamp
+    candidates.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    chosen_url, chosen_size = candidates[0][3], candidates[0][4]
+    log.debug("Selected release asset: %s (%d bytes)", chosen_url, chosen_size)
+    return chosen_url, chosen_size
+
+
 def get_release_asset_url(release: dict) -> Optional[str]:
     """Return the ``browser_download_url`` of the best matching release asset.
 
@@ -416,38 +654,8 @@ def get_release_asset_url(release: dict) -> Optional[str]:
     3. Returns ``None`` if no zip asset is attached (caller falls back to GitHub's
        auto-generated zipball).
     """
-    assets: list[dict] = release.get("assets") or []
-    if not assets:
-        return None
-
-    # (match_priority, numeric_suffix, updated_at, url)
-    candidates: list[tuple[int, int, str, str]] = []
-
-    for asset in assets:
-        name = (asset.get("name") or "").strip()
-        url  = (asset.get("browser_download_url") or "").strip()
-        if not url:
-            continue
-
-        updated = str(asset.get("updated_at") or asset.get("created_at") or "")
-        m = _ASSET_NAME_RE.match(name)
-        if m:
-            num_str = m.group(1)
-            num = int(num_str) if num_str else 1
-            candidates.append((2, num, updated, url))
-        elif name.lower().endswith(".zip"):
-            num_m = re.search(r"(\d+)\.zip$", name, re.IGNORECASE)
-            num = int(num_m.group(1)) if num_m else 0
-            candidates.append((1, num, updated, url))
-
-    if not candidates:
-        return None
-
-    # Sort descending: highest match priority, highest number, latest update timestamp
-    candidates.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
-    chosen = candidates[0][3]
-    log.debug("Selected release asset: %s", chosen)
-    return chosen
+    url, _size = get_release_asset_info(release)
+    return url
 
 
 def _detect_zip_prefix(names: list[str]) -> str:
@@ -496,26 +704,52 @@ def _detect_zip_prefix(names: list[str]) -> str:
 # Historical version fingerprinting utility
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _hash_local_files(
     base: Path,
     exclude_fn: Callable[[str], bool],
 ) -> dict[str, str]:
-    """SHA-256 every non-excluded file under *base*.
+    """SHA-256 every non-excluded file under *base*, pruning excluded dirs early.
 
     Returns ``{relative_posix_path: hex_digest}``.
     """
     result: dict[str, str] = {}
-    for p in base.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(base).as_posix()
-        if exclude_fn(rel):
-            continue
-        try:
-            sha = hashlib.sha256(p.read_bytes()).hexdigest()
-            result[rel] = sha
-        except OSError as exc:
-            log.debug("Cannot hash %s: %s", p, exc)
+    base_str = str(base)
+    for root, dirs, files in os.walk(base_str):
+        root_path = Path(root)
+        rel_root = root_path.relative_to(base).as_posix() if root_path != base else ""
+        # Prune excluded / huge runtime directories in place so we never descend into them.
+        kept_dirs: list[str] = []
+        for d in dirs:
+            d_lower = d.lower()
+            if rel_root == "" and d_lower in _PRUNABLE_DIRS:
+                continue
+            if d_lower in ("__pycache__", ".git", "node_modules"):
+                continue
+            rel_d = f"{rel_root}/{d}" if rel_root else d
+            if rel_d.lower() in _PRUNABLE_REL_DIRS or d_lower.startswith("vosk-model"):
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in files:
+            rel = f"{rel_root}/{fname}" if rel_root else fname
+            if exclude_fn(rel):
+                continue
+            try:
+                result[rel] = _sha256_file(root_path / fname)
+            except OSError as exc:
+                log.debug("Cannot hash %s: %s", root_path / fname, exc)
     return result
 
 
@@ -545,9 +779,14 @@ def _hash_zip_files(
                     continue
                 if exclude_fn(name):
                     continue
+                h = hashlib.sha256()
                 with zf.open(member) as f:
-                    sha = hashlib.sha256(f.read()).hexdigest()
-                result[name] = sha
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                result[name] = h.hexdigest()
     except zipfile.BadZipFile as exc:
         log.warning("Bad zip during fingerprinting: %s", exc)
     return result
@@ -747,43 +986,49 @@ class ReleaseDownloader(QObject):
             self._cleanup_staging()
 
     def _do_run(self) -> None:  # noqa: C901
-        rel      = self._release
-        tag      = rel.get("tag_name", "unknown")
-        zip_url  = (
-            get_release_asset_url(rel)
+        rel = self._release
+        tag = rel.get("tag_name", "unknown")
+        asset_url, asset_size = get_release_asset_info(rel)
+        zip_url = (
+            asset_url
             or rel.get("zipball_url")
             or f"https://github.com/{REPO_OWNER}/{REPO_NAME}/archive/refs/tags/{tag}.zip"
         )
         log.info("Downloading release %s from %s", tag, zip_url)
 
-        # ── 1. Free disk space check ──────────────────────────────────────────
+        # ── 1. Create temp download dir & check free disk space ───────────────
         self.progress.emit(2, "Checking disk space…")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="aura_update_"))
+        min_free = max(200 * 1024 * 1024, int(asset_size * 2.5))
         try:
-            usage = shutil.disk_usage(BASE_DIR)
-            if usage.free < 200 * 1024 * 1024:  # 200 MB minimum
-                self.error.emit(
-                    "Not enough free disk space (need at least 200 MB). "
-                    "Please free up space and try again."
-                )
-                return
+            for check_dir in (BASE_DIR, tmp_dir):
+                usage = shutil.disk_usage(check_dir)
+                if usage.free < min_free:
+                    need_mb = min_free // (1024 * 1024)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    self.error.emit(
+                        f"Not enough free disk space on {check_dir} "
+                        f"(need at least {need_mb} MB). Please free up space and try again."
+                    )
+                    return
         except OSError as exc:
             log.warning("disk_usage failed: %s", exc)
 
         if self._cancelled:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             self.cancelled.emit(); return
 
-        # ── 2. Create temp download dir ───────────────────────────────────────
+        # ── 2. Prepare destination ────────────────────────────────────────────
         self.progress.emit(5, f"Preparing download for {tag}…")
-        tmp_dir = Path(tempfile.mkdtemp(prefix="aura_update_"))
         zip_path = tmp_dir / f"release_{tag}.zip"
 
-        # ── 3. Download ───────────────────────────────────────────────────────
+        # ── 3. Download (256 KB chunks, throttled UI progress) ────────────────
         self.progress.emit(8, "Connecting to GitHub…")
         try:
-            req = _make_request(zip_url)
-            with _open_url(zip_url) as resp:
-                total = int(resp.headers.get("Content-Length") or 0)
+            with _open_url(zip_url, timeout=60) as resp:
+                total = int(resp.headers.get("Content-Length") or 0) or asset_size
                 got   = 0
+                last_emit = 0.0
                 with open(zip_path, "wb") as f:
                     while True:
                         if self._cancelled:
@@ -791,15 +1036,20 @@ class ReleaseDownloader(QObject):
                             shutil.rmtree(tmp_dir, ignore_errors=True)
                             self.cancelled.emit()
                             return
-                        chunk = resp.read(65536)
+                        chunk = resp.read(262144)
                         if not chunk:
                             break
                         f.write(chunk)
                         got += len(chunk)
-                        if total:
-                            pct = int(got * 100 / total)
+                        now = time.monotonic()
+                        if total and (now - last_emit >= 0.08 or got >= total):
+                            last_emit = now
+                            pct = min(100, int(got * 100 / total))
                             pct = max(8, min(70, int(8 + pct * 0.62)))
-                            self.progress.emit(pct, f"Downloading… {got // 1024} / {total // 1024} KB")
+                            self.progress.emit(
+                                pct,
+                                f"Downloading… {got / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB",
+                            )
         except NetworkError as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             self.error.emit(str(exc))
@@ -820,7 +1070,7 @@ class ReleaseDownloader(QObject):
         with zipfile.ZipFile(zip_path) as zf:
             root_prefix = _detect_zip_prefix(zf.namelist())
 
-        # ── 6. Extract to staging (zip-slip guard) ────────────────────────────
+        # ── 6. Extract to staging (zip-slip + symlink guards) ─────────────────
         self.progress.emit(75, "Extracting files…")
         staging_dir = BASE_DIR / STAGING_DIR_NAME
         if staging_dir.exists():
@@ -828,9 +1078,34 @@ class ReleaseDownloader(QObject):
         staging_dir.mkdir(parents=True)
         self._staging = staging_dir
 
+        skip_extract_pats = (
+            ".git", ".git/*",
+            "__pycache__", "__pycache__/*",
+            "*.pyc", "*.pyo",
+            ".venv", ".venv/*",
+            "venv", "venv/*",
+            STAGING_DIR_NAME, STAGING_DIR_NAME + "/*",
+            BACKUP_DIR_NAME, BACKUP_DIR_NAME + "/*",
+        )
+
+        def _skip_extract(rel_name: str) -> bool:
+            low = rel_name.lower()
+            for pat in skip_extract_pats:
+                if pat.endswith("/*"):
+                    pfx = pat[:-2]
+                    if low == pfx or low.startswith(pfx + "/"):
+                        return True
+                elif fnmatch.fnmatch(low, pat):
+                    return True
+            return False
+
+        extracted_count = 0
         try:
+            staging_resolved = staging_dir.resolve()
             with zipfile.ZipFile(zip_path) as zf:
                 members = zf.infolist()
+                total_members = max(len(members), 1)
+                last_emit = 0.0
                 for i, member in enumerate(members):
                     if self._cancelled:
                         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -838,17 +1113,21 @@ class ReleaseDownloader(QObject):
                         self.cancelled.emit()
                         return
 
+                    # Skip symlinks for safety
+                    if ((member.external_attr >> 16) & 0o170000) == 0o120000:
+                        log.warning("Skipping symlink in release archive: %s", member.filename)
+                        continue
+
                     name = member.filename.replace("\\", "/")
-                    # Strip archive root prefix
                     if root_prefix and name.startswith(root_prefix):
                         name = name[len(root_prefix):]
-                    if not name:
+                    if not name or _skip_extract(name):
                         continue
 
                     # ── Zip-slip / path traversal guard ──────────────────────
                     target = (staging_dir / name).resolve()
                     try:
-                        target.relative_to(staging_dir.resolve())
+                        target.relative_to(staging_resolved)
                     except ValueError:
                         log.error("Zip-slip attempt blocked: %s", member.filename)
                         continue
@@ -859,11 +1138,14 @@ class ReleaseDownloader(QObject):
 
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with zf.open(member) as src, open(target, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                        shutil.copyfileobj(src, dst, length=262144)
+                    extracted_count += 1
 
-                    pct = int(75 + (i / max(len(members), 1)) * 20)
-                    if i % 20 == 0:
-                        self.progress.emit(pct, f"Extracting… {i}/{len(members)}")
+                    now = time.monotonic()
+                    if now - last_emit >= 0.08 or i == total_members - 1:
+                        last_emit = now
+                        pct = int(75 + (i / total_members) * 20)
+                        self.progress.emit(pct, f"Extracting… {i + 1}/{total_members}")
 
         except zipfile.BadZipFile as exc:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -871,8 +1153,13 @@ class ReleaseDownloader(QObject):
             self.error.emit(f"Archive extraction failed: {exc}")
             return
 
-        # ── 7. Clean up temp zip ──────────────────────────────────────────────
+        # ── 7. Clean up temp zip & validate non-empty payload ─────────────────
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if extracted_count == 0:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            self.error.emit("The downloaded release archive contained no updatable files.")
+            return
 
         self.progress.emit(97, "Staging complete — ready to apply.")
         self.finished.emit(str(staging_dir))
@@ -890,26 +1177,35 @@ class ReleaseDownloader(QObject):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class ReleaseChecker(QObject):
-    """Fetches and parses the GitHub releases list off the UI thread."""
+    """Fetches and checks the latest GitHub release off the UI thread.
+
+    By default this is a fast metadata-only check (``/releases/latest`` with
+    ETag caching).  It only downloads and hashes the release archive when
+    ``version.json`` is missing/corrupt or *verify_files* is explicitly True.
+    """
 
     finished = pyqtSignal(object, object, object, bool)
     # (local_ver, latest_ver, latest_rel, local_files_match_latest)
     error    = pyqtSignal(str)
 
-    def __init__(self, parent: Optional[QObject] = None) -> None:
+    def __init__(
+        self,
+        parent: Optional[QObject] = None,
+        verify_files: bool = False,
+    ) -> None:
         super().__init__(parent)
+        self._verify_files = verify_files
 
     def run(self) -> None:
         """Execute the check on the worker thread."""
         try:
-            releases    = fetch_releases()
-            latest_rel  = get_latest_release(releases)
-            latest_ver  = (
+            local_ver = read_version_json()
+            latest_rel = fetch_latest_release()
+            latest_ver = (
                 SemVer.parse(latest_rel["tag_name"]) if latest_rel else None
             )
-            local_ver = read_version_json()
             code_matches = False
-            if latest_rel is not None:
+            if latest_rel is not None and (self._verify_files or local_ver is None):
                 tmp = Path(tempfile.mkdtemp(prefix="aura_fp_"))
                 try:
                     code_matches = release_matches_local(latest_rel, tmp)
@@ -930,15 +1226,13 @@ class ReleaseChecker(QObject):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _write_helper_script() -> Path:
-    """Write updater_helper.py next to this module and return its path.
-
-    The helper is always re-written to ensure it is current.
-    """
+    """Return the path to ``updater_helper.py`` inside ``BASE_DIR``."""
     dest = BASE_DIR / HELPER_SCRIPT_NAME
-    # Read the helper source embedded in the same package directory.
     helper_src = Path(__file__).with_name("updater_helper.py")
     if helper_src.exists() and helper_src.resolve() != dest.resolve():
         shutil.copy2(helper_src, dest)
+    if not dest.exists():
+        raise FileNotFoundError(f"Update helper script not found: {dest}")
     return dest
 
 
@@ -951,15 +1245,15 @@ def launch_helper(
 
     The helper:
     1. Waits for AURA to exit.
-    2. Backs up overwritten files.
-    3. Copies staged files (skipping protected paths).
-    4. Writes version.json.
-    5. Installs requirements if requirements.txt changed.
-    6. Relaunches AURA.
-    7. On any failure: rolls back and relaunches the old version.
+    2. Snapshots critical user data (memories, learnings, API keys, settings).
+    3. Backs up overwritten files.
+    4. Atomically applies staged files (skipping protected paths).
+    5. Installs requirements only if ``requirements.txt`` actually changed.
+    6. Verifies user data integrity, updates ``version.json``, self-updates helper.
+    7. Relaunches AURA.
+    8. On any failure: rolls back and restores user data, logs error, relaunches.
 
-    This function **does not return** — it calls ``QApplication.quit()``
-    after spawning the detached helper.
+    Raises ``RuntimeError`` / ``FileNotFoundError`` if the helper cannot start.
     """
     from PyQt6.QtWidgets import QApplication
 
@@ -967,8 +1261,9 @@ def launch_helper(
 
     python_exe = get_python_executable(BASE_DIR)
     if not python_exe:
-        log.error("Update helper cannot start: no Python interpreter is available.")
-        return
+        raise RuntimeError(
+            "Update helper cannot start: no Python interpreter is available."
+        )
     args = [
         python_exe,
         str(helper),
@@ -983,9 +1278,10 @@ def launch_helper(
 
     kw: dict[str, Any] = {
         "close_fds": True,
+        "cwd": str(BASE_DIR),
     }
     if platform.system() == "Windows":
-        # Detach completely; no console flash.
+        # Detach completely; no console flash. Helper logs to logs/updater.log.
         kw["creationflags"] = (
             subprocess.CREATE_NEW_PROCESS_GROUP
             | subprocess.DETACHED_PROCESS
@@ -994,10 +1290,17 @@ def launch_helper(
     else:
         kw["start_new_session"] = True
 
-    subprocess.Popen(args, **kw)  # noqa: S603
+    proc = subprocess.Popen(args, **kw)  # noqa: S603
 
-    # Give the helper a moment to start before we exit.
-    time.sleep(0.4)
+    # Briefly verify the helper didn't crash immediately before quitting AURA.
+    time.sleep(0.25)
+    rc = proc.poll()
+    if rc is not None:
+        log_path = BASE_DIR / "logs" / "updater.log"
+        raise RuntimeError(
+            f"Update helper exited immediately with code {rc}. Check {log_path} for details."
+        )
+
     app = QApplication.instance()
     if app:
         app.quit()

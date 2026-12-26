@@ -32,6 +32,14 @@ def match_system_control_intent(text: str) -> dict | None:
     normalized = " ".join(normalized.split())
     if not normalized:
         return None
+    # Do not hijack web searches or how-to/explanatory questions as OS actions.
+    if re.match(
+        r"^(?:search(?:\s+for)?|find|look\s+up|google|tell\s+me\s+about|"
+        r"how\s+(?:do\s+i|to|can\s+i)|why\s+|explain\s+|"
+        r"show\s+me\s+videos?\s+of)\b",
+        normalized,
+    ):
+        return None
     if any(phrase in normalized for phrase in (
         "open system settings", "open quick settings", "show system controls",
         "open system controls",
@@ -71,7 +79,7 @@ def match_system_control_intent(text: str) -> dict | None:
         return {"operation": "wifi_scan"}
     if "disconnect wi-fi" in normalized or "disconnect wifi" in normalized:
         return {"operation": "wifi_disconnect"}
-    match = re.search(r"\bconnect to\s+(.+)$", normalized)
+    match = re.search(r"^(?:please\s+)?(?:wifi\s+)?connect to\s+(.+)$", normalized)
     if match:
         return {"operation": "wifi_connect", "network": match.group(1).strip()}
     if "switch audio output to " in normalized:
@@ -144,8 +152,15 @@ def match_system_control_intent(text: str) -> dict | None:
                 "operation": "set", "control_id": "night_light_strength",
                 "value": min(100, max(0, strength)),
             }
-    if "mute" in normalized or "unmute" in normalized:
-        return {"operation": "set", "control_id": "mute", "value": "unmute" not in normalized}
+    if re.fullmatch(
+        r"(?:please\s+)?(?:unmute|mute)(?:\s+(?:the\s+)?(?:volume|audio|sound|speakers?|pc|computer|mic|microphone))?",
+        normalized,
+    ) or re.fullmatch(r"(?:please\s+)?turn\s+(?:on|off)\s+mute", normalized):
+        return {
+            "operation": "set",
+            "control_id": "mute",
+            "value": "unmute" not in normalized and "turn off mute" not in normalized,
+        }
     if "max volume" in normalized:
         return {"operation": "set", "control_id": "volume", "value": 100}
     return None

@@ -139,9 +139,22 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(metadata.model_used, TIERS["fast"][1])
         self.assertEqual(metadata.reason, "rate_limit")
 
-    def test_deep_task_starts_on_hydrogen_when_available(self):
+    def test_deep_task_starts_on_helium_when_available(self):
         router, clients = self._router(
             lambda _model, _kwargs: SimpleNamespace(text="done")
+        )
+
+        self._generate(router, "cad_design", "Design the part")
+
+        self.assertEqual(
+            clients[0].models.calls[0]["model"], "gemini-helium"
+        )
+
+    def test_deep_task_starts_on_hydrogen_when_helium_unavailable(self):
+        available = set().union(*TIERS.values()) - {"gemini-helium"}
+        router, clients = self._router(
+            lambda _model, _kwargs: SimpleNamespace(text="done"),
+            available=available,
         )
 
         self._generate(router, "cad_design", "Design the part")
@@ -151,7 +164,9 @@ class ModelRouterTests(unittest.TestCase):
         )
 
     def test_deep_task_falls_back_to_38_when_hydrogen_unavailable(self):
-        available = set().union(*TIERS.values()) - {"gemini-4-hydrogen"}
+        available = set().union(*TIERS.values()) - {
+            "gemini-helium", "gemini-4-hydrogen"
+        }
         router, clients = self._router(
             lambda _model, _kwargs: SimpleNamespace(text="done"),
             available=available,
@@ -183,7 +198,7 @@ class ModelRouterTests(unittest.TestCase):
 
     def test_missing_deep_models_use_remaining_deep_chain(self):
         available = set().union(*TIERS.values()) - {
-            "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"
+            "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"
         }
         router, clients = self._router(
             lambda _model, _kwargs: SimpleNamespace(text="done"),
@@ -288,6 +303,7 @@ class ModelRouterTests(unittest.TestCase):
             },
         )
         router._daily_counts[date.today().isoformat()] = {
+            "gemini-helium": 1,
             "gemini-4-hydrogen": 1,
             "gemini-3.8-flash": 1,
         }
@@ -486,8 +502,10 @@ class ModelRouterTests(unittest.TestCase):
         self.assertFalse(metadata.switched)
 
     def test_gemini_4_hydrogen_coding_and_cad_routing(self):
+        available = set().union(*TIERS.values()) - {"gemini-helium"}
         router, clients = self._router(
-            lambda _model, _kwargs: SimpleNamespace(text="code generated")
+            lambda _model, _kwargs: SimpleNamespace(text="code generated"),
+            available=available,
         )
         for task in ("cad_design", "vibe_coding", "coding", "code"):
             self._generate(router, task, f"Perform {task}")
@@ -498,9 +516,11 @@ class ModelRouterTests(unittest.TestCase):
         # When near limit (>= 80% but < 100%), critical tasks (cad/coding) can still use hydrogen
         import os
         temp_budget = "temp-hydrogen-budget.json"
+        available = set().union(*TIERS.values()) - {"gemini-helium"}
         try:
             router, clients = self._router(
                 lambda _model, _kwargs: SimpleNamespace(text="done"),
+                available=available,
                 settings={
                     "auto_model_switching": True,
                     "deep_daily_budget": 50,
@@ -565,7 +585,7 @@ class ModelRouterTests(unittest.TestCase):
         )
         self.assertEqual(response.text, "import cad\ncad.build()\n")
         self.assertEqual("".join(chunks), "import cad\ncad.build()\n")
-        self.assertEqual(metadata.model_used, "gemini-4-hydrogen")
+        self.assertEqual(metadata.model_used, "gemini-helium")
 
     def test_stream_rate_limit_handoff_from_hydrogen_to_flash(self):
         attempts = []
@@ -579,7 +599,8 @@ class ModelRouterTests(unittest.TestCase):
                 return interrupted()
             return iter(["    return Part()\n"])
 
-        router, _clients = self._router(handler)
+        available = set().union(*TIERS.values()) - {"gemini-helium"}
+        router, _clients = self._router(handler, available=available)
         visible = []
         response, metadata = self._generate(
             router,
@@ -593,6 +614,252 @@ class ModelRouterTests(unittest.TestCase):
         self.assertEqual(metadata.model_used, "gemini-3.8-flash")
         self.assertEqual(metadata.previous_model, "gemini-4-hydrogen")
         self.assertEqual(metadata.reason, "rate_limit")
+
+    def test_gemini_helium_reasoning_and_heavy_task_routing(self):
+        import os
+
+        temp_budget = "temp-helium-routing-budget.json"
+        try:
+            self.assertEqual(classify_task("reasoning", "compare options"), "smart")
+            self.assertEqual(classify_task("heavy_task", "run full analysis"), "deep")
+            router, clients = self._router(
+                lambda _model, _kwargs: SimpleNamespace(text="done"),
+                budget_file=temp_budget,
+            )
+            for task in ("long_reasoning", "reasoning", "debugging", "cad_design", "heavy_task"):
+                self._generate(router, task, f"Perform {task}")
+            calls = [c["model"] for client in clients for c in client.models.calls]
+            self.assertEqual(calls, ["gemini-helium"] * 5)
+            self.assertEqual(
+                router._daily_counts[date.today().isoformat()]["gemini-helium"], 5
+            )
+        finally:
+            if os.path.exists(temp_budget):
+                os.remove(temp_budget)
+
+    def test_gemini_helium_free_budget_caps_reasoning_and_heavy_tasks(self):
+        import os
+
+        temp_budget = "temp-helium-cap-budget.json"
+        try:
+            router, clients = self._router(
+                lambda _model, _kwargs: SimpleNamespace(text="done"),
+                settings={
+                    "auto_model_switching": True,
+                    "deep_daily_budget": 1000,
+                },
+                budget_file=temp_budget,
+            )
+            # Even when user raises deep_daily_budget above 50, Helium stays capped at 50 RPD.
+            self.assertEqual(router._daily_limit_for_model("gemini-helium"), 50)
+            router._daily_counts[date.today().isoformat()] = {"gemini-helium": 40}
+
+            # At 80%, non-critical reasoning yields to next free model.
+            self._generate(router, "long_reasoning", "Summarize transcript")
+            self.assertEqual(clients[-1].models.calls[-1]["model"], "gemini-3-flash-preview")
+
+            # Critical heavy task can still use reserved 20% headroom.
+            self._generate(router, "cad_design", "Build bracket")
+            self.assertEqual(clients[-1].models.calls[-1]["model"], "gemini-helium")
+
+            # At 100% (50/50), both reasoning and critical heavy tasks stop calling Helium.
+            router._daily_counts[date.today().isoformat()]["gemini-helium"] = 50
+            self._generate(router, "long_reasoning", "Reason again")
+            self.assertEqual(clients[-1].models.calls[-1]["model"], "gemini-3-flash-preview")
+            self._generate(router, "cad_design", "Build another bracket")
+            self.assertEqual(clients[-1].models.calls[-1]["model"], "gemini-4-hydrogen")
+        finally:
+            if os.path.exists(temp_budget):
+                os.remove(temp_budget)
+
+    def test_fast_tasks_never_fall_back_to_gemini_helium(self):
+        attempts = []
+
+        def handler(model, _kwargs):
+            attempts.append(model)
+            if model in TIERS["fast"]:
+                raise _ApiError(429, "quota")
+            return SimpleNamespace(text="answer")
+
+        router, _clients = self._router(handler)
+        response, metadata = self._generate(router, "chat", "Hi")
+        self.assertEqual(response.text, "answer")
+        self.assertNotIn("gemini-helium", attempts)
+        self.assertEqual(metadata.model_used, "gemini-3-flash-preview")
+
+    def test_grounded_search_requests_never_use_gemini_helium(self):
+        for kwargs in (
+            {"legacy_tier": "search"},
+            {"config": {"tools": [{"google_search": {}}]}},
+            {"config": SimpleNamespace(tools=[SimpleNamespace(google_search={})])},
+            {"config": {"tools": [{"google_maps": {}}]}},
+        ):
+            router, clients = self._router(
+                lambda _model, _kwargs: SimpleNamespace(text="grounded")
+            )
+            self._generate(router, "long_reasoning", "Current news", **kwargs)
+            called = [c["model"] for client in clients for c in client.models.calls]
+            self.assertNotIn("gemini-helium", called)
+            self.assertEqual(called, ["gemini-3-flash-preview"])
+
+    def test_smart_route_fails_closed_for_helium_when_discovery_fails(self):
+        attempts = []
+
+        def unavailable(_key):
+            raise OSError("model discovery unavailable")
+
+        router, _clients = self._router(
+            lambda model, _kwargs: (
+                attempts.append(model) or SimpleNamespace(text="ok")
+            ),
+            model_lister=unavailable,
+        )
+        self._generate(router, "long_reasoning", "Analyze this")
+        self.assertNotIn("gemini-helium", attempts)
+        self.assertEqual(attempts, ["gemini-3-flash-preview"])
+
+    def test_default_legacy_fallback_skips_gemini_helium(self):
+        with patch("core.gemini._legacy_call", return_value=SimpleNamespace(text="ok")) as mock_legacy:
+            ModelRouter._default_legacy_fallback("hi", None, 10_000, "test-key", "smart")
+        self.assertEqual(mock_legacy.call_args.kwargs["skip_models"], ("gemini-helium",))
+
+    def test_core_gemini_ladders_and_grounding_guard(self):
+        from core import gemini
+
+        self.assertEqual(gemini._LADDERS[gemini.SMART][1], "gemini-helium")
+        self.assertEqual(gemini._LADDERS[gemini.DEEP][0], "gemini-helium")
+        self.assertNotIn("gemini-helium", gemini._LADDERS[gemini.SEARCH])
+        self.assertTrue(
+            gemini._config_uses_paid_grounding({"tools": [{"google_search": {}}]}, gemini.SMART)
+        )
+        self.assertTrue(gemini._config_uses_paid_grounding(None, gemini.SEARCH))
+        self.assertFalse(gemini._config_uses_paid_grounding(None, gemini.SMART))
+
+        called_models = []
+
+        class _FakeModels:
+            @staticmethod
+            def generate_content(**kwargs):
+                called_models.append(kwargs["model"])
+                return SimpleNamespace(text="grounded ok")
+
+        fake_client = SimpleNamespace(models=_FakeModels())
+        with patch.object(gemini, "client", return_value=fake_client):
+            gemini._legacy_call(
+                "latest news",
+                tier=gemini.DEEP,
+                config={"tools": [{"google_search": {}}]},
+                key="test-key",
+            )
+        self.assertNotIn("gemini-helium", called_models)
+        self.assertEqual(called_models, ["gemini-4-hydrogen"])
+
+    def test_model_selection_emits_notice_once_per_model_per_task_and_resets_for_new_task(self):
+        from PyQt6.QtCore import Qt
+
+        notices = []
+        router, _clients = self._router(
+            lambda _model, _kwargs: SimpleNamespace(text="ok"),
+            notice_clock=lambda: 100.0,
+        )
+        router.signals.model_switched.connect(
+            notices.append, Qt.ConnectionType.DirectConnection
+        )
+
+        # Same command/task: fast -> fast -> deep -> fast
+        # Each distinct model notifies at most once within the same command/task.
+        self._generate(router, "chat", "Hi")
+        self._generate(router, "chat", "Hello again")
+        self._generate(router, "cad_design", "Design a gear")
+        self._generate(router, "chat", "Follow-up in same task")
+
+        self.assertEqual(notices, [
+            f"Using {TIERS['fast'][0]} (fast) for chat.",
+            f"Switched to {TIERS['deep'][0]} (deep) for cad design.",
+        ])
+
+        # New command/task: notifies once again even if it picks the same model.
+        router.begin_task()
+        self._generate(router, "chat", "New command")
+        self._generate(router, "chat", "Still same new command")
+
+        self.assertEqual(notices, [
+            f"Using {TIERS['fast'][0]} (fast) for chat.",
+            f"Switched to {TIERS['deep'][0]} (deep) for cad design.",
+            f"Using {TIERS['fast'][0]} (fast) for chat.",
+        ])
+
+    def test_explicit_session_scopes_model_notices_independently(self):
+        from PyQt6.QtCore import Qt
+
+        notices = []
+        router, _clients = self._router(
+            lambda _model, _kwargs: SimpleNamespace(text="ok"),
+            notice_clock=lambda: 100.0,
+        )
+        router.signals.model_switched.connect(
+            notices.append, Qt.ConnectionType.DirectConnection
+        )
+        session = TaskSession("vibe_coding")
+
+        self._generate(router, "vibe_coding", "Step 1", session=session)
+        self._generate(router, "vibe_coding", "Step 2", session=session)
+        router.begin_task()
+        self._generate(router, "vibe_coding", "Step 3 same session", session=session)
+
+        self.assertEqual(notices, [
+            f"Using {TIERS['deep'][0]} (deep) for vibe coding.",
+        ])
+
+    def test_rate_limit_fallback_announces_new_model_and_reason(self):
+        from PyQt6.QtCore import Qt
+
+        notices = []
+
+        def handler(model, _kwargs):
+            if model == TIERS["fast"][0]:
+                raise _ApiError(429, "quota")
+            return SimpleNamespace(text="ok")
+
+        router, _clients = self._router(handler, notice_clock=lambda: 100.0)
+        router.signals.model_switched.connect(
+            notices.append, Qt.ConnectionType.DirectConnection
+        )
+
+        self._generate(router, "chat", "Hi")
+
+        self.assertEqual(notices, [
+            f"Using {TIERS['fast'][0]} (fast) for chat.",
+            f"Switched to {TIERS['fast'][1]} (fast) · rate limit.",
+        ])
+
+    def test_stream_failover_announces_fallback_model(self):
+        from PyQt6.QtCore import Qt
+
+        notices = []
+
+        def handler(model, _kwargs):
+            if model == "gemini-4-hydrogen":
+                def interrupted():
+                    yield "def f():\n"
+                    raise _ApiError(429, "quota")
+                return interrupted()
+            return iter(["    return 1\n"])
+
+        available = set().union(*TIERS.values()) - {"gemini-helium"}
+        router, _clients = self._router(
+            handler, available=available, notice_clock=lambda: 100.0
+        )
+        router.signals.model_switched.connect(
+            notices.append, Qt.ConnectionType.DirectConnection
+        )
+
+        self._generate(router, "coding", "Write function", on_chunk=lambda _c: None)
+
+        self.assertEqual(notices, [
+            "Using gemini-4-hydrogen (deep) for coding.",
+            "Switched to gemini-3.8-flash (deep) · rate limit.",
+        ])
 
 
 if __name__ == "__main__":

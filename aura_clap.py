@@ -19,19 +19,23 @@ ONLY on deliberate human hand claps:
                            to suppress low-frequency desk thumps, footsteps,
                            handling noise, and CPU fan rumble.
   3. Strict envelope     - Fast attack (<=14 ms), impulsive crest factor (>=2.6),
-                           clap duration (3.5-44 ms), and clean exponential
-                           decay. Rejects ultra-short switch clicks (<3.5 ms)
-                           and sustained speech, rubs, scrapes, and movements.
-  4. Clap body spectrum  - Verifies broadband noise character (spectral flatness)
-                           and real palm/cavity body resonance (600-2600 Hz),
-                           rejecting tonal beeps/whistles, low thumps (<600 Hz),
-                           high switch clicks (>4000 Hz), and snaps/pen clicks
-                           (2600-5000 Hz).
+                           clap duration (3.5-44 ms; up to 52 ms for sharp-attack
+                           reverberant room claps), and clean exponential decay.
+                           Rejects ultra-short switch clicks (<3.5 ms) and
+                           sustained speech, rubs, scrapes, and movements.
+  4. Clap body spectrum  - Verifies broadband noise character (spectral flatness
+                           including the 400-4500 Hz core band) and real palm /
+                           cavity body resonance (500-3000 Hz, centered around
+                           typical 1000-2000 Hz claps), rejecting tonal beeps /
+                           whistles, sub-clap thumps (<450 Hz), high switch
+                           clicks (>4000 Hz), and snaps/pen clicks (2600-5000 Hz).
   5. Isolation & integrity - First clap requires preceding quiet (0.35 s) and
-                           low recent transient density. Any non-clap transient
-                           between two claps immediately aborts the pair.
+                           low recent transient density. Decaying reverb tails
+                           from a clap are suppressed so they cannot abort the
+                           pair; any non-clap transient between two claps
+                           immediately aborts the pair.
   6. Pair consistency    - Both claps must occur within 0.15-0.90 s with
-                           matching loudness (0.30-3.3x) and duration (<=24 ms).
+                           matching loudness (0.24-4.2x) and duration (<=34 ms).
   7. Adaptive floor      - Dynamic noise tracking scales thresholds with room
                            ambient noise.
 
@@ -44,6 +48,8 @@ Wake pattern
 from __future__ import annotations
 
 import logging
+import math
+import re
 import sys
 import threading
 import time
@@ -56,12 +62,72 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 _LOG = logging.getLogger("aura.clap")
 
+# ── "AURA, You Up?" voice wake upgrade ──────────────────────────────────────
+YOU_UP_REPLY = "As Always, Waiting For Your Commands, Sir"
+
+_YOU_UP_PATTERN = re.compile(
+    r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?"
+    r"(?:aura|ora|orra|aurora|a\s*\.?\s*u\s*\.?\s*r\s*\.?\s*a\.?)"
+    r"\s*[,.;:!?-]*\s*(?:are\s+)?(?:you|u)\s+up\b"
+    r"(?!\s+(?:for|to|date)\b)",
+    re.IGNORECASE,
+)
+
+_YOU_UP_PREFIX_PATTERN = re.compile(
+    r"\b(?:hey\s+|hi\s+|ok\s+|okay\s+)?"
+    r"(?:aura|ora|orra|aurora|a\s*\.?\s*u\s*\.?\s*r\s*\.?\s*a\.?)"
+    r"\s*[,.;:!?-]*(?:\s+(?:are|you|u|are\s+you|are\s+u))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_you_up_phrase(text: str) -> bool:
+    """Return True when text matches the 'AURA, You Up?' wake command."""
+    return bool(_YOU_UP_PATTERN.search(str(text or "")))
+
+
+def is_you_up_partial_prefix(text: str) -> bool:
+    """Return True if a streaming transcript could still complete into 'AURA, You Up?'."""
+    return bool(_YOU_UP_PREFIX_PATTERN.search(str(text or "").strip()))
+
+
+# ── "Wake Up, Daddy's Home" voice wake phrase ───────────────────────────────
+DADDYS_HOME_REPLY = "Welcome Home, Sir"
+
+_DADDYS_HOME_PATTERN = re.compile(
+    r"\b(?:(?:hey\s+|hi\s+|ok\s+|okay\s+)?"
+    r"(?:aura|ora|orra|aurora|a\s*\.?\s*u\s*\.?\s*r\s*\.?\s*a\.?)"
+    r"\s*[,.;:!?-]*\s*)?"
+    r"wake\s+up\s*[,.;:!?-]*\s*dadd(?:y\s*'?\s*s|y\s+is|ys|y)\s+home\b",
+    re.IGNORECASE,
+)
+
+_DADDYS_HOME_PREFIX_PATTERN = re.compile(
+    r"^(?:(?:hey\s+|hi\s+|ok\s+|okay\s+)?"
+    r"(?:aura|ora|orra|aurora|a\s*\.?\s*u\s*\.?\s*r\s*\.?\s*a\.?)"
+    r"\s*[,.;:!?-]*\s*)?"
+    r"wake(?:\s+up(?:\s*[,.;:!?-]*\s*dadd(?:y(?:\s*'?\s*s|\s+is)?|ys))?)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_daddys_home_phrase(text: str) -> bool:
+    """Return True when text matches the 'Wake Up, Daddy's Home' wake phrase."""
+    return bool(_DADDYS_HOME_PATTERN.search(str(text or "")))
+
+
+def is_daddys_home_partial_prefix(text: str) -> bool:
+    """Return True if a streaming transcript could still complete into 'Wake Up, Daddy's Home'."""
+    return bool(_DADDYS_HOME_PREFIX_PATTERN.search(str(text or "").strip()))
+
 # ── DSP constants ───────────────────────────────────────────────────────────
 _BLOCK_MS = 2.0            # analysis block length
 _EVENT_MS = 52.0           # observation window after an onset
 _PRE_EMPH_16K = 0.90       # pre-emphasis coefficient at 16 kHz (scaled for other rates)
 _WARMUP_BLOCKS = 250       # ~0.5 s of noise-floor calibration, no detections
 _REFRACTORY_S = 0.095      # ignore re-triggers inside one clap's reverb (> _EVENT_MS)
+_TAIL_TAU_S = 0.045        # decay time constant for suppressing reverb-tail ripples
+_TAIL_MAX_S = 0.28         # max window for reverb-tail suppression after a strong transient
 _PRE_QUIET_S = 0.35        # required quiet before the first clap
 _MAX_RECENT_TRANSIENTS = 2 # max non-weak transients in 2.0 s before the 1st clap
 
@@ -269,6 +335,8 @@ class ClapDetector(QObject):
         self._input_times.clear()
         self._cand: Optional[_Candidate] = None
         self._refractory_until = 0
+        self._tail_onset = 0
+        self._tail_peak_rms = 0.0
         self._blocks_seen = 0
         self._floor_ac = 30.0
         self._floor_pre = 30.0
@@ -327,6 +395,7 @@ class ClapDetector(QObject):
             # Stream paused/restarted: discard stale partial candidates and pairs
             self._cand = None
             self._first = None
+            self._tail_peak_rms = 0.0
             self._hist_pre.clear()
             self._prev_sample = 0.0
         self._last_frame_wall = now
@@ -406,12 +475,23 @@ class ClapDetector(QObject):
             if len(cand.rms_pre) >= self._event_blocks:
                 self._cand = None
                 self._refractory_until = cand.onset + int(_REFRACTORY_S * self._sr)
-                fired = self._handle_event(self._classify(cand))
+                ev = self._classify(cand)
+                if ev.kind == "clap":
+                    self._tail_onset = cand.onset + int(np.argmax(cand.rms_pre)) * self._blk
+                    self._tail_peak_rms = float(max(cand.rms_pre))
+                fired = self._handle_event(ev)
             self._hist_pre.append(rms_pre)
             return fired
 
         floor_pre = self._floor_pre
         base_pre = self._pre_onset_base(self._hist_pre, floor_pre)
+        tail_floor = 0.0
+        if self._tail_peak_rms > 0.0 and self._sr > 0:
+            dt = (start - self._tail_onset) / float(self._sr)
+            if 0.0 < dt < _TAIL_MAX_S:
+                tail_floor = self._tail_peak_rms * math.exp(-dt / _TAIL_TAU_S)
+            elif dt >= _TAIL_MAX_S:
+                self._tail_peak_rms = 0.0
         warm = self._blocks_seen <= _WARMUP_BLOCKS
         is_onset = (
             not warm
@@ -419,6 +499,7 @@ class ClapDetector(QObject):
             and peak >= 220.0
             and rms_pre >= floor_pre * 2.2
             and rms_pre >= 2.2 * base_pre
+            and rms_pre >= tail_floor
         )
         if is_onset:
             self._cand = _Candidate(
@@ -438,13 +519,14 @@ class ClapDetector(QObject):
         return False
 
     # ── transient classification ────────────────────────────────────────────
-    def _spectrum(self, c: _Candidate):
+    def _spectrum(self, c: _Candidate, peak_idx: int = 0):
         sr, blk = self._sr, self._blk
         nfft = 1 << int(np.ceil(np.log2(sr * 0.032)))
         win_len = max(nfft // 2, int(round(sr * 0.032)))
-        a = max(0, c.onset - 2 * blk - self._buf_start)
-        if a + win_len > self._buf.size:
-            a = max(0, self._buf.size - win_len)
+        # Center the analysis window around the energy peak (with ~1/3 pre-roll)
+        # so claps with a brief ramp-up keep full Hanning weight on the slap + cavity body.
+        a = c.onset + peak_idx * blk - (win_len // 3) - self._buf_start
+        a = max(0, min(a, max(0, self._buf.size - win_len)))
         seg = self._buf[a:a + win_len]
         if seg.size < nfft // 2:
             return None
@@ -467,15 +549,25 @@ class ClapDetector(QObject):
         m_fl = (freqs >= 300.0) & (freqs < cap)
         sp = spec[m_fl] + 1e-9
         flat = float(np.exp(np.mean(np.log(sp))) / np.mean(sp))
+        # Core clap flatness (400-4500 Hz) avoids false tonal rejections on muffled /
+        # low-pass / off-axis mics whose response rolls off above 3-4 kHz.
+        m_fc = (freqs >= 400.0) & (freqs < min(4500.0, cap))
+        if np.any(m_fc):
+            sp_c = spec[m_fc] + 1e-9
+            flat_core = float(np.exp(np.mean(np.log(sp_c))) / np.mean(sp_c))
+        else:
+            flat_core = flat
         return {
+            "sub": band(150, 450) / tot,
             "low": band(150, 600) / tot,
-            "body": band(600, 2600) / tot,
+            "body": band(500, 3000) / tot,
             "sharp": band(2600, 5000) / tot,
             "high": band(4000, cap) / tot if cap > 4000 else 0.0,
             "centroid": centroid,
             "pk_freq": pk_freq,
             "pk_band_ratio": pk_band,
             "flat": flat,
+            "flat_core": flat_core,
         }
 
     def _classify(self, c: _Candidate) -> _Event:
@@ -502,13 +594,18 @@ class ClapDetector(QObject):
             return ev
         late = float(rms[(len(rms) * 2) // 3:].mean())
         late_excess = max(0.0, late - floor)
-        if late_excess > 0.35 * peak_excess:
+        # Allow sharp-attack claps (<=10 ms to peak) a longer decay tail in
+        # reverberant rooms while still rejecting flat sustained noise/speech/rubs.
+        sharp_attack = pi * blk_ms <= 10.0
+        late_limit = 0.55 if sharp_attack else 0.35
+        dur_max = 52.0 if sharp_attack else 44.0
+        if late_excess > late_limit * peak_excess:
             ev.reason = "sustained sound (speech/music/noise)"
             return ev
         if dur_ms < 3.5:
             ev.reason = "too short (mechanical click)"
             return ev
-        if dur_ms > 44.0:
+        if dur_ms > dur_max:
             ev.reason = "too long (rub/scrape/voice)"
             return ev
 
@@ -521,28 +618,30 @@ class ClapDetector(QObject):
             ev.reason = f"low crest factor ({crest:.1f})"
             return ev
 
-        sp = self._spectrum(c)
+        sp = self._spectrum(c, peak_idx=pi)
         if sp is None:
             ev.kind, ev.reason = "weak", "not enough audio"
             return ev
+        flat_eff = max(sp["flat"], sp["flat_core"])
         ev.info = (
             f"peak={raw_peak:.0f} snr={snr:.1f} dur={dur_ms:.0f}ms crest={crest:.1f} "
-            f"low={sp['low']:.2f} body={sp['body']:.2f} sharp={sp['sharp']:.2f} "
-            f"high={sp['high']:.2f} cen={sp['centroid']:.0f}Hz pk={sp['pk_freq']:.0f}Hz "
-            f"pk_ratio={sp['pk_band_ratio']:.2f} flat={sp['flat']:.3f}"
+            f"sub={sp['sub']:.2f} low={sp['low']:.2f} body={sp['body']:.2f} "
+            f"sharp={sp['sharp']:.2f} high={sp['high']:.2f} cen={sp['centroid']:.0f}Hz "
+            f"pk={sp['pk_freq']:.0f}Hz pk_ratio={sp['pk_band_ratio']:.2f} "
+            f"flat={sp['flat']:.3f}/{sp['flat_core']:.3f}"
         )
 
-        if sp["flat"] < 0.015 or sp["pk_band_ratio"] >= 0.985:
+        if flat_eff < 0.015 or sp["pk_band_ratio"] >= 0.985:
             ev.reason = "tonal sound / beep / whistle"
-        elif sp["low"] > 0.50:
+        elif sp["sub"] > 0.45:
             ev.reason = "low-frequency thump"
-        elif sp["high"] > 0.68:
+        elif sp["high"] > 0.72:
             ev.reason = "high-frequency click / switch / rustle"
-        elif not p["snap"] and sp["sharp"] > 0.60:
+        elif not p["snap"] and sp["sharp"] > 0.65:
             ev.reason = "sharp snap / pen click"
-        elif sp["body"] < 0.10:
-            ev.reason = "insufficient clap body resonance (600-2600 Hz)"
-        elif not (600.0 <= sp["centroid"] <= 4800.0):
+        elif sp["body"] < 0.12:
+            ev.reason = "insufficient clap body resonance (500-3000 Hz)"
+        elif not (550.0 <= sp["centroid"] <= 4800.0):
             ev.reason = f"centroid {sp['centroid']:.0f}Hz outside clap range"
         else:
             ev.kind = "clap"
@@ -608,7 +707,7 @@ class ClapDetector(QObject):
                 return False
             ratio = ev.peak / max(first.peak, 1.0)
             dur_diff = abs(ev.dur_ms - first.dur_ms)
-            if 0.30 <= ratio <= 3.3 and dur_diff <= 24.0:
+            if 0.24 <= ratio <= 4.2 and dur_diff <= 34.0:
                 _LOG.info(
                     "double_clap detected (gap=%.3fs, ratio=%.2f, dur_diff=%.1fms)",
                     gap, ratio, dur_diff,

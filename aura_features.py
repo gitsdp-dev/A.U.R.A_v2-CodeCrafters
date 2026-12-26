@@ -167,9 +167,15 @@ class FeatureRegistry:
             _LOG.warning("Failed to deliver catch-up summary: %s", exc)
 
     def _on_double_clap(self, app, ui, aura, bg_controller=None) -> None:
-        """Handle 2-clap wake event: bring to foreground, cinematic open, warm up, greet."""
+        """Handle 2-clap wake event: bring to foreground, cinematic open, warm up, greet/brief."""
         _LOG.info("2-Clap Wake triggered!")
         try:
+            # 0. Arm one-time morning briefing (when supported) BEFORE showing the
+            #    main window so _show_main_window cannot race and open without it.
+            briefing_claimed = False
+            if aura and hasattr(aura, "wake_from_clap"):
+                briefing_claimed = bool(aura.wake_from_clap())
+
             # 1. Bring window to foreground immediately (never block UI on thread.join)
             if bg_controller:
                 wake_listener = getattr(bg_controller, "_wake_listener", None)
@@ -191,6 +197,11 @@ class FeatureRegistry:
                     win.showMaximized()
                 win.raise_()
                 win.activateWindow()
+                try:
+                    import platform_bg
+                    platform_bg.bring_window_to_front(win)
+                except Exception:
+                    pass
 
             # 2. Trigger Cinematic Opening right as the window appears
             if ui and hasattr(ui, "show_cinematic_opening"):
@@ -212,7 +223,21 @@ class FeatureRegistry:
             if aura and hasattr(aura, "warmup_engine"):
                 aura.warmup_engine()
 
-            # 4. Formulate Butler Greeting
+            # 4. On first wake-up when morning briefing is claimed, let the
+            #    morning briefing speak instead of firing a competing greeting.
+            if briefing_claimed:
+                if ui and hasattr(ui, "write_log"):
+                    ui.write_log("SYS: Double-clap detected — opening main HUD and starting morning briefing.")
+                if ui and hasattr(ui, "_win") and hasattr(ui._win, "_presence_card_sig"):
+                    ui._win._presence_card_sig.emit(
+                        "[SYSTEMS ONLINE]",
+                        "Starting your morning briefing and today's news.",
+                        "BRIEFING",
+                        5000,
+                    )
+                return
+
+            # 5. Formulate Butler Greeting (subsequent wakes or briefing disabled)
             import datetime
             hour = datetime.datetime.now().hour
             if 5 <= hour < 12:

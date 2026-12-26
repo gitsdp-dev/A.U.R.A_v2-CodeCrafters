@@ -78,12 +78,13 @@ class NotificationStore:
         )
         return same_text and abs(left.timestamp - right.timestamp) <= timedelta(minutes=2)
 
-    def add(self, notification: Notification) -> Notification:
+    def add(self, notification: Notification, *, deduplicate: bool = True) -> Notification:
         """Insert a notification, returning the prior item for recent duplicates."""
         with self._lock:
-            for existing in reversed(self._items):
-                if self._same_recent(existing, notification):
-                    return existing
+            if deduplicate:
+                for existing in reversed(self._items):
+                    if self._same_recent(existing, notification):
+                        return existing
             self._items.append(notification)
             self._items = self._items[-self.max_entries:]
             self._save()

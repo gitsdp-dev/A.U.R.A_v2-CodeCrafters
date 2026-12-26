@@ -1,0 +1,39 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aura-roomwatch-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB", // Must stay "DB" to match env.DB in src/index.js
+      "database_name": "aura-roomwatch",
+      "database_id": "f8763f20-64c6-46a8-b51a-c3e1bbd77fa0"
+    }
+  ],
+  "vars": {
+    "ALERT_TTL_SECONDS": "120",
+    "PAIR_CODE_TTL_SECONDS": "600",
+    "REGISTER_RATE_LIMIT": "5",
+    "REGISTER_RATE_WINDOW_SECONDS": "600",
+    "ALERT_RATE_LIMIT": "10",
+    "ALERT_RATE_WINDOW_SECONDS": "600",
+    "PAIR_RATE_LIMIT": "10",
+    "PAIR_RATE_WINDOW_SECONDS": "600",
+    "MAX_PHOTO_BYTES": "1572864"
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+  // Secrets (never put these in this file):
+  //   wrangler secret put BOT_TOKEN
+  //   wrangler secret put WEBHOOK_SECRET
+}

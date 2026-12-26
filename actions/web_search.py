@@ -3,9 +3,10 @@ import json
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
-from core.web_browser import search_prefer_in_app
+from core.web_browser import infer_search_engine, search_prefer_in_app
 
 # ── Gemini grounding quota circuit breaker ────────────────────────────────────
 # The google_search grounding tool has its own small quota, separate from plain
@@ -88,8 +89,10 @@ def _gemini_search(query: str) -> str:
 
     # Grounded search reads a live page, so it gets a longer deadline than the
     # default — but it still HAS one, and it still walks the fallback ladder.
+    today = datetime.now().strftime("%B %d, %Y")
+    dated_query = f"Today's date is {today}. {query}"
     try:
-        response = gemini.call(query, tier=gemini.SEARCH,
+        response = gemini.call(dated_query, tier=gemini.SEARCH,
                                config={"tools": [{"google_search": {}}]},
                                timeout_ms=30_000,
                                task_type="long_reasoning")
@@ -371,7 +374,8 @@ def web_search(
             + (f" {aspect}" if aspect and aspect != "general" else "")
         ).strip()
         if browser_query:
-            search_prefer_in_app(browser_query, engine="google", player=player)
+            search_engine = infer_search_engine(browser_query, None)
+            search_prefer_in_app(browser_query, engine=search_engine, player=player)
 
     print(f"[WebSearch] 🔍 mode={mode!r}  query={query!r}")
 

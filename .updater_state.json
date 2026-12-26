@@ -1,3 +1,22 @@
 {
-  "badge": false
+  "badge": false,
+  "latest_etag": "W/\"1c2a24f8769e6e3c27bd6ffcb6b67de13c7127822d01a90a3224c715cb3f88ea\"",
+  "cached_latest_release": {
+    "tag_name": "v2.8.0",
+    "published_at": "2026-12-02T08:14:08Z",
+    "body": "Added Clap-To-Unlock Feature, Changed Orb Style to Iron Man Suit, Made more Optimized and Fast to Respond, Added Parallel Tasking and Orchestration Agentic Framework, More Intelligent Screen Interactions.\r\n\r\n**Full Changelog**: https://github.com/gitsdp-dev/A.U.R.A_v2-CodeCrafters/compare/v2.7.2...v2.8.0",
+    "draft": false,
+    "prerelease": false,
+    "zipball_url": "https://api.github.com/repos/gitsdp-dev/A.U.R.A_v2-CodeCrafters/zipball/v2.8.0",
+    "assets": [
+      {
+        "name": "source_code9.zip",
+        "browser_download_url": "https://github.com/gitsdp-dev/A.U.R.A_v2-CodeCrafters/releases/download/v2.8.0/source_code9.zip",
+        "updated_at": "2026-12-02T08:14:03Z",
+        "created_at": "2026-12-02T08:13:31Z",
+        "size": 37745649
+      }
+    ]
+  },
+  "last_checked_at": "2026-12-26T16:08:41Z"
 }

@@ -243,6 +243,17 @@ A.U.R.A v2 significantly expands the original assistant architecture.
 - Validate generated CAD code before running it in an isolated worker, check resulting meshes, and optionally reuse validated parametric parts from a local cache.
 - Install the optional CAD dependencies from `requirements-cad.txt`; A.U.R.A. prompts for approval if a required package is missing.
 
+### Room Watch Telegram Intruder Alerts & Remote Lock (v2.8.1)
+
+- **Opt-in (OFF by default):** Extends Room Watch with silent intruder alerts sent to a paired Telegram chat through a free-plan Cloudflare Worker + D1 relay (`relay/`). With the feature off, A.U.R.A. behaves exactly as before.
+- **Zero-cost, no bot token on the PC:** The developer deploys the relay once using Wrangler secrets (`BOT_TOKEN`, `WEBHOOK_SECRET`). Users pair via a single-use `t.me/<bot>?start=<code>` link or QR code (expires in 10 minutes), send a test alert, or unlink from the Initialisation screen, Room Watch `⚙` settings, or Customise Assistant. Device secrets are stored only in the OS credential store (`keyring`).
+- **Two-stage CPU detection:** Reuses the single Room Watch camera stream with OpenCV's built-in HOG person detector (Apache 2.0 / 3-clause BSD) plus the existing YuNet (MIT) + SFace (Apache 2.0) models. Suppresses alerts whenever the enrolled owner is visible, confirms detections across multiple frames, labels distant/hidden faces as **Unidentified person**, and enforces a configurable cooldown (default 2 minutes).
+- **Silent remote lock:** Alert replies include one-time **YES, lock** and **NO** buttons that expire after 2 minutes and are accepted only from the paired chat. A.U.R.A. polls `/commands` only for 2 minutes after an alert (every 2 seconds), locks silently (Windows `LockWorkStation`, plus macOS/Linux equivalents with error reporting), and replies **"PC locked"** only after confirmation. Diagnostics go only to `logs/room_watch_alerts.log`.
+- **Setup guide:** See [`docs/ROOMWATCH_ALERTS.md`](./docs/ROOMWATCH_ALERTS.md).
+- **Privacy:** When enabled, alert JPEG photos pass through Cloudflare and Telegram (never saved on disk or in D1, and face embeddings are never uploaded). Inform anyone who shares the monitored space and follow local law.
+- **Limits:** Your PC must be awake, online, and running Room Watch; the shared relay uses free-tier quotas (100,000 Worker requests/day, 10 ms CPU/request, D1 free limits); your webcam LED may turn on; typical webcams cannot identify faces at 10 m; macOS locking uses `pmset displaysleepnow` and requires immediate password lock in System Settings.
+- **Pending manual testing:** Real-hardware verification of owner alone, stranger, owner + stranger, hidden face, low light, offline behaviour, YES/NO/late button taps, locked-screen camera access, real-world detection/recognition distances, live Cloudflare/Telegram deployment, and macOS/Linux locking.
+
 ### Architecture
 
 - Added modular plugin architecture.

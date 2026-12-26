@@ -215,6 +215,88 @@ def test_model_router_notice_is_stored_without_a_toast():
     assert refreshed == [True]
 
 
+def test_model_router_notice_shows_toast_when_panel_hidden():
+    from ui import MainWindow
+
+    toasts = []
+    window = SimpleNamespace(
+        isVisible=lambda: True,
+        isMinimized=lambda: False,
+        _face_mode="",
+        _notification_toasts=SimpleNamespace(enqueue=toasts.append),
+        _notification_panel=SimpleNamespace(
+            isVisible=lambda: False,
+            refresh=lambda: None,
+        ),
+    )
+    notice = _notification("Model selected", "Using gemini-helium (deep) for cad design.")
+    notice.category = "model_router"
+    notice.priority = 15
+
+    MainWindow._on_notification(window, notice)
+
+    assert toasts == [notice]
+
+
+def test_publish_model_router_notice_publishes_hud_notification():
+    from ui import MainWindow
+
+    published = []
+    unsubscribe = notification_bus.subscribe(published.append)
+    try:
+        MainWindow._publish_model_router_notice(
+            SimpleNamespace(), "Using gemini-helium (deep) for cad design."
+        )
+    finally:
+        unsubscribe()
+
+    assert len(published) == 1
+    notice = published[0]
+    assert notice.source == "app"
+    assert notice.app_name == "A.U.R.A."
+    assert notice.title == "Model selected"
+    assert notice.body == "Using gemini-helium (deep) for cad design."
+    assert notice.category == "model_router"
+    assert notice.priority == 15
+
+
+def test_center_allows_distinct_command_model_selected_notices_within_dedupe_window(tmp_path):
+    class ListenerStub:
+        def on_notification(self, _callback):
+            pass
+
+        def stop(self):
+            pass
+
+    store = NotificationStore(tmp_path / "history.json")
+    center = NotificationCenter(
+        config={
+            "notifications_enabled": True,
+            "max_stored_notifications": 200,
+            "blocked_apps": [],
+            "app_priority_overrides": {},
+        },
+        store=store,
+        listener=ListenerStub(),
+    )
+    forwarded = []
+    center.subscribe(forwarded.append)
+    try:
+        for _ in range(2):
+            notification_bus.publish(Notification(
+                source="app",
+                app_name="A.U.R.A.",
+                title="Model selected",
+                body="Using gemini-3.5-flash-lite (fast) for chat.",
+                priority=15,
+                category="model_router",
+            ))
+        assert len(forwarded) == 2
+        assert len(store.list()) == 2
+    finally:
+        center.stop()
+
+
 def test_notification_config_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(
         config_manager,
@@ -361,3 +443,94 @@ def test_notification_toasts_and_panel_sit_at_bottom_beside_system_stats(tmp_pat
     manager.clear()
     center.stop()
     central.close()
+
+
+def test_floating_notification_panel_and_detail_card_stay_on_top(tmp_path):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget
+    from ui import MainWindow, NotificationListPanel, NotificationToastManager
+
+    _app = QApplication.instance() or QApplication([])
+    main = QMainWindow()
+    main.setGeometry(120, 90, 1280, 720)
+    central = QWidget(main)
+    main.setCentralWidget(central)
+    main.show()
+
+    store = NotificationStore(tmp_path / "notifications.json", max_entries=50)
+    center = NotificationCenter(
+        config={
+            "notifications_enabled": True,
+            "max_stored_notifications": 50,
+            "blocked_apps": [],
+            "app_priority_overrides": {},
+        },
+        store=store,
+        listener=SimpleNamespace(on_notification=lambda _cb: None, stop=lambda: None),
+    )
+    item = _notification("Alert", "Check drive")
+    store.add(item)
+
+    panel = NotificationListPanel(
+        center,
+        lambda _enabled: None,
+        lambda _n: None,
+        parent=main,
+        floating=True,
+    )
+    panel.hide()
+    assert panel.isWindow()
+    assert bool(panel.windowFlags() & Qt.WindowType.Tool)
+    assert bool(panel.windowFlags() & Qt.WindowType.FramelessWindowHint)
+
+    # Simulate an owned floating panel (like FxGraphPanel / NewsVideoPanel).
+    other = QWidget(main, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+    other.setGeometry(200, 180, 400, 300)
+    other.show()
+    other.raise_()
+
+    fake_win = SimpleNamespace(
+        centralWidget=lambda: central,
+        _notification_panel=panel,
+        _notification_center=center,
+        _stats_box=None,
+        _left_panel=None,
+        _title_bar=SimpleNamespace(height=lambda: 38),
+        _header_w=SimpleNamespace(height=lambda: 54),
+        on_notification_read=None,
+        write_log=lambda _msg: None,
+    )
+    fake_win._position_notification_panel = lambda: MainWindow._position_notification_panel(fake_win)
+    manager = NotificationToastManager(
+        central,
+        None,
+        timeout_seconds=3.0,
+        max_visible=1,
+        on_show_list=lambda: None,
+    )
+    fake_win._notification_toasts = manager
+
+    MainWindow.show_notifications_panel(fake_win, read_aloud=False)
+    assert panel.isVisible()
+    expected_bottom_left = central.mapToGlobal(QPoint(10, central.height() - 10))
+    assert panel.x() == expected_bottom_left.x()
+    assert panel.y() + panel.height() == expected_bottom_left.y()
+
+    # Re-raising after another floating panel opens keeps the list on top.
+    other.raise_()
+    MainWindow._raise_notification_panel_if_visible(fake_win)
+    assert panel.isVisible()
+
+    # Maximizing from the floating list opens a floating detail card in global coords.
+    manager.maximize(item, floating=True)
+    card = manager._details[item.id]
+    assert card.isWindow()
+    assert card.isVisible()
+    assert card.x() == expected_bottom_left.x()
+    assert card.y() + card.height() == expected_bottom_left.y()
+
+    manager.clear()
+    panel.close()
+    other.close()
+    center.stop()
+    main.close()
