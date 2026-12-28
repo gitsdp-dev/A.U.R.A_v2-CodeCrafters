@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 from compat import get_python_executable
+from core.camera import is_camera_paused, set_camera_paused
 
 import psutil
 
@@ -17010,6 +17011,7 @@ class MainWindow(QMainWindow):
     _camera_sig     = pyqtSignal(bytes)      # show camera frame preview (small overlay)
     _cam_stream_sig = pyqtSignal(bool)       # True=start live stream, False=stop
     _cam_frame_sig  = pyqtSignal(bytes)      # live camera frame → HUD area
+    _camera_paused_sig = pyqtSignal(bool)    # True=Pause Listening active (camera off)
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
@@ -17344,6 +17346,7 @@ class MainWindow(QMainWindow):
         self._camera_sig.connect(self._show_camera_frame)
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
+        self._camera_paused_sig.connect(self._on_camera_paused)
         self._clipboard_sig.connect(self._show_clipboard_panel)
         self._confirm_sig.connect(self._show_confirm_banner)
         self._confirm_hide_sig.connect(self._hide_confirm_banner)
@@ -17594,6 +17597,8 @@ class MainWindow(QMainWindow):
                 self._hud_cam_stack.setCurrentIndex(self._hud_home_index())
 
     def _on_cam_frame(self, data: bytes) -> None:
+        if is_camera_paused():
+            return
         px = QPixmap()
         px.loadFromData(data)
         if not px.isNull():
@@ -17605,7 +17610,39 @@ class MainWindow(QMainWindow):
                               Qt.TransformationMode.SmoothTransformation)
                 )
 
+    def _on_camera_paused(self, paused: bool) -> None:
+        """Main-thread handler for Pause Listening camera state changes."""
+        if paused:
+            self._room_live = False
+            self._room_halt(0.0)
+            self.stop_camera_stream()
+            self._on_cam_stream(False)
+            alerts = getattr(self, "_room_alerts", None)
+            if alerts is not None:
+                try:
+                    alerts.stop_polling()
+                except Exception:
+                    pass
+            if getattr(self, "_face_mode", "off") not in _FACE_COVER:
+                rb = getattr(self, "_room_box", None)
+                if rb is not None:
+                    rb.hide()
+                eb = getattr(self, "_earth_box", None)
+                if eb is not None and eb.isVisible():
+                    self._position_earth_box()
+            self._sync_reactor_buttons()
+        else:
+            if (
+                getattr(self, "_room_enabled", False)
+                and not getattr(self, "_background_mode", False)
+            ):
+                self._room_start()
+            self._sync_reactor_buttons()
+
     def start_camera_stream(self) -> None:
+        if is_camera_paused():
+            self.stop_camera_stream()
+            return
         self._cam_stop.clear()
         self._cam_stream_sig.emit(True)
         if self._room_enabled and self._room_live:
@@ -17651,7 +17688,7 @@ class MainWindow(QMainWindow):
             cap = None
             cur_gen = -1
             try:
-                while not self._cam_stop.is_set():
+                while not self._cam_stop.is_set() and not is_camera_paused():
                     if cap is None or self._cam_gen != cur_gen:
                         if cap is not None:
                             try:
@@ -17660,18 +17697,24 @@ class MainWindow(QMainWindow):
                                 pass
                             cap = None
                         cur_gen = self._cam_gen
+                        if is_camera_paused():
+                            break
                         cap = self._open_selected_camera(
                             cv2, allow_fallback=not self._room_strict_open
                         )
                         if cap is None:
                             break
                         for _ in range(5):
-                            if self._cam_stop.is_set() or self._cam_gen != cur_gen:
+                            if self._cam_stop.is_set() or self._cam_gen != cur_gen or is_camera_paused():
                                 break
                             cap.read()
                         if self._cam_gen != cur_gen:
                             continue
+                        if is_camera_paused():
+                            break
                     ret, frame = cap.read()
+                    if is_camera_paused():
+                        break
                     if ret and frame is not None:
                         _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
                         self._cam_frame_sig.emit(buf.tobytes())
@@ -17695,9 +17738,11 @@ class MainWindow(QMainWindow):
 
     # --- Always-on room watch ----------------------------------------------
     def _room_start(self) -> None:
-        """Start the room-watch thread (no-op if running or closed by the user)."""
+        """Start the room-watch thread (no-op if running, closed, or paused)."""
+        if is_camera_paused():
+            return
         with self._room_lock:
-            if not self._room_enabled:
+            if not self._room_enabled or is_camera_paused():
                 return
             t = self._room_thread
             if t is not None and t.is_alive() and not self._room_quit.is_set():
@@ -17709,7 +17754,7 @@ class MainWindow(QMainWindow):
             cur = self._room_thread
             if cur is not None and cur is not old and cur.is_alive():
                 return
-            if not self._room_enabled:
+            if not self._room_enabled or is_camera_paused():
                 return
             ev = threading.Event()
             self._room_quit = ev
@@ -17732,9 +17777,10 @@ class MainWindow(QMainWindow):
 
     def resume_room_watch(self) -> None:
         """Thread-safe: take the camera back after pause_room_watch()."""
-        if self._room_enabled:
+        if self._room_enabled and not is_camera_paused():
             time.sleep(0.3)
-            self._room_start()
+            if not is_camera_paused():
+                self._room_start()
 
     def _room_open(self, cv2, *, allow_fallback: bool = True):
         """Open the setup camera (configured camera first). None if absent."""
@@ -17753,7 +17799,7 @@ class MainWindow(QMainWindow):
         fails = 0
         cur_gen = self._room_gen
         try:
-            while not quit_ev.is_set():
+            while not quit_ev.is_set() and not is_camera_paused():
                 if self._room_gen != cur_gen:
                     self._room_wake.clear()
                     cur_gen = self._room_gen
@@ -17766,8 +17812,12 @@ class MainWindow(QMainWindow):
                     fails = 0
                     self._room_live = False
                 if cap is None:
+                    if is_camera_paused():
+                        break
                     cap = self._room_open(cv2, allow_fallback=not self._room_strict_open)
                     if cap is None:
+                        if is_camera_paused() or quit_ev.is_set():
+                            break
                         if self._room_strict_open:
                             print("[RoomWatch] Selected camera unavailable; retrying in 5 seconds.")
                             self._room_status_sig.emit("CAM UNAVAILABLE", False)
@@ -17785,6 +17835,8 @@ class MainWindow(QMainWindow):
                     self._room_live = True
                     fails = 0
                 ok, frame = cap.read()
+                if is_camera_paused() or quit_ev.is_set():
+                    break
                 if not ok or frame is None:
                     fails += 1
                     if fails >= 30:              # camera vanished
@@ -17839,7 +17891,7 @@ class MainWindow(QMainWindow):
                 pass
 
     def _on_room_status(self, text: str, is_live: bool) -> None:
-        if self._face_mode in _FACE_COVER or not self._room_enabled:
+        if is_camera_paused() or self._face_mode in _FACE_COVER or not self._room_enabled:
             return
         self._room_box.set_status(text, is_live=is_live)
         if not self._room_box.isVisible():
@@ -17849,6 +17901,8 @@ class MainWindow(QMainWindow):
         self._sync_reactor_buttons()
 
     def _on_room_frame(self, data: bytes) -> None:
+        if is_camera_paused():
+            return
         if self._face_mode in _FACE_COVER:
             # The lock screen is up: feed its preview, keep the floating box away.
             self._face_overlay.set_frame(data)
@@ -17869,6 +17923,8 @@ class MainWindow(QMainWindow):
         self._sync_reactor_buttons()
 
     def _on_room_lost(self) -> None:
+        if is_camera_paused():
+            return
         if self._room_strict_open and self._room_enabled and self._face_mode not in _FACE_COVER:
             # Keep Room Watch visible so the user can reopen its settings gear.
             self._room_box.set_status("CAM UNAVAILABLE", is_live=False)
@@ -17952,6 +18008,11 @@ class MainWindow(QMainWindow):
         self._cam_gen += 1
         self._room_wake.set()
         if self._room_enabled:
+            if is_camera_paused():
+                self._log.append_log(
+                    "SYS: Camera selection saved — Room Watch will resume when listening resumes."
+                )
+                return
             self._room_status_sig.emit("SWITCHING…", False)
             if self._room_thread is None or not self._room_thread.is_alive():
                 self._room_start()
@@ -17987,7 +18048,12 @@ class MainWindow(QMainWindow):
             self._room_close()
         else:
             self._room_enabled = True
-            self._room_start()
+            if is_camera_paused():
+                self._log.append_log(
+                    "SYS: Listening is paused — Room Watch will start when listening resumes."
+                )
+            else:
+                self._room_start()
         self._sync_reactor_buttons()
 
     # --- Face unlock ---------------------------------------------------------
@@ -18667,7 +18733,11 @@ class MainWindow(QMainWindow):
         ):
             self._position_earth_box()
             self._earth_box.show()
-        if getattr(self, "_room_enabled", False) and getattr(self, "_room_thread", None) is None:
+        if (
+            getattr(self, "_room_enabled", False)
+            and getattr(self, "_room_thread", None) is None
+            and not is_camera_paused()
+        ):
             self._room_start()
         if (
             hasattr(self, "_weather_widget")
@@ -23662,6 +23732,15 @@ class AuraUI:
     def resume_room_watch(self) -> None:
         """Thread-safe: resume the always-on room watch."""
         self._win.resume_room_watch()
+
+    def set_camera_paused(self, paused: bool) -> None:
+        """Thread-safe: pause or resume all camera access (Pause Listening)."""
+        flag = bool(paused)
+        set_camera_paused(flag)
+        if flag:
+            self._win._cam_stop.set()
+            self._win._room_halt(0.0)
+        self._win._camera_paused_sig.emit(flag)
 
     @property
     def assistant_name(self) -> str:

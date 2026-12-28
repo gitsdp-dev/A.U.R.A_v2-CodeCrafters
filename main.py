@@ -85,6 +85,7 @@ from memory.config_manager     import (
     get_user_name,
     get_memory_config,
 )
+from core.camera import is_camera_paused, set_camera_paused
 from core.notifications.intent import match_notification_intent
 from core.system_controls.intent import match_system_control_intent
 from core.notifications.priority import LOW, priority_level, sort_notifications
@@ -1397,11 +1398,24 @@ class AuraLive:
             self.set_speaking(False)
 
     def set_listening_paused(self, paused: bool) -> None:
+        paused = bool(paused)
+        set_camera_paused(paused)
         if paused:
             self._manual_pause_event.set()
+            try:
+                from core.vision.service import get_vision_service
+                get_vision_service().stop_active()
+            except Exception:
+                pass
+            cam_pause_fn = getattr(self.ui, "set_camera_paused", None)
+            if callable(cam_pause_fn):
+                cam_pause_fn(True)
             self._end_active_session("pause")
         else:
             self._manual_pause_event.clear()
+            cam_pause_fn = getattr(self.ui, "set_camera_paused", None)
+            if callable(cam_pause_fn):
+                cam_pause_fn(False)
 
     def set_background_idle_mode(self, enabled: bool) -> None:
         self._background_idle_mode = bool(enabled)
@@ -2293,6 +2307,8 @@ class AuraLive:
 
     async def _listen_local_audio(self):
         """Endpoint mic speech locally; raw audio never leaves the device."""
+        if self._manual_pause_event.is_set():
+            return
         config = get_local_llm_config()
         try:
             from core.stt import VoskSTT
@@ -2326,6 +2342,8 @@ class AuraLive:
         loop = asyncio.get_running_loop()
 
         def callback(indata, _count, _time_info, status):
+            if self._manual_pause_event.is_set():
+                return
             if status:
                 loop.call_soon_threadsafe(
                     self.ui.write_log, f"SYS: Local microphone status: {status}"
@@ -2362,6 +2380,8 @@ class AuraLive:
         def open_mic(device):
             return _open_input_stream(callback, device)
 
+        if self._manual_pause_event.is_set():
+            return
         mic_name = get_input_device()
         mic_device = audio_devices.resolve(mic_name, "input")
         try:
@@ -2385,7 +2405,7 @@ class AuraLive:
                 end_silence = settings["end_of_speech_ms"] / 1000.0
                 max_utterance = float(settings["max_utterance_seconds"])
                 sensitivity = settings["vad_sensitivity"]
-                while True:
+                while not self._manual_pause_event.is_set():
                     try:
                         block = await asyncio.to_thread(frames.get, True, 0.15)
                     except _queue.Empty:
@@ -4030,22 +4050,26 @@ class AuraLive:
 
                     angle = args.get("angle", "screen").lower()
                     user_text = args.get("text", "What do you see?")
-                    _cap = VisionCapability.CAMERA if angle == "camera" else VisionCapability.SCREEN
-                    _mode_lbl = "CAMERA" if angle == "camera" else "SCREEN"
-                    try:
-                        await loop.run_in_executor(
-                            None,
-                            lambda: get_vision_service().permissions.ensure_allowed(
-                                _cap,
-                                source_label=angle,
-                                task_label="live_vision",
-                            ),
-                        )
-                    except VisionPermissionDeniedError as _perm_err:
-                        result = str(_perm_err)
+                    if angle == "camera" and (self._manual_pause_event.is_set() or is_camera_paused()):
+                        result = "Camera access is paused while Pause Listening is enabled."
                         continue_vision = False
                     else:
-                        continue_vision = True
+                        _cap = VisionCapability.CAMERA if angle == "camera" else VisionCapability.SCREEN
+                        _mode_lbl = "CAMERA" if angle == "camera" else "SCREEN"
+                        try:
+                            await loop.run_in_executor(
+                                None,
+                                lambda: get_vision_service().permissions.ensure_allowed(
+                                    _cap,
+                                    source_label=angle,
+                                    task_label="live_vision",
+                                ),
+                            )
+                        except VisionPermissionDeniedError as _perm_err:
+                            result = str(_perm_err)
+                            continue_vision = False
+                        else:
+                            continue_vision = True
 
                     if continue_vision:
                         self._vision_busy = True
@@ -4371,8 +4395,8 @@ class AuraLive:
             # So the test is not "is the mic loud" but "is the mic louder than
             # the echo of what we are playing right now", sustained long enough
             # that a cough or a keystroke cannot trigger it.
-            if aura_speaking:
-                # Nothing is streamed while AURA talks.
+            if aura_speaking or self._manual_pause_event.is_set():
+                # Nothing is streamed while AURA talks or listening is paused.
                 #
                 # Interrupting by voice used to live here: `EchoGuard` can pick a
                 # user out from under our own echo, and `core/echo.py` still does
@@ -4534,6 +4558,8 @@ class AuraLive:
             # for a saved device that is no longer present — so a headset
             # unplugged since the last run falls back to the built-in mic
             # instead of raising on startup and taking the session with it.
+            if self._manual_pause_event.is_set():
+                return
             _mic_name = get_input_device()
             _mic_dev  = audio_devices.resolve(_mic_name, "input")
             if _mic_dev is not None:
@@ -4559,7 +4585,7 @@ class AuraLive:
                     "SYS: Gemini microphone forwarding active "
                     f"({SEND_SAMPLE_RATE} Hz PCM)."
                 )
-                while True:
+                while not self._manual_pause_event.is_set():
                     await asyncio.sleep(0.1)
         except Exception as e:
             print(f"[AURA] ❌ Mic: {e}")

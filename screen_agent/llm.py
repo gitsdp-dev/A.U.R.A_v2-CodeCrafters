@@ -12,6 +12,7 @@ import requests
 
 from memory.config_manager import get_gemini_key, get_local_llm_config, load_api_keys
 
+from .safety import redact_confidential_text
 from .tree import Observation, estimate_tokens
 
 ACTION_NAMES = ("click", "type", "key", "scroll", "wait", "done", "fail")
@@ -106,10 +107,56 @@ def validate_action(raw: Any, available_numbers: set[int]) -> dict[str, Any]:
     return {"a": action, "n": number, "t": text}
 
 
-def _prompt(goal: str, observation: Observation, budget: int) -> str:
-    user_text = f"Goal: {goal}\n{observation.text}"
+# Strictly Free-Tier Gemini REST models used as fallback ladder (no paid grounding).
+_FREE_TIER_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+)
+_MAX_OUTPUT_TOKENS = 256
+_MAX_HISTORY_ITEMS = 4
+_MODEL_COOLDOWN_S = 180.0
+_MODEL_COOLDOWNS: dict[str, float] = {}
+_COOLDOWN_LOCK = threading.Lock()
+
+
+def _mark_model_cooling(model: str, seconds: float = _MODEL_COOLDOWN_S) -> None:
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWNS[model] = time.monotonic() + max(10.0, seconds)
+
+
+def _is_model_cooling(model: str) -> bool:
+    with _COOLDOWN_LOCK:
+        until = _MODEL_COOLDOWNS.get(model, 0.0)
+        if until and time.monotonic() < until:
+            return True
+        _MODEL_COOLDOWNS.pop(model, None)
+        return False
+
+
+def _prompt(
+    goal: str,
+    observation: Observation,
+    budget: int,
+    *,
+    history: list[str] | None = None,
+) -> str:
+    safe_goal = redact_confidential_text(goal)
+    parts = [f"Goal: {safe_goal}"]
+    if observation.app or observation.window_title:
+        ctx = " — ".join(p for p in (observation.app, observation.window_title) if p)
+        parts.append(f"Window: {redact_confidential_text(ctx)[:80]}")
+    if history:
+        recent = [redact_confidential_text(h)[:90] for h in history[-_MAX_HISTORY_ITEMS:]]
+        parts.append("Recent: " + " | ".join(recent))
+    parts.append(observation.text)
+    user_text = "\n".join(parts)
     if estimate_tokens(STATIC_SYSTEM_PROMPT) + estimate_tokens(user_text) > budget:
-        raise ScreenLLMError("The request exceeds the configured Screen Agent token budget.")
+        # Trim history/window context first before failing hard on budget.
+        user_text = f"Goal: {safe_goal}\n{observation.text}"
+        if estimate_tokens(STATIC_SYSTEM_PROMPT) + estimate_tokens(user_text) > budget:
+            raise ScreenLLMError("The request exceeds the configured Screen Agent token budget.")
     return user_text
 
 
@@ -196,8 +243,13 @@ class LocalOllamaBackend:
             else self.base_url
         )
 
-    def next_action(self, goal: str, observation: Observation) -> dict[str, Any]:
-        user_text = _prompt(goal, observation, self.token_budget)
+    def next_action(
+        self,
+        goal: str,
+        observation: Observation,
+        history: list[str] | None = None,
+    ) -> dict[str, Any]:
+        user_text = _prompt(goal, observation, self.token_budget, history=history)
         if self.provider == "ollama":
             payload = {
                 "model": self.model,
@@ -210,7 +262,7 @@ class LocalOllamaBackend:
                 "keep_alive": "10m",
                 "options": {
                     "temperature": 0,
-                    "num_predict": 60,
+                    "num_predict": _MAX_OUTPUT_TOKENS,
                     "num_ctx": min(4096, max(2048, self.token_budget + 256)),
                 },
             }
@@ -227,7 +279,7 @@ class LocalOllamaBackend:
                     "json_schema": {"name": "screen_action", "schema": ACTION_SCHEMA},
                 },
                 "temperature": 0,
-                "max_tokens": 60,
+                "max_tokens": _MAX_OUTPUT_TOKENS,
             }
             url = f"{self.api_base_url}/v1/chat/completions"
         try:
@@ -289,67 +341,113 @@ class GeminiBackend:
         if not self.api_key:
             raise ScreenLLMError("Gemini is not configured in AURA's API settings.")
 
-    def next_action(self, goal: str, observation: Observation) -> dict[str, Any]:
-        user_text = _prompt(goal, observation, self.token_budget)
-        def generate(model: str, _contents, _config, key: str, timeout_ms: int):
-            if self.cancel_event.is_set():
-                raise ScreenLLMError("Screen Agent was stopped.")
-            url = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent"
-            )
-            payload = {
-                "systemInstruction": {"parts": [{"text": STATIC_SYSTEM_PROMPT}]},
-                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "responseSchema": _GEMINI_ACTION_SCHEMA,
-                    "temperature": 0,
-                    "maxOutputTokens": 60,
-                },
-            }
-            try:
-                response = _post_cancellable(
-                    self.session,
-                    self.cancel_event,
-                    min(self.timeout, max(1.0, timeout_ms / 1000)),
-                    url,
-                    params={"key": key},
-                    json=payload,
-                )
-                response.raise_for_status()
-                return response.json()
-            except ScreenLLMError:
-                raise
-            except (requests.RequestException, ValueError) as exc:
-                if isinstance(exc, requests.HTTPError):
-                    raise
-                raise ScreenLLMError(
-                    f"Gemini returned an invalid response ({type(exc).__name__})."
-                ) from exc
+    def _free_tier_ladder(self) -> list[str]:
+        candidates: list[str] = []
+        if self.model in _FREE_TIER_MODELS:
+            candidates.append(self.model)
+        for m in _FREE_TIER_MODELS:
+            if m not in candidates:
+                candidates.append(m)
+        available = [m for m in candidates if not _is_model_cooling(m)]
+        return available or candidates
 
-        try:
-            from model_router import router
-
-            body, _metadata = router.generate(
-                "tool_output_parsing",
-                user_text,
-                key=self.api_key,
-                timeout_ms=int(self.timeout * 1000),
-                legacy_tier=self.model,
-                generator=generate,
-                allow_local_fallback=False,
-            )
-        except Exception as exc:
-            if isinstance(exc, ScreenLLMError):
-                raise
-            raise ScreenLLMError(
-                f"Gemini is temporarily unavailable ({type(exc).__name__})."
-            ) from exc
+    def _call_rest_model(self, model: str, user_text: str, timeout_s: float) -> str:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        payload = {
+            "systemInstruction": {"parts": [{"text": STATIC_SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": _GEMINI_ACTION_SCHEMA,
+                "temperature": 0,
+                "maxOutputTokens": _MAX_OUTPUT_TOKENS,
+            },
+        }
+        response = _post_cancellable(
+            self.session,
+            self.cancel_event,
+            min(self.timeout, max(1.0, timeout_s)),
+            url,
+            params={"key": self.api_key},
+            json=payload,
+        )
+        if response.status_code == 429:
+            _mark_model_cooling(model)
+            raise requests.HTTPError("429 quota exhausted", response=response)
+        response.raise_for_status()
+        body = response.json()
         try:
             content = body["candidates"][0]["content"]["parts"][0]["text"]
         except (KeyError, IndexError, TypeError) as exc:
             raise ScreenLLMError("Gemini returned no structured action.") from exc
         if not isinstance(content, str):
             raise ScreenLLMError("Gemini returned a non-text action.")
-        return _action_from_json(content, observation)
+        return content
+
+    def _call_live_free_tier(self, user_text: str) -> str | None:
+        """Fallback to a throwaway Gemini Live session (separate Free-Tier quota pool)."""
+        try:
+            from core import gemini as gemini_core
+
+            reply = gemini_core._live_call(
+                user_text,
+                {"system_instruction": STATIC_SYSTEM_PROMPT},
+                int(max(10.0, self.timeout) * 1000),
+                self.api_key,
+            )
+            raw = (getattr(reply, "text", None) or "").strip()
+            if "{" in raw and "}" in raw:
+                return raw[raw.find("{"): raw.rfind("}") + 1]
+            return raw or None
+        except Exception:
+            return None
+
+    def next_action(
+        self,
+        goal: str,
+        observation: Observation,
+        history: list[str] | None = None,
+    ) -> dict[str, Any]:
+        user_text = _prompt(goal, observation, self.token_budget, history=history)
+        ladder = self._free_tier_ladder()
+        last_error: Exception | None = None
+
+        # Try free-tier REST models first (fast, structured JSON schema, $0).
+        for model in ladder:
+            if self.cancel_event.is_set():
+                raise ScreenLLMError("Screen Agent was stopped.")
+            try:
+                content = self._call_rest_model(model, user_text, self.timeout)
+                return _action_from_json(content, observation)
+            except ScreenLLMError as exc:
+                last_error = exc
+                continue
+            except requests.HTTPError as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", 0)
+                if status in (401, 403):
+                    raise ScreenLLMError(
+                        "The Gemini API key was rejected. Check API settings."
+                    ) from exc
+                if status == 429:
+                    _mark_model_cooling(model)
+                elif status >= 500:
+                    _mark_model_cooling(model, 30.0)
+                last_error = exc
+                continue
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                continue
+
+        # Free-tier REST quota exhausted or unavailable — try Live API pool ($0).
+        live_content = self._call_live_free_tier(user_text)
+        if live_content:
+            return _action_from_json(live_content, observation)
+
+        if isinstance(last_error, ScreenLLMError):
+            raise last_error
+        raise ScreenLLMError(
+            "Gemini Free Tier models are temporarily rate-limited or unavailable. Please retry shortly."
+        ) from last_error

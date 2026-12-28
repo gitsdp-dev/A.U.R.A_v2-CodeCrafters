@@ -127,6 +127,9 @@ def _capture_screen() -> tuple[bytes, str]:
 
 
 def _probe_camera(index: int, warmup: int = 5) -> bool:
+    from core.camera import is_camera_paused
+    if is_camera_paused():
+        return False
 
     if not _CV2:
         return False
@@ -166,12 +169,19 @@ def _get_camera_index() -> int:
 
 
 def _capture_camera() -> tuple[bytes, str]:
+    from core.camera import is_camera_paused
+    if is_camera_paused():
+        raise RuntimeError("Camera access is paused while Pause Listening is enabled.")
+
     try:
         from core.vision.capture import capture_camera
         img = capture_camera()
         return img.data, img.mime_type
     except Exception:
         pass
+
+    if is_camera_paused():
+        raise RuntimeError("Camera access is paused while Pause Listening is enabled.")
 
     if not _CV2:
         raise RuntimeError("OpenCV (cv2) is not installed. Run: pip install opencv-python")

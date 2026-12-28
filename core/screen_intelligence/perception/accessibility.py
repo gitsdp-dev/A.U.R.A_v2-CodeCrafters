@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -16,6 +18,36 @@ from core.screen_intelligence.models import (
 )
 
 _IS_WINDOWS = os.name == "nt"
+_PASSWORD_HINT_RE = re.compile(
+    r"\b(?:password|passcode|passphrase|pin\s+code|security\s+code|one.time\s+code|otp)\b",
+    re.IGNORECASE,
+)
+
+
+@contextlib.contextmanager
+def _com_scope():
+    """Initialize COM for worker-thread UIA calls."""
+    if not _IS_WINDOWS:
+        yield
+        return
+    initialized = False
+    try:
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        initialized = True
+    except Exception:
+        initialized = False
+    try:
+        yield
+    finally:
+        if initialized:
+            try:
+                import pythoncom
+
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
 
 _ROLE_MAP = {
     "Button": "button",
@@ -209,83 +241,105 @@ class WindowsUIABackend(AccessibilityBackend):
         elements: list[UIElement] = []
 
         try:
-            wrapper = Desktop(backend="uia").window(handle=hwnd).wrapper_object()
-            queue: list[tuple[Any, int]] = [(wrapper, 0)]
-            idx = 0
-            while queue and len(elements) < max_elements:
-                ctrl, depth = queue.pop(0)
-                if depth > max_depth:
-                    continue
-                try:
-                    info = ctrl.element_info
-                    raw_type = str(getattr(info, "control_type", "") or "")
-                    role = _ROLE_MAP.get(raw_type, raw_type.casefold() or "control")
-                    name = " ".join(str(getattr(info, "name", "") or "").split())
-                    auto_id = str(getattr(info, "automation_id", "") or "")
-                    rect = getattr(info, "rectangle", None)
-                    bounds = (
-                        Bounds(
-                            int(rect.left),
-                            int(rect.top),
-                            max(0, int(rect.right - rect.left)),
-                            max(0, int(rect.bottom - rect.top)),
-                        )
-                        if rect is not None
-                        else None
-                    )
-                    states: list[str] = []
+            with _com_scope():
+                wrapper = Desktop(backend="uia").window(handle=hwnd).wrapper_object()
+                queue: list[tuple[Any, int]] = [(wrapper, 0)]
+                idx = 0
+                visited = 0
+                effective_depth = max(max_depth, 8)
+                while queue and len(elements) < max_elements and visited < 500:
+                    ctrl, depth = queue.pop(0)
+                    visited += 1
+                    if depth > effective_depth:
+                        continue
                     try:
-                        if not ctrl.is_enabled():
-                            states.append("disabled")
-                    except Exception:
-                        pass
-                    try:
-                        if not ctrl.is_visible():
-                            states.append("hidden")
-                    except Exception:
-                        pass
-                    value = ""
-                    patterns: list[str] = []
-                    try:
-                        iface_val = getattr(ctrl, "iface_value", None)
-                        if iface_val is not None:
-                            patterns.append("Value")
-                            value = str(iface_val.CurrentValue or "")
-                    except Exception:
-                        pass
-                    for pat_attr, pat_name in (
-                        ("iface_invoke", "Invoke"),
-                        ("iface_toggle", "Toggle"),
-                        ("iface_selection_item", "SelectionItem"),
-                        ("iface_expand_collapse", "ExpandCollapse"),
-                        ("iface_scroll", "Scroll"),
-                    ):
-                        if getattr(ctrl, pat_attr, None) is not None:
-                            patterns.append(pat_name)
-
-                    if depth > 0 and (name or auto_id or patterns) and "hidden" not in states:
-                        idx += 1
-                        elements.append(
-                            UIElement(
-                                ref_id=f"uia_{epoch}_{idx}",
-                                role=role,
-                                name=name or auto_id or role,
-                                state=tuple(states),
-                                bounds=bounds,
-                                value=value,
-                                source=ResolutionSource.UIA,
-                                patterns=tuple(patterns),
-                                automation_id=auto_id,
-                                control_type=raw_type,
-                                hwnd=hwnd,
-                                confidence=1.0,
+                        info = ctrl.element_info
+                        raw_type = str(getattr(info, "control_type", "") or "")
+                        role = _ROLE_MAP.get(raw_type, raw_type.casefold() or "control")
+                        name = " ".join(str(getattr(info, "name", "") or "").split())
+                        auto_id = str(getattr(info, "automation_id", "") or "")
+                        rect = getattr(info, "rectangle", None)
+                        bounds = (
+                            Bounds(
+                                int(rect.left),
+                                int(rect.top),
+                                max(0, int(rect.right - rect.left)),
+                                max(0, int(rect.bottom - rect.top)),
                             )
+                            if rect is not None
+                            else None
                         )
-                    if depth < max_depth:
-                        for child in ctrl.children():
-                            queue.append((child, depth + 1))
-                except Exception:
-                    continue
+                        states: list[str] = []
+                        try:
+                            if not ctrl.is_enabled():
+                                states.append("disabled")
+                        except Exception:
+                            pass
+                        try:
+                            if not ctrl.is_visible():
+                                states.append("hidden")
+                        except Exception:
+                            pass
+                        try:
+                            if ctrl.has_keyboard_focus():
+                                states.append("focused")
+                        except Exception:
+                            pass
+                        is_password = False
+                        try:
+                            is_password = bool(getattr(info, "is_password", False))
+                        except Exception:
+                            pass
+                        if not is_password and _PASSWORD_HINT_RE.search(f"{name} {auto_id}"):
+                            is_password = True
+                        if is_password:
+                            role = "password"
+                        value = ""
+                        patterns: list[str] = []
+                        try:
+                            iface_val = getattr(ctrl, "iface_value", None)
+                            if iface_val is not None:
+                                patterns.append("Value")
+                                if not is_password:
+                                    value = str(iface_val.CurrentValue or "")
+                        except Exception:
+                            pass
+                        for pat_attr, pat_name in (
+                            ("iface_invoke", "Invoke"),
+                            ("iface_toggle", "Toggle"),
+                            ("iface_selection_item", "SelectionItem"),
+                            ("iface_expand_collapse", "ExpandCollapse"),
+                            ("iface_scroll", "Scroll"),
+                        ):
+                            try:
+                                if getattr(ctrl, pat_attr, None) is not None:
+                                    patterns.append(pat_name)
+                            except Exception:
+                                pass
+
+                        if depth > 0 and (name or auto_id or patterns or "focused" in states) and "hidden" not in states:
+                            idx += 1
+                            elements.append(
+                                UIElement(
+                                    ref_id=f"uia_{epoch}_{idx}",
+                                    role=role,
+                                    name=name or auto_id or role,
+                                    state=tuple(states),
+                                    bounds=bounds,
+                                    value=value,
+                                    source=ResolutionSource.UIA,
+                                    patterns=tuple(patterns),
+                                    automation_id=auto_id,
+                                    control_type=raw_type,
+                                    hwnd=hwnd,
+                                    confidence=1.0,
+                                )
+                            )
+                        if depth < effective_depth:
+                            for child in ctrl.children():
+                                queue.append((child, depth + 1))
+                    except Exception:
+                        continue
         except Exception as exc:
             return UISnapshot(
                 snapshot_id=uuid.uuid4().hex[:12],

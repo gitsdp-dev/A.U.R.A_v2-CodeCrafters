@@ -43,6 +43,12 @@ from core.screen_intelligence.verification import (
     CompletionChecker,
     StateVerifier,
 )
+from screen_agent.safety import (
+    app_context_allowed,
+    is_confidential_context,
+    is_risky_command,
+    is_terminal_app,
+)
 
 _SENSITIVE_ACTION_RE = re.compile(
     r"\b(delete|remove|erase|send|submit|pay|purchase|checkout|buy|transfer|reset|uninstall|format|shutdown|restart)\b",
@@ -162,6 +168,8 @@ class TaskController:
 
     @staticmethod
     def _is_secret_field(element: UIElement) -> bool:
+        if element.role.casefold() in {"password", "passwordbox", "securetext"}:
+            return True
         haystack = f"{element.name} {element.automation_id} {element.selector}"
         return bool(_SECRET_FIELD_RE.search(haystack))
 
@@ -206,8 +214,27 @@ class TaskController:
                 )
                 self._active_target_mode = "desktop"
 
+            settings = get_settings()
+            if snap.app_name or snap.window_title:
+                allowed, deny_reason = app_context_allowed(
+                    snap.app_name or snap.window_title,
+                    snap.window_title,
+                    settings.get("allow_apps", []),
+                    settings.get("deny_apps", []),
+                )
+                if not allowed:
+                    snap = UISnapshot(
+                        snapshot_id=f"blocked_{epoch}",
+                        epoch=epoch,
+                        source=snap.source,
+                        app_name=snap.app_name,
+                        window_title=snap.window_title,
+                        window_handle=snap.window_handle,
+                        url=snap.url,
+                        metadata={"error": deny_reason, "blocked": True},
+                    )
             self._current_snapshot = snap
-            self._refs_valid = True
+            self._refs_valid = not bool(snap.metadata.get("blocked"))
             self._audit(
                 "observe",
                 {
@@ -268,6 +295,7 @@ class TaskController:
                 lambda eid=element_id: self.click_element(eid, confirmed=True),
                 show_hud=False,
                 speak=self.speak,
+                risk_level="high",
             )
 
         res = self.executor.click(el)
@@ -289,6 +317,7 @@ class TaskController:
         *,
         element_id: str = "",
         clear_first: bool = True,
+        confirmed: bool = False,
     ) -> str:
         """Type text into a verified, non-secret target element."""
         if not element_id:
@@ -314,6 +343,34 @@ class TaskController:
             return outcome.failed(
                 "type_text",
                 "Refused to type into a password/secret field automatically.",
+            )
+
+        with self._lock:
+            snap_app = self._current_snapshot.app_name if self._current_snapshot else ""
+            snap_title = self._current_snapshot.window_title if self._current_snapshot else ""
+
+        if not confirmed and (
+            is_risky_command(text)
+            or (is_terminal_app(snap_app, snap_title) and text.strip())
+            or is_confidential_context(text)
+        ):
+            reason = (
+                "Executing a risky system command"
+                if is_risky_command(text)
+                else "Running a terminal command"
+                if is_terminal_app(snap_app, snap_title)
+                else "Entering potentially confidential data"
+            )
+            return request_confirmation(
+                f"screen_type_{el.ref_id}",
+                f"Confirm: {reason}",
+                f"{snap_app or snap_title} → {el.name}",
+                lambda eid=el.ref_id, t=text, cf=clear_first: self.type_text(
+                    t, element_id=eid, clear_first=cf, confirmed=True
+                ),
+                show_hud=False,
+                speak=self.speak,
+                risk_level="high",
             )
 
         res = self.executor.type_text(el, text, clear_first=clear_first)

@@ -30,6 +30,7 @@ from aura_clap import (
     is_you_up_phrase,
 )
 from core import audio_devices
+from core.camera import set_camera_paused
 from memory.config_manager import (
     get_background_assistant_config,
     get_input_device,
@@ -793,9 +794,14 @@ class BackgroundController(QObject):
         self.aura.interrupt(log_message=False)
 
     def _toggle_pause(self, paused: bool) -> None:
-        self.paused = bool(paused)
+        paused = bool(paused)
+        self.paused = paused
         self.pause_action.setText("Resume Listening" if paused else "Pause Listening")
+        set_camera_paused(paused)
         self.aura.set_listening_paused(paused)
+        cam_pause_fn = getattr(self.ui, "set_camera_paused", None)
+        if callable(cam_pause_fn):
+            cam_pause_fn(paused)
         if paused:
             self._stop_wake_listener()
             self.aura.interrupt(log_message=False)
@@ -1111,7 +1117,7 @@ class BackgroundController(QObject):
         elif session_active:
             status = "Microphone active — AURA is listening"
         elif self.paused:
-            status = "Listening paused"
+            status = "Listening paused (microphone & camera off)"
         elif not get_wake_word_enabled():
             status = "Wake word disabled — enable it in Customize settings"
         else:

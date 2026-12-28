@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import inspect
 import re
 import threading
 import time
@@ -21,7 +22,13 @@ from .llm import (
     ScreenLLMError,
     validate_action,
 )
-from .safety import app_allowed, app_context_allowed, confirmation_reason
+from .native_client import NativeDesktopClient
+from .safety import (
+    app_allowed,
+    app_context_allowed,
+    confirmation_reason,
+    risk_level_for_reason,
+)
 from .tree import Element, Observation, compress_snapshot
 
 _RATE_LIMIT = 20
@@ -79,9 +86,19 @@ class ScreenAgent:
         if settings:
             self.settings.update(settings)
         self._event = threading.Event()
-        self.client = client or AgentDesktopClient(
-            self._event, headed=bool(self.settings["headed_input"])
-        )
+        if client is not None:
+            self.client = client
+        else:
+            cli_client = AgentDesktopClient(
+                self._event, headed=bool(self.settings["headed_input"])
+            )
+            if cli_client.available:
+                self.client = cli_client
+            else:
+                native_client = NativeDesktopClient(
+                    self._event, headed=bool(self.settings["headed_input"])
+                )
+                self.client = native_client if native_client.available else cli_client
         self._llm_override = llm
         self._local_backend_factory = local_backend_factory or LocalOllamaBackend
         self._gemini_backend_factory = gemini_backend_factory or GeminiBackend
@@ -126,6 +143,16 @@ class ScreenAgent:
             return str(window["id"])
         if data.get("window_id") is not None:
             return str(data["window_id"])
+        return ""
+
+    @staticmethod
+    def _snapshot_window_title(envelope: dict[str, Any]) -> str:
+        data = envelope.get("data") if isinstance(envelope, dict) else None
+        if not isinstance(data, dict):
+            return ""
+        window = data.get("window")
+        if isinstance(window, dict):
+            return str(window.get("title") or "").strip()
         return ""
 
     @staticmethod
@@ -279,27 +306,44 @@ class ScreenAgent:
         element: Element | None,
         snapshot_text: str,
         command: Callable[[], str],
+        window_title: str = "",
     ) -> str | None:
         reason = confirmation_reason(
-            action, goal=goal, element=element, snapshot_text=snapshot_text
+            action,
+            goal=goal,
+            element=element,
+            snapshot_text=snapshot_text,
+            app=app,
+            window_title=window_title,
         )
         if not reason:
             return None
+        risk_level = risk_level_for_reason(reason)
         if self._confirm is None:
             from core import confirm as confirmation_gate
 
             confirm = confirmation_gate.request
             pending_title = confirmation_gate.pending_title
+            use_risk_kwarg = True
         else:
             confirm = self._confirm
             pending_title = lambda: ""
+            use_risk_kwarg = False
         title = f"Screen Agent: {reason}"
         if pending_title():
             return "Another A.U.R.A. confirmation is already waiting; no screen action was taken."
         role = element.role if element else "application"
         name = element.name if element else app
         detail = f"{app} → {name} ({role}) → {action.get('a') or action.get('action')}"
-        self._status(f"Awaiting confirmation: {reason}.")
+        self._status(f"Paused for confirmation: {reason}.")
+        if use_risk_kwarg:
+            return confirm(
+                f"screen-agent-{time.monotonic_ns()}",
+                title,
+                detail,
+                command,
+                risk_level=risk_level,
+            )
         return confirm(
             f"screen-agent-{time.monotonic_ns()}",
             title,
@@ -414,14 +458,16 @@ class ScreenAgent:
         """Execute a fully-resolved deterministic intent, else request model help."""
         if intent.action in {"list_apps", "list_windows"}:
             data = self.client.run(intent.action.replace("_", "-")).data
-            entries = (
-                data.get("apps", [])
-                if intent.action == "list_apps" and isinstance(data, dict)
-                else data if intent.action == "list_windows" and isinstance(data, list)
-                else []
-            )
+            if intent.action == "list_apps" and isinstance(data, dict):
+                entries = data.get("apps", [])
+            elif intent.action == "list_windows" and isinstance(data, list):
+                entries = data
+            elif intent.action == "list_windows" and isinstance(data, dict):
+                entries = data.get("windows", [])
+            else:
+                entries = []
             names = [
-                str(item.get("name") or item.get("title") or item)
+                str(item.get("title") or item.get("name") or item)
                 for item in entries if isinstance(item, (dict, str))
             ] if isinstance(entries, list) else []
             return ", ".join(names[:25]) if names else "No apps or windows were reported."
@@ -473,6 +519,7 @@ class ScreenAgent:
                 confirm_result = self._confirmation(
                     action, goal=goal, app=intent.app, element=element,
                     snapshot_text=snapshot_text,
+                    window_title=self._snapshot_window_title(envelope),
                     command=lambda ref=element.ref, text=intent.text, app=intent.app: self._run_confirmed_cli(
                         "type", ref, text, app=app
                     ),
@@ -506,11 +553,24 @@ class ScreenAgent:
             self.client.run("close-app", intent.app)
             return "Closed the requested app."
 
-        envelope, observation = self._snapshot(goal)
+        if intent.app and intent.action in {"click", "type", "key", "scroll"}:
+            allowed, reason = app_allowed(
+                intent.app, self.settings["allow_apps"], self.settings["deny_apps"]
+            )
+            if not allowed:
+                return reason
+            self.client.run("focus-window", "--app", intent.app)
+            self._scope_app = intent.app
+            self._scope_window_id = ""
+            if self._event.wait(0.15):
+                return "Screen Agent was stopped."
+
+        envelope, observation = self._snapshot(goal, app=intent.app)
         allowed, reason = self._allowed(envelope)
         if not allowed:
             return reason
         app = self._snapshot_app(envelope)
+        window_title = self._snapshot_window_title(envelope)
         snapshot_text = self._snapshot_text(envelope)
 
         if intent.action == "click":
@@ -520,7 +580,7 @@ class ScreenAgent:
             action = {"a": "click", "n": element.number, "t": None}
             confirm_result = self._confirmation(
                 action, goal=goal, app=app, element=element,
-                snapshot_text=snapshot_text,
+                snapshot_text=snapshot_text, window_title=window_title,
                 command=lambda: self._run_confirmed_cli("click", element.ref, app=app),
             )
             if confirm_result is not None:
@@ -532,6 +592,7 @@ class ScreenAgent:
                 observation.fingerprint,
                 observation.app,
                 observation.window_id,
+                observation.window_title,
             )
             verified = self._execute_fast_action(
                 "click", [element.ref], goal, envelope, click_observation, action=action
@@ -547,7 +608,7 @@ class ScreenAgent:
             action = {"a": "type", "n": element.number, "t": intent.text}
             confirm_result = self._confirmation(
                 action, goal=goal, app=app, element=element,
-                snapshot_text=snapshot_text,
+                snapshot_text=snapshot_text, window_title=window_title,
                 command=lambda: self._run_confirmed_cli("type", element.ref, intent.text, app=app),
             )
             if confirm_result is not None:
@@ -561,9 +622,17 @@ class ScreenAgent:
             return "The text was sent, but no accessibility change was observed."
 
         if intent.action == "key":
+            key_action = {"a": "key", "n": None, "t": intent.key}
+            confirm_result = self._confirmation(
+                key_action, goal=goal, app=app, element=None,
+                snapshot_text=snapshot_text, window_title=window_title,
+                command=lambda: self._run_confirmed_cli("press", intent.key, app=app),
+            )
+            if confirm_result is not None:
+                return confirm_result
             verified = self._execute_fast_action(
                 "press", [intent.key], goal, envelope, observation,
-                action={"a": "key", "n": None, "t": intent.key},
+                action=key_action,
             )
             return (
                 f"Pressed {intent.key}."
@@ -674,6 +743,23 @@ class ScreenAgent:
         retried["n"] = element.number
         return envelope, fresh, retried
 
+    @staticmethod
+    def _ask_backend(
+        backend: ScreenLLM,
+        goal: str,
+        observation: Observation,
+        history: list[str],
+    ) -> Any:
+        try:
+            sig = inspect.signature(backend.next_action)
+            if "history" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return backend.next_action(goal, observation, history=history)
+        except (TypeError, ValueError):
+            pass
+        return backend.next_action(goal, observation)
+
     def _run_model_loop(self, goal: str, envelope: dict[str, Any], observation: Observation) -> str:
         engine = self.settings["engine"]
         local_backend: ScreenLLM | None = None
@@ -681,6 +767,7 @@ class ScreenAgent:
         failed_steps = 0
         consecutive_noops = 0
         max_steps = self.settings["max_steps"]
+        history: list[str] = []
         if engine == "gemini" and not cloud_allowed(self.settings):
             return "Screen Agent cannot send accessibility text to Gemini until cloud access is enabled in its settings."
         try:
@@ -728,10 +815,11 @@ class ScreenAgent:
                 return reason
             current_observation = self._observation(envelope, goal, active_engine)
             try:
-                proposed = backend.next_action(goal, current_observation)
+                proposed = self._ask_backend(backend, goal, current_observation, history)
                 action = validate_action(proposed, set(current_observation.refs))
             except ScreenLLMError as exc:
                 failed_steps += 1
+                history.append(f"step{step + 1}:model_error")
                 self._status(f"Model step {step + 1} failed.")
                 if (
                     engine == "auto"
@@ -793,12 +881,14 @@ class ScreenAgent:
                 try:
                     command, args, element = self._action_command(action, current_observation)
                     target_app = self._snapshot_app(envelope)
+                    window_title = self._snapshot_window_title(envelope)
                     confirm_result = self._confirmation(
                         action,
                         goal=goal,
-                        app=self._snapshot_app(envelope),
+                        app=target_app,
                         element=element,
                         snapshot_text=self._snapshot_text(envelope),
+                        window_title=window_title,
                         command=lambda c=command, a=tuple(args), app=target_app: self._run_confirmed_cli(
                             c, *a, app=app
                         ),
@@ -811,11 +901,25 @@ class ScreenAgent:
                     except AgentDesktopError as exc:
                         retried = self._retry_stale(exc, action, current_observation, goal)
                         if retried is None:
+                            # Stop and try one transient recovery if the error is retryable.
+                            if exc.code in {"CLIENT_TIMEOUT", "SNAPSHOT_FAILED", "ELEMENT_NOT_FOUND"}:
+                                self._status(f"Retrying {command} after {exc.code}.")
+                                history.append(f"{command}:retry({exc.code})")
+                                if self._event.wait(0.3):
+                                    return "Screen Agent was stopped."
+                                try:
+                                    envelope, observation = self._snapshot(goal, app=self._scope_app)
+                                    failed_steps += 1
+                                    continue
+                                except AgentDesktopError:
+                                    pass
                             suggestion = f" {exc.suggestion}" if exc.suggestion else ""
                             return f"{exc}{suggestion}"
                         envelope, current_observation, action = retried
                         command, args, _ = self._action_command(action, current_observation)
                         self.client.run(command, *args)
+                    label = element.name if element is not None else str(action.get("t") or "")
+                    history.append(f"{command}({label[:24]})")
                 except AgentDesktopError as exc:
                     suggestion = f" {exc.suggestion}" if exc.suggestion else ""
                     return f"{exc}{suggestion}"
@@ -831,6 +935,7 @@ class ScreenAgent:
             if observation.fingerprint == old_fingerprint:
                 failed_steps += 1
                 consecutive_noops += 1
+                history.append("no_ui_change")
                 self._status(f"Step {step + 1} produced no accessibility change.")
                 if consecutive_noops >= 2:
                     return "Screen Agent stopped after two consecutive actions with no observable change."
@@ -863,8 +968,11 @@ class ScreenAgent:
         if self.settings["engine"] == "gemini" and not cloud_allowed(self.settings):
             return "Enable the explicit cloud privacy opt-in before using Gemini for screen access."
         if not self.client.available:
-            self._status("agent-desktop is missing; install it with npm install -g agent-desktop.")
-            return "agent-desktop is missing. Install it with `npm install -g agent-desktop`."
+            self._status("No desktop accessibility backend is available.")
+            return (
+                "No desktop accessibility backend is available. Install pywinauto/pywin32 "
+                "(Windows) or `npm install -g agent-desktop`."
+            )
         if not _RUN_LOCK.acquire(blocking=False):
             return "Screen Agent is already handling a desktop task."
 

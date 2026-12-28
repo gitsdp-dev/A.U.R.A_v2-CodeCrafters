@@ -2,12 +2,38 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Any
 
 from core.screen_intelligence.models import ActionResult, UIElement
 
 _IS_WINDOWS = os.name == "nt"
+
+
+@contextlib.contextmanager
+def _com_scope():
+    if not _IS_WINDOWS:
+        yield
+        return
+    initialized = False
+    try:
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        initialized = True
+    except Exception:
+        initialized = False
+    try:
+        yield
+    finally:
+        if initialized:
+            try:
+                import pythoncom
+
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
 
 
 def probe_virtual_desktop_support() -> tuple[bool, str]:
@@ -44,24 +70,35 @@ class DesktopExecutor:
 
         try:
             win = Desktop(backend="uia").window(handle=element.hwnd)
+            matches: list[Any] = []
             if element.automation_id:
-                matches = win.descendants(auto_id=element.automation_id)
-                if matches:
-                    return matches[0]
-            if element.name and element.control_type:
-                matches = win.descendants(
+                matches = list(win.descendants(auto_id=element.automation_id))
+            if not matches and element.name and element.control_type:
+                matches = list(win.descendants(
                     title=element.name,
                     control_type=element.control_type,
-                )
-                if matches:
-                    return matches[0]
-            if element.name:
-                matches = win.descendants(title=element.name)
-                if matches:
-                    return matches[0]
+                ))
+            if not matches and element.name:
+                matches = list(win.descendants(title=element.name))
+            if not matches:
+                return None
+            if len(matches) == 1 or element.bounds is None:
+                return matches[0]
+            tx, ty = element.bounds.center
+
+            def _dist(ctrl: Any) -> int:
+                try:
+                    r = ctrl.element_info.rectangle
+                    cx = int((r.left + r.right) // 2)
+                    cy = int((r.top + r.bottom) // 2)
+                    return abs(cx - tx) + abs(cy - ty)
+                except Exception:
+                    return 10**9
+
+            matches.sort(key=_dist)
+            return matches[0]
         except Exception:
             return None
-        return None
 
     def click_element(self, element: UIElement) -> ActionResult:
         """Click/activate via UIA InvokePattern, TogglePattern, SelectionItemPattern, or ExpandCollapse."""
@@ -73,28 +110,23 @@ class DesktopExecutor:
                 requires_physical_input=True,
             )
 
-        wrapper = self._find_uia_wrapper(element)
-        if wrapper is not None:
-            try:
-                if getattr(wrapper, "iface_invoke", None) is not None:
-                    wrapper.iface_invoke.Invoke()
-                    return ActionResult(ok=True, channel="uia_invoke", detail=f"Invoked '{element.name}'")
-                if getattr(wrapper, "iface_toggle", None) is not None:
-                    wrapper.iface_toggle.Toggle()
-                    return ActionResult(ok=True, channel="uia_toggle", detail=f"Toggled '{element.name}'")
-                if getattr(wrapper, "iface_selection_item", None) is not None:
-                    wrapper.iface_selection_item.Select()
-                    return ActionResult(ok=True, channel="uia_select", detail=f"Selected '{element.name}'")
-                if getattr(wrapper, "iface_expand_collapse", None) is not None:
-                    wrapper.iface_expand_collapse.Expand()
-                    return ActionResult(ok=True, channel="uia_expand", detail=f"Expanded '{element.name}'")
-            except Exception as exc:
-                return ActionResult(
-                    ok=False,
-                    channel="uia_pattern",
-                    error=f"UIA pattern failed: {exc}",
-                    requires_physical_input=True,
-                )
+        with _com_scope():
+            wrapper = self._find_uia_wrapper(element)
+            if wrapper is not None:
+                for attr, method, channel, verb in (
+                    ("iface_invoke", "Invoke", "uia_invoke", "Invoked"),
+                    ("iface_toggle", "Toggle", "uia_toggle", "Toggled"),
+                    ("iface_selection_item", "Select", "uia_select", "Selected"),
+                    ("iface_expand_collapse", "Expand", "uia_expand", "Expanded"),
+                    ("iface_legacy_iaccessible", "DoDefaultAction", "uia_legacy_default", "Activated"),
+                ):
+                    try:
+                        iface = getattr(wrapper, attr, None)
+                        if iface is not None:
+                            getattr(iface, method)()
+                            return ActionResult(ok=True, channel=channel, detail=f"{verb} '{element.name}'")
+                    except Exception:
+                        continue
 
         # Classic Win32 PostMessage fallback (only when hwnd & bounds exist)
         if element.hwnd and element.bounds is not None:
@@ -119,24 +151,36 @@ class DesktopExecutor:
                 requires_physical_input=True,
             )
 
-        wrapper = self._find_uia_wrapper(element)
-        if wrapper is not None:
-            try:
-                iface_val = getattr(wrapper, "iface_value", None)
-                if iface_val is not None:
-                    iface_val.SetValue(str(text))
+        with _com_scope():
+            wrapper = self._find_uia_wrapper(element)
+            if wrapper is not None:
+                try:
+                    iface_val = getattr(wrapper, "iface_value", None)
+                    if iface_val is not None:
+                        iface_val.SetValue(str(text))
+                        return ActionResult(
+                            ok=True,
+                            channel="uia_value_pattern",
+                            detail=f"SetValue on '{element.name}'",
+                        )
+                except Exception:
+                    pass
+                try:
+                    iface_leg = getattr(wrapper, "iface_legacy_iaccessible", None)
+                    if iface_leg is not None:
+                        iface_leg.put_accValue(0, str(text))
+                        return ActionResult(
+                            ok=True,
+                            channel="uia_legacy_value",
+                            detail=f"Legacy SetValue on '{element.name}'",
+                        )
+                except Exception as exc:
                     return ActionResult(
-                        ok=True,
+                        ok=False,
                         channel="uia_value_pattern",
-                        detail=f"SetValue on '{element.name}'",
+                        error=f"ValuePattern.SetValue failed: {exc}",
+                        requires_physical_input=True,
                     )
-            except Exception as exc:
-                return ActionResult(
-                    ok=False,
-                    channel="uia_value_pattern",
-                    error=f"ValuePattern.SetValue failed: {exc}",
-                    requires_physical_input=True,
-                )
 
         return ActionResult(
             ok=False,
@@ -154,31 +198,32 @@ class DesktopExecutor:
                 error="UIA scroll target unavailable.",
                 requires_physical_input=True,
             )
-        wrapper = self._find_uia_wrapper(element)
-        if wrapper is not None:
-            try:
-                iface_scroll = getattr(wrapper, "iface_scroll", None)
-                if iface_scroll is not None:
-                    # 0=LargeDecrement, 1=SmallDecrement, 2=NoAmount, 3=LargeIncrement, 4=SmallIncrement
-                    d = direction.strip().lower()
-                    if d == "up":
-                        iface_scroll.Scroll(2, 1)
-                    elif d == "down":
-                        iface_scroll.Scroll(2, 4)
-                    elif d == "left":
-                        iface_scroll.Scroll(1, 2)
-                    elif d == "right":
-                        iface_scroll.Scroll(4, 2)
-                    else:
-                        return ActionResult(ok=False, channel="uia_scroll", error=f"Invalid direction: {direction}")
-                    return ActionResult(ok=True, channel="uia_scroll", detail=f"Scrolled {d}")
-            except Exception as exc:
-                return ActionResult(
-                    ok=False,
-                    channel="uia_scroll",
-                    error=str(exc),
-                    requires_physical_input=True,
-                )
+        with _com_scope():
+            wrapper = self._find_uia_wrapper(element)
+            if wrapper is not None:
+                try:
+                    iface_scroll = getattr(wrapper, "iface_scroll", None)
+                    if iface_scroll is not None:
+                        # 0=LargeDecrement, 1=SmallDecrement, 2=NoAmount, 3=LargeIncrement, 4=SmallIncrement
+                        d = direction.strip().lower()
+                        if d == "up":
+                            iface_scroll.Scroll(2, 1)
+                        elif d == "down":
+                            iface_scroll.Scroll(2, 4)
+                        elif d == "left":
+                            iface_scroll.Scroll(1, 2)
+                        elif d == "right":
+                            iface_scroll.Scroll(4, 2)
+                        else:
+                            return ActionResult(ok=False, channel="uia_scroll", error=f"Invalid direction: {direction}")
+                        return ActionResult(ok=True, channel="uia_scroll", detail=f"Scrolled {d}")
+                except Exception as exc:
+                    return ActionResult(
+                        ok=False,
+                        channel="uia_scroll",
+                        error=str(exc),
+                        requires_physical_input=True,
+                    )
         return ActionResult(
             ok=False,
             channel="uia_scroll",

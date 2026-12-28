@@ -2,7 +2,23 @@
 from __future__ import annotations
 
 import platform
+import threading
 from typing import Any
+
+_camera_paused = threading.Event()
+
+
+def set_camera_paused(paused: bool) -> None:
+    """Enable or disable the global Pause Listening camera gate."""
+    if paused:
+        _camera_paused.set()
+    else:
+        _camera_paused.clear()
+
+
+def is_camera_paused() -> bool:
+    """Return True when camera access is paused via Pause Listening."""
+    return _camera_paused.is_set()
 
 
 def _backends(cv2: Any, *, prefer_msmf: bool = False) -> tuple[int, ...]:
@@ -115,16 +131,29 @@ def open_camera(
     backends: tuple[int, ...] | None = None,
 ) -> Any:
     """Open the first configured camera that returns a usable frame."""
+    if is_camera_paused():
+        return None
     backend_list = backends if backends is not None else _backends(cv2)
     for index in indices:
         for backend in backend_list:
+            if is_camera_paused():
+                return None
             cap = cv2.VideoCapture(index, backend)
             if not cap.isOpened():
                 cap.release()
                 continue
             for _ in range(warmup):
+                if is_camera_paused():
+                    cap.release()
+                    return None
                 cap.read()
+            if is_camera_paused():
+                cap.release()
+                return None
             ok, frame = cap.read()
+            if is_camera_paused():
+                cap.release()
+                return None
             if ok and frame is not None:
                 return cap
             cap.release()

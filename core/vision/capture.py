@@ -147,11 +147,17 @@ def capture_camera(
     from core.camera import (
         _backends,
         camera_indices,
+        is_camera_paused,
         list_cameras,
         open_camera,
         resolve_camera_index,
     )
     from memory.config_manager import get_camera_device
+
+    if is_camera_paused():
+        raise CaptureUnavailableError(
+            "Camera access is paused while Pause Listening is enabled."
+        )
 
     preferred_idx, preferred_name = get_camera_device()
     cameras = list_cameras() if preferred_name else None
@@ -174,8 +180,16 @@ def capture_camera(
     deadline = time.monotonic() + max(1.0, float(timeout_s))
     try:
         _check_cancelled(cancel_event)
+        if is_camera_paused():
+            raise CaptureCancelledError(
+                "Camera access paused while Pause Listening is enabled."
+            )
         cap = open_camera(cv2, indices, warmup=0, backends=backends)
         if cap is None:
+            if is_camera_paused():
+                raise CaptureCancelledError(
+                    "Camera access paused while Pause Listening is enabled."
+                )
             raise CaptureUnavailableError(
                 "No camera is available. It may be disconnected, busy in another app, "
                 "or blocked by OS privacy permissions."
@@ -183,15 +197,27 @@ def capture_camera(
 
         for _ in range(max(0, warmup_frames)):
             _check_cancelled(cancel_event)
+            if is_camera_paused():
+                raise CaptureCancelledError(
+                    "Camera access paused while Pause Listening is enabled."
+                )
             if time.monotonic() > deadline:
                 raise TimeoutError("Camera warmup timed out.")
             cap.read()
 
         _check_cancelled(cancel_event)
+        if is_camera_paused():
+            raise CaptureCancelledError(
+                "Camera access paused while Pause Listening is enabled."
+            )
         if time.monotonic() > deadline:
             raise TimeoutError("Camera capture timed out.")
 
         ok, frame = cap.read()
+        if is_camera_paused():
+            raise CaptureCancelledError(
+                "Camera access paused while Pause Listening is enabled."
+            )
         if not ok or frame is None:
             raise CaptureUnavailableError(
                 "Camera opened but returned no frame. Check camera privacy cover or permissions."

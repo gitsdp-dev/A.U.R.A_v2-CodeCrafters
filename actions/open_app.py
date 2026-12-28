@@ -75,8 +75,11 @@ def _normalize(raw: str) -> str:
     if key in _APP_ALIASES:
         return _APP_ALIASES[key].get(_SYSTEM, raw)
 
+    # Whole-word alias match only (avoids short aliases like "x" or "git"
+    # colliding with unrelated installed app names).
+    padded = f" {key} "
     for alias_key, os_map in _APP_ALIASES.items():
-        if alias_key in key or key in alias_key:
+        if len(alias_key) >= 4 and f" {alias_key} " in padded:
             return os_map.get(_SYSTEM, raw)
 
     return raw  
@@ -189,41 +192,81 @@ def _website_url(value: str) -> str | None:
     return candidate
 
 
-def _launch_windows(app_name: str) -> bool:
+def _focus_hwnd_windows(hwnd: int) -> bool:
+    try:
+        import win32con
+        import win32gui
 
+        if not hwnd or not win32gui.IsWindow(hwnd):
+            return False
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def _launch_windows(app_name: str) -> bool:
+    # 1. Resolve against Windows' real installed-app index (StartApps/UWP,
+    #    App Paths, Uninstall keys, Start Menu shortcuts) across ALL drives.
+    try:
+        from core.app_registry import (
+            find_running_window_for_app,
+            launch_installed_app,
+            resolve_installed_app,
+        )
+
+        match = resolve_installed_app(app_name)
+        if match is not None:
+            hwnd = find_running_window_for_app(match.name, match.process_hint)
+            if hwnd and _focus_hwnd_windows(hwnd):
+                return True
+            ok, _msg = launch_installed_app(match)
+            if ok:
+                time.sleep(0.8)
+                return True
+    except Exception as e:
+        print(f"[open_app] registry lookup failed: {e}")
+
+    # 2. Check executables already on %PATH%.
     if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
         try:
             subprocess.Popen(
-                app_name,
-                shell=True,
+                [app_name],
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            time.sleep(1.5)
+            time.sleep(1.0)
             return True
         except Exception as e:
             print(f"[open_app] subprocess failed: {e}")
 
-    if ":" in app_name:
+    # 3. Known safe Windows settings URI schemes only (never arbitrary schemes).
+    if app_name.lower().startswith("ms-settings:"):
         try:
-            subprocess.Popen(f"start {app_name}", shell=True)
-            time.sleep(1.0)
+            import os
+
+            os.startfile(app_name)
+            time.sleep(0.8)
             return True
         except Exception:
             pass
 
+    # 4. Fallback: search Windows Start Menu, verify a real software result
+    #    appears (never blind Enter / web search), and open it if found.
     try:
-        import pyautogui
-        pyautogui.PAUSE = 0.1
-        pyautogui.press("win")
-        time.sleep(0.7)
-        pyautogui.write(app_name, interval=0.05)
-        time.sleep(0.9)
-        pyautogui.press("enter")
-        time.sleep(2.5)
-        return True
+        from core.app_registry import start_menu_search_fallback
+
+        ok, msg = start_menu_search_fallback(app_name)
+        print(f"[open_app] Start Menu fallback: {msg}")
+        if ok:
+            return True
     except Exception as e:
-        print(f"[open_app] Start Menu search failed: {e}")
+        print(f"[open_app] Start Menu fallback failed: {e}")
 
     return False
 
@@ -393,10 +436,22 @@ def open_app(
         player.write_log(f"[open_app] {app_name}")
 
     try:
-        if launcher(normalized):
-            return f"Opened {app_name}."
-        if normalized.lower() != app_name.lower():
-            if launcher(app_name):
+        # Prefer the user's raw name against the OS installed-app registry first
+        # (so e.g. "Adobe Photoshop" or "Audacity" hits the real installed binary),
+        # then fall back to the normalized alias.
+        if launcher is _launch_windows:
+            from core.app_registry import resolve_installed_app
+
+            if resolve_installed_app(app_name) is not None and launcher(app_name):
+                return f"Opened {app_name}."
+            if launcher(normalized):
+                return f"Opened {app_name}."
+            if normalized.lower() != app_name.lower() and launcher(app_name):
+                return f"Opened {app_name}."
+        else:
+            if launcher(normalized):
+                return f"Opened {app_name}."
+            if normalized.lower() != app_name.lower() and launcher(app_name):
                 return f"Opened {app_name}."
         return (
             f"Could not confirm that {app_name} launched. "
@@ -407,16 +462,49 @@ def open_app(
         return f"Failed to open {app_name}: {e}"
 
 
-# ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
+def list_installed_apps(
+    parameters=None,
+    response=None,
+    player=None,
+    session_memory=None,
+) -> str:
+    """List or search software actually installed on this computer ($0 local scan)."""
+    params = parameters or {}
+    query = str(params.get("query") or "").strip()
+    refresh = bool(params.get("refresh", False))
+    try:
+        limit = max(1, min(60, int(params.get("limit", 30))))
+    except (TypeError, ValueError):
+        limit = 30
+
+    from core.app_registry import search_installed_apps
+
+    matches = search_installed_apps(query, limit=limit, force_refresh=refresh)
+    if not matches:
+        return (
+            f"No installed app matching '{query}' was found on this computer."
+            if query
+            else "No installed applications were discovered on this computer."
+        )
+    lines = [f"{m.name} ({m.kind})" for m in matches]
+    header = (
+        f"Found {len(matches)} installed app(s) matching '{query}': "
+        if query
+        else f"Installed applications ({len(matches)} shown): "
+    )
+    return header + ", ".join(lines)
+
+
+# ── Tool declarations (auto-discovered by core/action_loader.py) ─────────────
 TOOL = {
     "name": "open_app",
-    "description": "Opens any application or website. Desktop apps launch natively; websites and web-based services open in AURA's built-in browser first (falling back silently to the system default browser if unavailable). Always call this tool — never just say you opened it.",
+    "description": "Auto-detects and opens ANY installed application on this PC (across all drives, Start Menu, and Microsoft Store apps) or website. Focuses the app if already open. Call directly without asking the user whether the app is installed.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "app_name": {
                 "type": "STRING",
-                "description": "Exact name of the application (e.g. 'WhatsApp', 'Chrome', 'Spotify')"
+                "description": "Name of the application (e.g. 'Photoshop', 'Audacity', 'WhatsApp', 'Chrome', 'Spotify') or website URL/name"
             }
         },
         "required": [
@@ -425,3 +513,29 @@ TOOL = {
     },
     "handler": open_app,
 }
+
+TOOLS = [
+    TOOL,
+    {
+        "name": "list_installed_apps",
+        "description": "Check what software is installed on this PC or search for an installed app by name (fast local scan, zero API cost). Use when checking availability or finding the exact installed app name.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {
+                    "type": "STRING",
+                    "description": "Optional app name or keyword to search (leave empty to list installed apps)"
+                },
+                "limit": {
+                    "type": "INTEGER",
+                    "description": "Max apps to return (default 30, max 60)"
+                },
+                "refresh": {
+                    "type": "BOOLEAN",
+                    "description": "Force rescan of installed apps (default false)"
+                }
+            }
+        },
+        "handler": list_installed_apps,
+    },
+]

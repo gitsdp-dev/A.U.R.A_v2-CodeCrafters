@@ -32,14 +32,37 @@ class KeyboardMouseFallback:
     def type_text(self, text: str) -> ActionResult:
         def _do() -> ActionResult:
             try:
+                import time
                 import pyautogui
 
                 pyautogui.FAILSAFE = True
-                pyautogui.write(str(text), interval=0.01)
+                payload = str(text)
+                if payload.isascii() and "\n" not in payload and len(payload) <= 80:
+                    pyautogui.write(payload, interval=0.01)
+                    channel = "physical_keyboard"
+                else:
+                    try:
+                        import pyperclip
+
+                        prev = pyperclip.paste()
+                        try:
+                            pyperclip.copy(payload)
+                            time.sleep(0.04)
+                            pyautogui.hotkey("ctrl", "v")
+                            time.sleep(0.04)
+                            channel = "physical_clipboard_paste"
+                        finally:
+                            try:
+                                pyperclip.copy(prev)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pyautogui.write(payload, interval=0.01)
+                        channel = "physical_keyboard"
                 return ActionResult(
                     ok=True,
-                    channel="physical_keyboard",
-                    detail=f"Typed {len(text)} chars",
+                    channel=channel,
+                    detail=f"Typed {len(payload)} chars",
                 )
             except Exception as exc:
                 return ActionResult(ok=False, channel="physical_keyboard", error=str(exc))

@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from .safety import redact_confidential_text
+
 _ROLE_NAMES = {
     "button": "btn", "checkbox": "check", "combobox": "combo",
     "dialog": "dialog", "link": "link", "listitem": "item",
@@ -53,6 +55,7 @@ class Observation:
     fingerprint: str
     app: str = ""
     window_id: str = ""
+    window_title: str = ""
 
 
 def _walk(tree: Any):
@@ -150,10 +153,12 @@ def compress_snapshot(
             continue
         seen.add(identity)
         order += 1
+        safe_name = redact_confidential_text(name)[:40]
+        safe_value = "" if role_name in {"password", "passwordbox", "securetext"} else redact_confidential_text(value)[:40]
         candidates.append((_rank(node, goal_words), -order, {
             "role": role,
-            "name": name[:40],
-            "value": value[:40],
+            "name": safe_name,
+            "value": safe_value,
             "ref": ref,
             "states": tuple(sorted(state_names)),
         }))
@@ -191,6 +196,8 @@ def compress_snapshot(
         refs[number] = element.ref
         elements[number] = element
     text = "<OBS>\n" + "\n".join(lines) + "\n</OBS>"
+    window_obj = data.get("window")
+    window_title = _node_text(window_obj, "title") if isinstance(window_obj, dict) else ""
     return Observation(
         text=text,
         refs=refs,
@@ -198,4 +205,5 @@ def compress_snapshot(
         fingerprint=_fingerprint(tree),
         app=_node_text(data, "app"),
         window_id=str(data.get("window_id") or ""),
+        window_title=redact_confidential_text(window_title)[:80],
     )

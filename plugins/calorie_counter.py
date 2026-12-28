@@ -65,16 +65,27 @@ def _config() -> dict:
 
 
 def _open_camera():
+    from core.camera import is_camera_paused
+    if is_camera_paused():
+        return None
     index = int(_config().get("camera_index", 0))
     indices = tuple(dict.fromkeys((index, 0, 1, 2, 3, 4, 5)))
     for camera_index in indices:
+        if is_camera_paused():
+            return None
         cap = cv2.VideoCapture(camera_index)
         if not cap.isOpened():
             cap.release()
             continue
         for _ in range(6):
+            if is_camera_paused():
+                cap.release()
+                return None
             cap.read()
         ok, frame = cap.read()
+        if is_camera_paused():
+            cap.release()
+            return None
         if ok and frame is not None:
             return cap
         cap.release()
