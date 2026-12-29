@@ -115,3 +115,31 @@ def match_vision_intent(text: str, *, has_selected_file: bool = False) -> Vision
             remember_summary=remember,
         )
     return None
+
+
+_RE_COMPUTER_USE_ACTION = re.compile(
+    r"\b(?:"
+    r"(?:open|launch|start|go\s+to|switch\s+to|bring\s+up|maximi[sz]e|restore)\s+[^,;.]+?(?:,\s*|\s+(?:and|then|to)\s+)\S+|"
+    r"visit\s+(?:this\s+website|https?://|\S+\.\S+).*?\b(?:navigate|click|download|find|open|go\s+to|search|check|read)\b|"
+    r"(?:in|on)\s+(?:the\s+)?[A-Za-z][A-Za-z0-9 ._-]{1,30},\s+(?:click|open|find|search|play|send|navigate|scroll|inspect|fix|remove|edit|download|organi[sz]e|change|select|switch|check)\b|"
+    r"find\s+(?:a|the)\s+(?:particular\s+)?setting\s+in\s+(?:windows|settings)|"
+    r"use\s+vision\s+to\s+.+|"
+    r"visually\s+(?:navigate|click|operate|control|interact|find|open|play|search|inspect)\s+.+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def match_computer_use_intent(text: str) -> str | None:
+    """Return the cleaned objective if *text* asks for multi-step visual computer use.
+
+    Works universally across ANY desktop app, browser, or website (not limited
+    to any single app). Leaves simple single-step commands (like 'open Chrome'
+    or 'what's on my screen') on A.U.R.A.'s faster dedicated handlers.
+    """
+    raw = (text or "").strip()
+    if not raw or raw.startswith("["):
+        return None
+    if _RE_COMPUTER_USE_ACTION.search(raw):
+        return raw
+    return None

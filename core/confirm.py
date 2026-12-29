@@ -288,12 +288,19 @@ def pending_info() -> Optional[dict[str, Any]]:
 
 
 _VOICE_APPROVE_RE = re.compile(
-    r"\b(?:yes|yeah|yep|yup|confirm|approved?|go ahead|do it|ok|okay|sure|proceed|allow|authorize|authorise)\b",
+    r"\b(?:yes|yeah|yep|yup|confirm(?:ed)?|approv(?:e|ed|ing)(?:\s+(?:it|this|that))?|"
+    r"go\s+ahead(?:\s+and\s+do\s+it)?|do\s+it|ok|okay|sure|proceed|"
+    r"allow(?:\s+(?:it|this|that))?|grant(?:\s+permission)?|give\s+permission|"
+    r"permission\s+granted|accept(?:\s+(?:it|this|that))?|authorize|authorise|you\s+may\s+proceed|"
+    r"go\s+for\s+it|sounds\s+good|fine\s+do\s+it)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_APPROVE_RE = re.compile(
-    r"\b(?:confirm(?:ed)?|approved?|authorize|authorise|you have permission|"
-    r"permission granted|go ahead|proceed|yes,?\s+(?:confirm|proceed|go ahead|do it|allow|send|delete|create))\b",
+    r"\b(?:confirm(?:ed)?|approv(?:e|ed)(?:\s+(?:it|this|that))?|"
+    r"allow(?:\s+(?:it|this|that))?|grant\s+permission|give\s+permission|"
+    r"authorize|authorise|you\s+have\s+permission|permission\s+granted|"
+    r"you\s+may\s+proceed|go\s+ahead|go\s+for\s+it|proceed|"
+    r"yes,?\s+(?:confirm|approve|proceed|go\s+ahead|do\s+it|allow|send|delete|create))\b",
     re.IGNORECASE,
 )
 _BARE_AFFIRMATIVE_RE = re.compile(
@@ -301,7 +308,10 @@ _BARE_AFFIRMATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _VOICE_DENY_RE = re.compile(
-    r"\b(?:no|nope|cancel|stop|deny|denied|don't|do not|abort|never\s*mind|reject|decline)\b",
+    r"\b(?:no|nope|cancel(?:\s+(?:it|this|that))?|stop(?:\s+it)?|"
+    r"deny(?:\s+(?:it|this|that))?|denied|don't(?:\s+do\s+it)?|do\s+not(?:\s+do\s+it)?|"
+    r"abort|never\s*mind|reject(?:\s+(?:it|this|that))?|decline(?:\s+(?:it|this|that))?|"
+    r"refuse|block(?:\s+it)?)\b",
     re.IGNORECASE,
 )
 
@@ -350,7 +360,15 @@ def try_resolve_voice(
         return None
 
     denied = bool(_VOICE_DENY_RE.search(text))
-    approved = bool(_VOICE_APPROVE_RE.search(text))
+    # Strip negated verbs ("don't do it", "do not proceed") so they read as clean
+    # denials rather than colliding with approval verbs as ambiguous.
+    cleaned_for_approve = re.sub(
+        r"\b(?:don'?t|do\s+not|never)\s+(?:do\s+it|approve|allow|proceed|confirm|go\s+ahead)\b",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    approved = bool(_VOICE_APPROVE_RE.search(cleaned_for_approve))
 
     # Ambiguous utterance containing both yes and no cues -> never approve
     if denied and approved:

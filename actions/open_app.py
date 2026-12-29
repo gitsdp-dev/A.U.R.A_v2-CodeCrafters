@@ -194,16 +194,8 @@ def _website_url(value: str) -> str | None:
 
 def _focus_hwnd_windows(hwnd: int) -> bool:
     try:
-        import win32con
-        import win32gui
-
-        if not hwnd or not win32gui.IsWindow(hwnd):
-            return False
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.BringWindowToTop(hwnd)
-        win32gui.SetForegroundWindow(hwnd)
-        return True
+        from core.window_control import restore_and_focus_hwnd
+        return restore_and_focus_hwnd(hwnd, maximize=True)
     except Exception:
         return False
 

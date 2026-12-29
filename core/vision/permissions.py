@@ -86,8 +86,14 @@ class VisionPermissionManager:
                 f"{cap_name} is disabled in Settings -> Permissions."
             )
 
-        ask_every_time = bool(cfg.get("ask_every_time", True))
-        remember_session = bool(cfg.get("remember_for_session", False)) and not ask_every_time
+        ask_every_time = bool(cfg.get("ask_every_time", False))
+        remember_session = bool(cfg.get("remember_for_session", True)) and not ask_every_time
+
+        # Generic screen/file observation requested directly by the user runs
+        # seamlessly unless the user explicitly enabled ask_every_time.
+        # Physical camera capture still asks once per session by default.
+        if not ask_every_time and capability in (VisionCapability.SCREEN, VisionCapability.FILE):
+            return True
 
         if remember_session and self.has_session_grant(capability):
             return True

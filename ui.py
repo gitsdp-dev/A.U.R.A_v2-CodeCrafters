@@ -6897,18 +6897,36 @@ class PermissionsOverlay(QWidget):
         self._v_scr.setChecked(bool(vcfg.get("screen_enabled", True)))
         self._v_fil = QCheckBox("File / image / PDF analysis")
         self._v_fil.setChecked(bool(vcfg.get("file_enabled", True)))
+        self._v_cloud = QCheckBox("Allow Cloud Vision (send RAM screenshots to Gemini API)")
+        self._v_cloud.setChecked(bool(vcfg.get("cloud_vision_enabled", True)))
+        self._v_cloud.setToolTip(
+            "Screenshots stay in RAM locally and are not saved to disk. "
+            "When enabled, compressed frames are sent to Google's Gemini API using your API key."
+        )
+        self._v_cu = QCheckBox("Autonomous Vision Computer Use")
+        self._v_cu.setChecked(bool(vcfg.get("computer_use_enabled", True)))
         self._v_ask = QCheckBox("Ask every time before capturing (safest)")
         self._v_ask.setChecked(bool(vcfg.get("ask_every_time", True)))
         self._v_rem = QCheckBox("Remember permission for this session")
         self._v_rem.setChecked(bool(vcfg.get("remember_for_session", False)))
 
-        for chk in (self._v_cam, self._v_scr, self._v_fil, self._v_ask, self._v_rem):
+        for chk in (self._v_cam, self._v_scr, self._v_fil, self._v_cloud, self._v_cu, self._v_ask, self._v_rem):
             chk.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
             root.addWidget(chk)
+
+        v_note = QLabel(
+            "Privacy: screenshots stay in RAM during normal use (no disk saving). "
+            "Cloud Vision transmits frames to Google Gemini under your API key."
+        )
+        v_note.setWordWrap(True)
+        v_note.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; font-size: 9px;")
+        root.addWidget(v_note)
 
         self._v_cam.toggled.connect(lambda _v: self._save_vision_prefs())
         self._v_scr.toggled.connect(lambda _v: self._save_vision_prefs())
         self._v_fil.toggled.connect(lambda _v: self._save_vision_prefs())
+        self._v_cloud.toggled.connect(lambda _v: self._save_vision_prefs())
+        self._v_cu.toggled.connect(lambda _v: self._save_vision_prefs())
         self._v_ask.toggled.connect(self._on_vision_ask_toggled)
         self._v_rem.toggled.connect(self._on_vision_remember_toggled)
 
@@ -6965,6 +6983,8 @@ class PermissionsOverlay(QWidget):
             "camera_enabled": self._v_cam.isChecked(),
             "screen_enabled": self._v_scr.isChecked(),
             "file_enabled": self._v_fil.isChecked(),
+            "cloud_vision_enabled": self._v_cloud.isChecked(),
+            "computer_use_enabled": self._v_cu.isChecked(),
             "ask_every_time": self._v_ask.isChecked(),
             "remember_for_session": self._v_rem.isChecked(),
         })
@@ -17038,6 +17058,7 @@ class MainWindow(QMainWindow):
     _vision_indicator_sig = pyqtSignal(str, bool)
     _vision_result_sig = pyqtSignal(str, str, str)
     _vision_preview_sig = pyqtSignal(bytes, str, object)
+    _vision_session_sig = pyqtSignal(object)
     _notification_read_sig = pyqtSignal(str)
     _notification_command_sig = pyqtSignal(str)
     _system_panel_sig = pyqtSignal(str)
@@ -17361,6 +17382,7 @@ class MainWindow(QMainWindow):
         self._vision_indicator_sig.connect(self._on_vision_indicator)
         self._vision_result_sig.connect(self._on_vision_result)
         self._vision_preview_sig.connect(self._on_vision_preview)
+        self._vision_session_sig.connect(self._on_vision_session_update)
         self._vision_pill = self._build_vision_pill()
         self._vision_pulse_state = False
         self._vision_pulse_timer = QTimer(self)
@@ -21086,6 +21108,23 @@ class MainWindow(QMainWindow):
         self._vision_pill_lbl.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
         lay.addWidget(self._vision_pill_lbl)
 
+        self._vision_pause_btn = QPushButton("PAUSE")
+        self._vision_pause_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._vision_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._vision_pause_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(255, 190, 60, 28);
+                color: #e6b74f;
+                border: 1px solid #e6b74f;
+                border-radius: 0px;
+                padding: 2px 8px;
+            }}
+            QPushButton:hover {{ background: rgba(255, 190, 60, 80); color: #ffffff; }}
+        """)
+        self._vision_pause_btn.clicked.connect(self._toggle_vision_pause_clicked)
+        self._vision_pause_btn.hide()
+        lay.addWidget(self._vision_pause_btn)
+
         stop_btn = QPushButton("✕ STOP")
         stop_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
         stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -21103,6 +21142,51 @@ class MainWindow(QMainWindow):
         lay.addWidget(stop_btn)
         pill.hide()
         return pill
+
+    def _toggle_vision_pause_clicked(self) -> None:
+        try:
+            from core.vision.session_manager import get_vision_session_manager
+            mgr = get_vision_session_manager()
+            sess = mgr.active_session()
+            if sess is not None and sess.is_paused:
+                mgr.resume_active()
+                self._vision_pause_btn.setText("PAUSE")
+            elif sess is not None:
+                mgr.pause_active()
+                self._vision_pause_btn.setText("RESUME")
+        except Exception:
+            pass
+
+    def _on_vision_session_update(self, snapshot: object) -> None:
+        if not isinstance(snapshot, dict):
+            return
+        status = str(snapshot.get("status") or "idle")
+        step = int(snapshot.get("step_count") or 0)
+        max_steps = int(snapshot.get("max_steps") or 0)
+        action = str(snapshot.get("current_action") or "").strip()
+        if status in {"completed", "unverified", "cancelled", "failed", "idle"}:
+            self._vision_pause_btn.hide()
+            self._vision_pause_btn.setText("PAUSE")
+            self._on_vision_indicator("", False)
+            return
+        self._vision_pause_btn.show()
+        self._vision_pause_btn.setText("RESUME" if snapshot.get("paused") else "PAUSE")
+        tag = "PAUSED" if snapshot.get("paused") else status.upper().replace("_", " ")
+        detail = f"VISION {tag}"
+        if max_steps > 0:
+            detail += f" {step}/{max_steps}"
+        if action:
+            detail += f" · {action[:34]}"
+        self._vision_pill_base = detail
+        self._vision_pill_lbl.setText(f"● {detail}")
+        self._vision_pill.adjustSize()
+        cw = self.centralWidget()
+        x = max(12, (cw.width() - self._vision_pill.width()) // 2)
+        self._vision_pill.move(x, 66)
+        self._vision_pill.show()
+        self._vision_pill.raise_()
+        if not self._vision_pulse_timer.isActive():
+            self._vision_pulse_timer.start()
 
     def _pulse_vision_pill(self) -> None:
         self._vision_pulse_state = not self._vision_pulse_state
@@ -21133,7 +21217,15 @@ class MainWindow(QMainWindow):
             get_vision_service().stop_active()
         except Exception:
             pass
+        try:
+            from core.vision.session_manager import get_vision_session_manager
+            get_vision_session_manager().stop_all("Stopped from HUD pill.")
+        except Exception:
+            pass
         self.stop_camera_stream()
+        if hasattr(self, "_vision_pause_btn"):
+            self._vision_pause_btn.hide()
+            self._vision_pause_btn.setText("PAUSE")
         self._on_vision_indicator("", False)
         self._log_sig.emit("SYS: Vision capture stopped.")
 
@@ -23711,6 +23803,10 @@ class AuraUI:
     def show_vision_indicator(self, mode: str, active: bool) -> None:
         """Thread-safe: show or hide the pulsing live capture HUD pill."""
         self._win._vision_indicator_sig.emit(str(mode or ""), bool(active))
+
+    def update_vision_session(self, snapshot: dict) -> None:
+        """Thread-safe: update HUD pill with autonomous vision computer-use state."""
+        self._win._vision_session_sig.emit(dict(snapshot or {}))
 
     def show_vision_result(self, title: str, text: str, image_hash: str = "") -> None:
         """Thread-safe: display vision output with Copy / Save as note / Follow-up."""

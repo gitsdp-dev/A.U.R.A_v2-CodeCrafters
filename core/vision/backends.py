@@ -156,6 +156,20 @@ class GeminiVisionBackend(VisionBackend):
         task: VisionTaskType = VisionTaskType.GENERAL,
         timeout_s: float = 30.0,
     ) -> VisionResult:
+        try:
+            from core.vision.privacy_manager import get_privacy_manager
+            if not get_privacy_manager().is_cloud_vision_enabled():
+                return VisionResult(
+                    ok=False,
+                    task=task,
+                    backend=self.name,
+                    model="",
+                    summary="",
+                    error="Cloud vision is disabled in Vision Permissions. Screenshot was not sent to Gemini.",
+                    image_hash=image.sha256,
+                )
+        except Exception:
+            pass
         if not self.is_available():
             return VisionResult(
                 ok=False,

@@ -1016,15 +1016,35 @@ def get_vision_config() -> dict:
     cfg = load_api_keys().get("vision")
     if not isinstance(cfg, dict):
         cfg = {}
-    ask_every_time = bool(cfg.get("ask_every_time", True))
-    remember_for_session = bool(cfg.get("remember_for_session", False)) and not ask_every_time
+    # Default to seamless operation: do not interrupt routine screen/file tasks
+    # with per-step permission dialogs. Consequential/public/irreversible actions
+    # (git commit/push, posting videos, sending messages, deleting files, payments,
+    # security changes) always remain gated inside VisionActionValidator.
+    ask_every_time = bool(cfg.get("ask_every_time", False))
+    remember_for_session = bool(cfg.get("remember_for_session", True)) and not ask_every_time
+    try:
+        max_steps = max(1, min(60, int(cfg.get("computer_use_max_steps", 20))))
+    except (TypeError, ValueError):
+        max_steps = 20
+    try:
+        timeout_s = max(10, min(900, int(cfg.get("computer_use_timeout_s", 180))))
+    except (TypeError, ValueError):
+        timeout_s = 180
     return {
         "camera_enabled": bool(cfg.get("camera_enabled", True)),
         "screen_enabled": bool(cfg.get("screen_enabled", True)),
         "file_enabled": bool(cfg.get("file_enabled", True)),
         "ask_every_time": ask_every_time,
         "remember_for_session": remember_for_session,
-        "preview_before_send": bool(cfg.get("preview_before_send", True)),
+        "preview_before_send": bool(cfg.get("preview_before_send", False)),
+        "cloud_vision_enabled": bool(cfg.get("cloud_vision_enabled", True)),
+        "vision_model": str(cfg.get("vision_model", "") or "").strip(),
+        "computer_use_enabled": bool(cfg.get("computer_use_enabled", True)),
+        "computer_use_max_steps": max_steps,
+        "computer_use_timeout_s": timeout_s,
+        "save_diagnostic_screenshots": bool(cfg.get("save_diagnostic_screenshots", False)),
+        "redact_sensitive_fields": bool(cfg.get("redact_sensitive_fields", True)),
+        "emergency_stop_hotkey": str(cfg.get("emergency_stop_hotkey", "ctrl+alt+shift+x") or "ctrl+alt+shift+x").strip().lower(),
     }
 
 

@@ -77,6 +77,7 @@ _REVERSIBLE_TOOLS = frozenset({
     "open_app",
     "app_launcher_tool",
     "screen_agent",
+    "vision_computer_use",
 })
 
 

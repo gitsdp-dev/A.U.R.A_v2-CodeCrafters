@@ -98,17 +98,17 @@ def test_permission_session_grant_when_remember_enabled():
     broker = _FakeBroker(ConfirmationDecision.APPROVE)
     mgr = VisionPermissionManager(
         config_loader=lambda: {
-            "screen_enabled": True,
+            "camera_enabled": True,
             "ask_every_time": False,
             "remember_for_session": True,
         },
         broker_provider=lambda: broker,
     )
-    assert mgr.ensure_allowed(VisionCapability.SCREEN, source_label="Screen", task_label="vqa")
-    assert mgr.ensure_allowed(VisionCapability.SCREEN, source_label="Screen", task_label="vqa")
+    assert mgr.ensure_allowed(VisionCapability.CAMERA, source_label="Webcam", task_label="vqa")
+    assert mgr.ensure_allowed(VisionCapability.CAMERA, source_label="Webcam", task_label="vqa")
     assert len(broker.plans) == 1
     mgr.clear_session_grants()
-    assert mgr.ensure_allowed(VisionCapability.SCREEN, source_label="Screen", task_label="vqa")
+    assert mgr.ensure_allowed(VisionCapability.CAMERA, source_label="Webcam", task_label="vqa")
     assert len(broker.plans) == 2
 
 

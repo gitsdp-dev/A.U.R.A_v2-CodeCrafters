@@ -962,6 +962,14 @@ class AuraLive:
         self.ui.ptt_hold          = self._on_ptt
         self.ui.on_text_command   = self._on_text_command
         self.ui.on_voice_text     = self._on_voice_text
+        try:
+            from core.confirmation import get_confirmation_broker
+            _broker = get_confirmation_broker()
+            if _broker is not None:
+                _broker.speak_provider = self.speak
+                _broker.before_present = self.ui.show_main_window
+        except Exception:
+            pass
         self.ui.on_system_control_action = self.handle_system_control_action
         self.ui.on_remote_clicked = self._make_remote_key
         self.ui.on_interrupt      = self.interrupt
@@ -1283,8 +1291,9 @@ class AuraLive:
         self._wake_main_hud()
         self.ui.write_log(f"{self._asst_name}: {YOU_UP_REPLY}")
         self._local_first_audio_pending = False
-        if self._turn_done_event is not None:
-            self._turn_done_event.clear()
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.clear()
         self.set_speaking(True)
         spoken = await self._local_speak_sentence(YOU_UP_REPLY)
         if self._turn_done_event is not None:
@@ -1315,8 +1324,9 @@ class AuraLive:
         self._wake_main_hud()
         self.ui.write_log(f"{self._asst_name}: {DADDYS_HOME_REPLY}")
         self._local_first_audio_pending = False
-        if self._turn_done_event is not None:
-            self._turn_done_event.clear()
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.clear()
         self.set_speaking(True)
         spoken = await self._local_speak_sentence(DADDYS_HOME_REPLY)
         if self._turn_done_event is not None:
@@ -1360,8 +1370,9 @@ class AuraLive:
         session = self.session
         if session is None or self._session_end_event.is_set():
             return
-        if self._turn_done_event is not None:
-            self._turn_done_event.clear()
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.clear()
         self.set_speaking(True)
         try:
             await session.send_client_content(
@@ -1701,10 +1712,7 @@ class AuraLive:
 
         async def _say():
             try:
-                await self.session.send_client_content(
-                    turns={"role": "user", "parts": [{"text": instruction}]},
-                    turn_complete=True,
-                )
+                await self._dispatch_live_text(self.session, instruction)
             except Exception as e:
                 print(f"[PluginSay] {e}")
 
@@ -2045,6 +2053,8 @@ class AuraLive:
                 "AURA is reconnecting and can't accept a text request yet."
             )
             return
+        self._interrupted = False
+        self._turn_spoke_before_tool = False
         self._set_background_state(
             "PROCESSING", "typed follow-up was submitted"
         )
@@ -2060,10 +2070,7 @@ class AuraLive:
                 self._watch_background_live_response(text)
             )
         try:
-            await self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True,
-            )
+            await self._dispatch_live_text(self.session, text)
         except Exception as exc:
             self._finish_background_response_watch()
             self.ui.write_log(f"SYS: Background text request failed: {exc}")
@@ -2131,7 +2138,13 @@ class AuraLive:
             return
         try:
             from core.confirm import last_voice_note, try_resolve_voice as _try_resolve_voice_confirm
-            _voice_confirm = _try_resolve_voice_confirm(text, source="user_voice" if log_user else "user_text")
+            _src = "user_voice" if log_user else "user_text"
+            _voice_confirm = _try_resolve_voice_confirm(text, source=_src)
+            if _voice_confirm is None:
+                from core.confirmation import get_confirmation_broker
+                _br = get_confirmation_broker()
+                if _br is not None:
+                    _voice_confirm = _br.try_resolve_voice(text, source=_src)
             if _voice_confirm is not None:
                 msg = "Confirmed." if _voice_confirm == "approved" else "Cancelled."
                 self.ui.write_log(f"SYS: Voice confirmation {_voice_confirm}.")
@@ -2177,6 +2190,20 @@ class AuraLive:
                  "response": None, "session_memory": None},
             )
             self.ui.write_log("SYS: Screen Agent task finished.")
+            if result:
+                await self._local_speak_sentence(str(result)[:320])
+            return
+        from core.vision.intents import match_computer_use_intent
+        _cu_goal = match_computer_use_intent(text)
+        if _cu_goal:
+            result = await asyncio.to_thread(
+                self._action_registry.run,
+                "vision_computer_use",
+                {"action": "run", "goal": _cu_goal},
+                {"player": self.ui, "speak": self.speak,
+                 "response": None, "session_memory": None},
+            )
+            self.ui.write_log("SYS: Vision computer-use task finished.")
             if result:
                 await self._local_speak_sentence(str(result)[:320])
             return
@@ -2727,6 +2754,19 @@ class AuraLive:
         return url, key, f"{url}/auto-login?key={key}", manual
 
     def _on_text_command(self, text: str):
+        try:
+            self._on_text_command_impl(text)
+        except Exception as exc:
+            print(f"[AURA] ❌ Text command handler crashed: {exc}")
+            traceback.print_exc()
+            try:
+                self.ui.write_log(f"ERR: Could not process text command ({exc}).")
+                if not self._background_idle_mode and not getattr(self.ui, "muted", False):
+                    self.ui.set_state("LISTENING")
+            except Exception:
+                pass
+
+    def _on_text_command_impl(self, text: str):
         if is_daddys_home_phrase(text):
             self._handle_daddys_home_command()
             return
@@ -2782,7 +2822,9 @@ class AuraLive:
         # [AURA-FEATURE: advanced-vision]
         from core.vision.intents import match_vision_intent
         from core.vision.service import get_vision_service
-        _cur_file = self.ui.current_file() or ""
+        _cur_file = (
+            self.ui.current_file() if callable(getattr(self.ui, "current_file", None)) else ""
+        ) or ""
         _vision_intent = match_vision_intent(text, has_selected_file=bool(_cur_file))
         if _vision_intent is not None:
             def _run_vision():
@@ -2815,6 +2857,25 @@ class AuraLive:
                 daemon=True,
             ).start()
             return
+        # [AURA-FEATURE: vision-computer-use]
+        from core.vision.intents import match_computer_use_intent
+        _cu_goal = match_computer_use_intent(text)
+        if _cu_goal:
+            self.ui.write_log("SYS: Starting A.U.R.A. Vision task…")
+            def _run_vision_cu():
+                out = self._action_registry.run(
+                    "vision_computer_use",
+                    {"action": "run", "goal": _cu_goal},
+                    {"player": self.ui, "speak": self.speak,
+                     "response": None, "session_memory": None},
+                )
+                self.ui.write_log(f"SYS: Vision task finished — {str(out)[:220]}")
+            threading.Thread(
+                target=_run_vision_cu,
+                name="aura-vision-computer-use",
+                daemon=True,
+            ).start()
+            return
         if not self._loop:
             self._queue_pending_text_command(text)
             return
@@ -2829,6 +2890,11 @@ class AuraLive:
         try:
             from core.confirm import last_voice_note, try_resolve_voice as _try_resolve_voice_confirm
             _text_confirm = _try_resolve_voice_confirm(text, source="user_text")
+            if _text_confirm is None:
+                from core.confirmation import get_confirmation_broker
+                _br = get_confirmation_broker()
+                if _br is not None:
+                    _text_confirm = _br.try_resolve_voice(text, source="user_text")
             if _text_confirm is not None:
                 self.ui.write_log(f"SYS: Confirmation {_text_confirm}.")
                 return
@@ -2883,6 +2949,8 @@ class AuraLive:
                 self._queue_pending_text_command(text)
             return
         self._record_user_text_turn(text)
+        self._interrupted = False
+        self._turn_spoke_before_tool = False
         if not self._background_idle_mode:
             self.ui.set_state("THINKING")
         prompt_to_send = (
@@ -2915,14 +2983,65 @@ class AuraLive:
                 else:
                     await self._send_text_to_session(text, prompt_override=prompt_to_send)
 
-            asyncio.run_coroutine_threadsafe(_dispatch_gemini_or_orchestrate(), self._loop)
+            self._submit_text_coro(_dispatch_gemini_or_orchestrate(), text)
             return
         request = (
             self._send_background_text(prompt_to_send)
             if self._background_idle_mode
             else self._send_text_to_session(text, prompt_override=prompt_to_send)
         )
-        asyncio.run_coroutine_threadsafe(request, self._loop)
+        self._submit_text_coro(request, text)
+
+    def _submit_text_coro(self, coro, fallback_text: str) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            try:
+                coro.close()
+            except Exception:
+                pass
+            self._queue_pending_text_command(fallback_text)
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except Exception as exc:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            self.ui.write_log(f"ERR: Could not schedule text command ({exc}).")
+            self._queue_pending_text_command(fallback_text)
+            return
+
+        def _report_future_error(fut) -> None:
+            try:
+                exc = fut.exception()
+            except Exception:
+                return
+            if exc is not None:
+                print(f"[AURA] ❌ Text coroutine failed: {exc}")
+                self.ui.write_log(f"ERR: Text command failed ({exc}).")
+
+        future.add_done_callback(_report_future_error)
+
+    async def _dispatch_live_text(self, session, payload: str) -> None:
+        """Send typed text over the active Gemini Live session.
+
+        Prefers ``send_realtime_input(text=...)`` so text shares the same
+        realtime input channel as microphone audio (avoiding the interleaving
+        conflict between ``send_client_content`` and ``send_realtime_input``
+        documented for Gemini 3.1 Flash Live). Falls back to
+        ``send_client_content`` if the session does not accept realtime text.
+        """
+        if hasattr(session, "send_realtime_input"):
+            try:
+                await session.send_realtime_input(text=payload)
+                return
+            except (TypeError, AttributeError, ValueError):
+                pass
+        await session.send_client_content(
+            turns={"role": "user", "parts": [{"text": payload}]},
+            turn_complete=True,
+        )
 
     def _queue_pending_text_command(self, text: str) -> None:
         cleaned = (text or "").strip()
@@ -2962,11 +3081,13 @@ class AuraLive:
             self._queue_pending_text_command(text)
             return
         payload = prompt_override if prompt_override is not None else text
+        self._interrupted = False
+        self._turn_spoke_before_tool = False
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.clear()
         try:
-            await session.send_client_content(
-                turns={"role": "user", "parts": [{"text": payload}]},
-                turn_complete=True,
-            )
+            await self._dispatch_live_text(session, payload)
         except Exception as exc:
             print(f"[AURA] ❌ Text send failed: {exc}")
             self.ui.write_log(f"ERR: Could not send message to {self._asst_name} ({exc}).")
@@ -3413,6 +3534,11 @@ class AuraLive:
         from screen_agent import request_stop
 
         request_stop()
+        try:
+            from core.vision.session_manager import get_vision_session_manager
+            get_vision_session_manager().stop_all("Stopped by global interrupt.")
+        except Exception:
+            pass
         self.stop_notification_readout()
         self._interrupted = True
         if (
@@ -3609,15 +3735,18 @@ class AuraLive:
                 self._local_turn(text, log_user=False, record_user=False), self._loop
             )
             return
-        if not self._loop or not self.session:
+        loop = self._loop
+        session = self.session
+        if not loop or loop.is_closed() or not session:
             return
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
+        self._interrupted = False
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._dispatch_live_text(session, text),
+                loop,
+            )
+        except Exception as exc:
+            print(f"[AURA] speak() scheduling failed: {exc}")
 
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
@@ -4940,6 +5069,11 @@ class AuraLive:
                                 try:
                                     from core.confirm import last_voice_note, try_resolve_voice as _try_resolve_voice_confirm
                                     _voice_confirm = _try_resolve_voice_confirm(full_in, source="user_voice")
+                                    if _voice_confirm is None:
+                                        from core.confirmation import get_confirmation_broker
+                                        _br = get_confirmation_broker()
+                                        if _br is not None:
+                                            _voice_confirm = _br.try_resolve_voice(full_in, source="user_voice")
                                     if _voice_confirm is not None:
                                         self.ui.write_log(f"SYS: Voice confirmation {_voice_confirm}.")
                                     elif last_voice_note() == "bare_yes_insufficient_for_sensitive":
@@ -5488,8 +5622,9 @@ class AuraLive:
 
         self.ui.write_log(f"{self._asst_name}: {greeting}")
         self._local_first_audio_pending = False
-        if self._turn_done_event is not None:
-            self._turn_done_event.clear()
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.clear()
         self.set_speaking(True)
         spoken = await self._local_speak_sentence(greeting)
         if self._turn_done_event is not None:
@@ -5529,8 +5664,9 @@ class AuraLive:
             news_speech += f" Schedule: {cal_text}"
 
         self.ui.write_log(f"{self._asst_name}: {news_speech}")
-        if self._turn_done_event is not None:
-            self._turn_done_event.clear()
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.clear()
         self.set_speaking(True)
         spoken = await self._local_speak_sentence(news_speech)
         if self._turn_done_event is not None:

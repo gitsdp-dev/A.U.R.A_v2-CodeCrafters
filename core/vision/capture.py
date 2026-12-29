@@ -290,6 +290,227 @@ def load_file_for_vision(file_path: str | Path) -> VisionImage:
     )
 
 
+def get_virtual_screen_bounds() -> tuple[int, int, int, int]:
+    """Return ``(left, top, right_inclusive, bottom_inclusive)`` for the desktop."""
+    if _HAS_MSS:
+        try:
+            with mss.mss() as sct:
+                mon = sct.monitors[0]
+                left = int(mon.get("left", 0))
+                top = int(mon.get("top", 0))
+                width = max(1, int(mon.get("width", 1920)))
+                height = max(1, int(mon.get("height", 1080)))
+                return left, top, left + width - 1, top + height - 1
+        except Exception as exc:
+            LOGGER.debug("mss virtual bounds lookup failed: %s", type(exc).__name__)
+    try:
+        import pyautogui
+        w, h = pyautogui.size()
+        return 0, 0, max(1, int(w)) - 1, max(1, int(h)) - 1
+    except Exception:
+        return 0, 0, 1919, 1079
+
+
+def capture_desktop_frame(
+    *,
+    monitor_index: int = 1,
+    window_title: str = "",
+    cancel_event: threading.Event | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Capture the active desktop or window directly into an in-memory PIL Image.
+
+    Never writes screenshots to disk. Returns ``(pil_image, metadata)`` where
+    ``metadata`` contains ``origin_x``, ``origin_y``, ``width``, ``height``,
+    and ``label`` for exact coordinate mapping.
+    """
+    _check_cancelled(cancel_event)
+    if not _HAS_MSS:
+        raise CaptureUnavailableError(
+            "Screen capture requires 'mss'. Install it with: pip install mss"
+        )
+    try:
+        import PIL.Image
+    except ImportError as exc:
+        raise CaptureUnavailableError(
+            "Desktop frame capture requires 'pillow'. Install it with: pip install pillow"
+        ) from exc
+
+    region = None
+    label = f"Screen {monitor_index}"
+    if window_title and _HAS_GW:
+        try:
+            matches = [
+                w for w in gw.getWindowsWithTitle(window_title)
+                if getattr(w, "width", 0) > 40 and getattr(w, "height", 0) > 40
+            ]
+            if matches:
+                win = matches[0]
+                region = {
+                    "left": int(win.left),
+                    "top": int(win.top),
+                    "width": int(win.width),
+                    "height": int(win.height),
+                }
+                label = f"Window: {getattr(win, 'title', window_title)[:48]}"
+        except Exception as exc:
+            LOGGER.debug("Window lookup failed, falling back to monitor: %s", type(exc).__name__)
+
+    _check_cancelled(cancel_event)
+    with mss.mss() as sct:
+        monitors = sct.monitors
+        if region is None:
+            idx = monitor_index if 0 <= monitor_index < len(monitors) else (1 if len(monitors) > 1 else 0)
+            target = dict(monitors[idx])
+        else:
+            target = region
+        shot = sct.grab(target)
+        img = PIL.Image.frombytes("RGB", shot.size, shot.rgb)
+
+    _check_cancelled(cancel_event)
+    meta = {
+        "origin_x": int(target.get("left", 0)),
+        "origin_y": int(target.get("top", 0)),
+        "width": int(shot.width),
+        "height": int(shot.height),
+        "label": label,
+    }
+    return img, meta
+
+
+def get_active_window_info() -> dict[str, str]:
+    """Return ``{'title': ..., 'app': ...}`` for the current foreground window."""
+    title = ""
+    app_name = ""
+    if _HAS_GW:
+        try:
+            win = gw.getActiveWindow()
+            if win is not None:
+                title = str(getattr(win, "title", "") or "").strip()
+        except Exception:
+            pass
+    try:
+        import platform as _platform
+        if _platform.system() == "Windows":
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                if not title:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                        title = buf.value.strip()
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    try:
+                        import psutil
+                        app_name = str(psutil.Process(pid.value).name() or "").strip()
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return {"title": title[:180], "app": app_name[:80]}
+
+
+class DesktopCapturer:
+    """Reusable RAM-only desktop capturer holding one ``mss`` handle per session.
+
+    Reusing the handle avoids repeated Windows GDI/DXGI setup/teardown overhead
+    on every frame of an autonomous task loop. Always close via ``close()`` or
+    the context manager protocol.
+    """
+
+    def __init__(self) -> None:
+        self._sct: Any = None
+        self._lock = threading.Lock()
+
+    def _ensure_handle(self) -> Any:
+        if not _HAS_MSS:
+            raise CaptureUnavailableError(
+                "Screen capture requires 'mss'. Install it with: pip install mss"
+            )
+        if self._sct is None:
+            self._sct = mss.mss()
+        return self._sct
+
+    def grab(
+        self,
+        *,
+        monitor_index: int = 1,
+        window_title: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        _check_cancelled(cancel_event)
+        try:
+            import PIL.Image
+        except ImportError as exc:
+            raise CaptureUnavailableError(
+                "Desktop frame capture requires 'pillow'. Install it with: pip install pillow"
+            ) from exc
+
+        region = None
+        label = f"Screen {monitor_index}"
+        if window_title and _HAS_GW:
+            try:
+                matches = [
+                    w for w in gw.getWindowsWithTitle(window_title)
+                    if getattr(w, "width", 0) > 40 and getattr(w, "height", 0) > 40
+                ]
+                if matches:
+                    win = matches[0]
+                    region = {
+                        "left": int(win.left),
+                        "top": int(win.top),
+                        "width": int(win.width),
+                        "height": int(win.height),
+                    }
+                    label = f"Window: {getattr(win, 'title', window_title)[:48]}"
+            except Exception as exc:
+                LOGGER.debug("Window lookup failed, falling back to monitor: %s", type(exc).__name__)
+
+        _check_cancelled(cancel_event)
+        with self._lock:
+            sct = self._ensure_handle()
+            monitors = sct.monitors
+            if region is None:
+                idx = monitor_index if 0 <= monitor_index < len(monitors) else (1 if len(monitors) > 1 else 0)
+                target = dict(monitors[idx])
+            else:
+                target = region
+            shot = sct.grab(target)
+            img = PIL.Image.frombytes("RGB", shot.size, shot.rgb)
+
+        _check_cancelled(cancel_event)
+        active = get_active_window_info()
+        meta = {
+            "origin_x": int(target.get("left", 0)),
+            "origin_y": int(target.get("top", 0)),
+            "width": int(shot.width),
+            "height": int(shot.height),
+            "label": label,
+            "active_title": active["title"],
+            "active_app": active["app"],
+        }
+        return img, meta
+
+    def close(self) -> None:
+        with self._lock:
+            sct, self._sct = self._sct, None
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> DesktopCapturer:
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.close()
+
+
 def _blank_png_bytes() -> bytes:
     """Return a minimal 1x1 white JPEG/PNG in memory for text-only PDF fallback."""
     return (

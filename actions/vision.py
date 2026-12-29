@@ -84,6 +84,60 @@ def remember_vision_summary(parameters: dict, player=None) -> str:
     return svc.save_result_to_memory(last, key_hint=key_hint)
 
 
+def vision_computer_use(parameters: dict, player=None, speak=None) -> str:
+    """Run or control the universal autonomous visual computer-use loop."""
+    from core.vision.session_manager import get_vision_session_manager
+    from core.vision.task_loop import VisionTaskLoop
+
+    params = parameters if isinstance(parameters, dict) else {}
+    action = str(params.get("action") or "run").strip().lower()
+    mgr = get_vision_session_manager()
+
+    if action == "stop":
+        stopped = mgr.stop_all("Stopped via vision_computer_use tool.")
+        return "Active A.U.R.A. Vision session stopped." if stopped else "No active vision session to stop."
+    if action == "pause":
+        paused = mgr.pause_active()
+        return "Paused active A.U.R.A. Vision session." if paused else "No active vision session to pause."
+    if action == "resume":
+        resumed = mgr.resume_active()
+        return "Resumed A.U.R.A. Vision session." if resumed else "No paused vision session to resume."
+    if action == "status":
+        snap = mgr.get_status()
+        return (
+            f"status={snap.get('status', 'idle')} "
+            f"step={snap.get('step_count', 0)}/{snap.get('max_steps', 0)} "
+            f"action={snap.get('current_action', '')}"
+        )
+
+    goal = str(params.get("goal") or params.get("objective") or "").strip()
+    if not goal:
+        return "Provide a natural-language goal for visual computer use."
+
+    max_steps = params.get("max_steps")
+    timeout_s = params.get("timeout_s")
+    window_title = str(params.get("window_title") or "").strip()
+    try:
+        eff_max_steps = int(max_steps) if max_steps is not None else None
+    except (TypeError, ValueError):
+        eff_max_steps = None
+    try:
+        eff_timeout_s = float(timeout_s) if timeout_s is not None else None
+    except (TypeError, ValueError):
+        eff_timeout_s = None
+
+    loop = VisionTaskLoop(speak=speak)
+    result = loop.run(
+        goal,
+        max_steps=eff_max_steps,
+        timeout_s=eff_timeout_s,
+        window_title=window_title,
+        ui=player,
+        speak=speak,
+    )
+    return result.to_outcome()
+
+
 TOOLS = [
     {
         "name": "analyze_vision",
@@ -147,5 +201,42 @@ TOOLS = [
             },
         },
         "handler": remember_vision_summary,
+    },
+    {
+        "name": "vision_computer_use",
+        "description": (
+            "Universal autonomous visual computer-use engine. Operates any desktop "
+            "application, browser, website, editor, or Windows UI by observing the "
+            "screen in RAM, reasoning with the user's Gemini API key, executing "
+            "validated mouse/keyboard actions, verifying transitions, and stopping "
+            "for confirmation on consequential actions. Supports run, pause, resume, "
+            "stop, and status."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "One of: run (default), pause, resume, stop, status.",
+                },
+                "goal": {
+                    "type": "STRING",
+                    "description": "Natural-language task objective to accomplish on screen.",
+                },
+                "max_steps": {
+                    "type": "INTEGER",
+                    "description": "Optional max interaction steps (1-60).",
+                },
+                "timeout_s": {
+                    "type": "NUMBER",
+                    "description": "Optional wall-clock timeout in seconds (10-900).",
+                },
+                "window_title": {
+                    "type": "STRING",
+                    "description": "Optional window title fragment to focus observations on.",
+                },
+            },
+        },
+        "handler": vision_computer_use,
     },
 ]

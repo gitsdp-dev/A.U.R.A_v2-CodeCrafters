@@ -111,18 +111,18 @@ def _middle_elide(value: str, limit: int = 76) -> str:
     return f"{value[:left]}...{value[-(limit - left - 3):]}"
 
 
-_SANS = '"Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Inter", "Helvetica Neue", sans-serif'
-_MONO = '"Cascadia Mono", "Consolas", "SF Mono", "Menlo", monospace'
+_SANS = '"Courier New", "Cascadia Mono", "Consolas", monospace'
+_MONO = '"Cascadia Mono", "Consolas", "Courier New", monospace'
 
 _RISK_STYLE = {
-    RiskLevel.LOW: ("#62c995", "Low risk"),
-    RiskLevel.MEDIUM: ("#e6b74f", "Medium risk"),
-    RiskLevel.HIGH: ("#ef8b32", "High risk"),
-    RiskLevel.CRITICAL: ("#ed5d55", "Critical risk"),
+    RiskLevel.LOW: ("#00ff88", "LOW RISK"),
+    RiskLevel.MEDIUM: ("#ff9224", "MEDIUM RISK"),
+    RiskLevel.HIGH: ("#ff6b00", "HIGH RISK"),
+    RiskLevel.CRITICAL: ("#ff3355", "CRITICAL"),
 }
 
-_CARD_WIDTH = 500
-_SHADOW_MARGIN = 22
+_CARD_WIDTH = 520
+_SHADOW_MARGIN = 18
 _BODY_MAX_HEIGHT = 340
 
 
@@ -210,9 +210,11 @@ class ConfirmationDialog(QDialog):
         severe = plan.risk_level in (RiskLevel.HIGH, RiskLevel.CRITICAL)
         action_color = risk_color if severe else accent_color
 
-        self.setWindowTitle("A.U.R.A permission request")
+        self.setWindowTitle("A.U.R.A // PERMISSION REQUEST")
+        # Window (not Tool) + WindowStaysOnTopHint ensures the dialog floats above
+        # EVERY app on Windows even if A.U.R.A.'s main window was minimized.
         self.setWindowFlags(
-            Qt.WindowType.Tool
+            Qt.WindowType.Window
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.FramelessWindowHint
         )
@@ -222,15 +224,15 @@ class ConfirmationDialog(QDialog):
         self.setStyleSheet(self._build_stylesheet(accent_color, action_color, risk_color))
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(_SHADOW_MARGIN, _SHADOW_MARGIN - 8, _SHADOW_MARGIN, _SHADOW_MARGIN + 8)
+        outer.setContentsMargins(_SHADOW_MARGIN, _SHADOW_MARGIN - 6, _SHADOW_MARGIN, _SHADOW_MARGIN + 6)
         outer.setSpacing(0)
 
         card = QFrame()
         card.setObjectName("card")
         shadow = QGraphicsDropShadowEffect(card)
-        shadow.setBlurRadius(44)
-        shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 170))
+        shadow.setBlurRadius(36)
+        shadow.setOffset(0, 8)
+        shadow.setColor(QColor(accent_color.red(), accent_color.green(), accent_color.blue(), 85))
         card.setGraphicsEffect(shadow)
         outer.addWidget(card)
 
@@ -238,23 +240,29 @@ class ConfirmationDialog(QDialog):
         card_layout.setContentsMargins(0, 0, 0, 0)
         card_layout.setSpacing(0)
 
+        # Crisp A.U.R.A. top accent bar
+        top_bar = QFrame()
+        top_bar.setObjectName("topBar")
+        top_bar.setFixedHeight(3)
+        card_layout.addWidget(top_bar)
+
         # ── Header ──────────────────────────────────────────────────────
         header = QWidget()
         header_row = QHBoxLayout(header)
-        header_row.setContentsMargins(22, 20, 14, 16)
+        header_row.setContentsMargins(20, 16, 14, 14)
         header_row.setSpacing(14)
         header_row.addWidget(_RiskGlyph(risk_color, severe), 0, Qt.AlignmentFlag.AlignTop)
 
         heading = QVBoxLayout()
-        heading.setSpacing(2)
-        title = QLabel(_middle_elide(plan.title, 90))
+        heading.setSpacing(3)
+        subtitle = QLabel("// A.U.R.A. PERMISSION GATE")
+        subtitle.setObjectName("subtitle")
+        heading.addWidget(subtitle)
+        title = QLabel(_middle_elide(plan.title.upper(), 90))
         title.setObjectName("title")
         title.setWordWrap(True)
         title.setToolTip(plan.title)
         heading.addWidget(title)
-        subtitle = QLabel("A.U.R.A needs your permission")
-        subtitle.setObjectName("subtitle")
-        heading.addWidget(subtitle)
         header_row.addLayout(heading, 1)
 
         side = QVBoxLayout()
@@ -349,16 +357,21 @@ class ConfirmationDialog(QDialog):
 
         buttons = QHBoxLayout()
         buttons.setSpacing(10)
-        hint = QLabel("Esc to deny")
+        hint_text = (
+            'TYPE "CONFIRM" · ESC TO DENY'
+            if plan.risk_level is RiskLevel.CRITICAL
+            else 'SAY "APPROVE IT" / "DENY IT" · ESC'
+        )
+        hint = QLabel(hint_text)
         hint.setObjectName("hint")
         buttons.addWidget(hint)
         buttons.addStretch(1)
-        self.deny_button = QPushButton("Deny")
+        self.deny_button = QPushButton("DENY")
         self.deny_button.setObjectName("ghost")
         self.deny_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.deny_button.clicked.connect(self._deny)
         buttons.addWidget(self.deny_button)
-        self._approve_label = "Approve this once"
+        self._approve_label = "APPROVE"
         self.approve_button = QPushButton(self._approve_label)
         self.approve_button.setObjectName("primary")
         self.approve_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -387,66 +400,67 @@ class ConfirmationDialog(QDialog):
     def _build_stylesheet(accent: QColor, action: QColor, risk: QColor) -> str:
         sheet = """
         ConfirmationDialog { background: transparent; }
-        #card { background: #0b1014; border: 1px solid rgba(255, 255, 255, 28); border-radius: 14px; }
-        #card QLabel { background: transparent; color: #d5dce1; font-family: @SANS@; font-size: 13px; }
-        QLabel#title { color: #f4f7f9; font-size: 16px; font-weight: 600; }
-        QLabel#subtitle { color: #8a979f; font-size: 12px; }
-        QLabel#riskBadge { color: @RISK@; background: @RISK_BG@; border: 1px solid @RISK_LINE@;
-            border-radius: 10px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
-        QLabel#summary { color: #b9c3ca; line-height: 150%; }
-        QLabel#sectionLabel { color: #8a979f; font-size: 12px; font-weight: 600; }
-        QLabel#pathText { color: #cfd8de; font-family: @MONO@; font-size: 12px; }
-        QLabel#opText { color: #d5dce1; }
-        QLabel#factValue { color: #f0f4f6; font-weight: 600; }
-        QLabel#factLabel { color: #8a979f; font-size: 11px; }
-        QLabel#noticeTitle { color: #f0f4f6; font-weight: 600; }
-        QLabel#noticeText { color: #9aa6ad; font-size: 12px; }
-        QLabel#instruction { color: #e8edf0; }
-        QLabel#hint { color: #66737b; font-size: 12px; }
-        #inset { background: #10171c; border: 1px solid rgba(255, 255, 255, 18); border-radius: 10px; }
-        #dot { background: @ACCENT@; border-radius: 2px; }
-        #rule { background: rgba(255, 255, 255, 20); border: none; }
-        #cellRule { background: rgba(255, 255, 255, 20); border: none; }
-        #notice { background: #10171c; border: 1px solid rgba(255, 255, 255, 18); border-radius: 10px; }
+        #card { background: #070400; border: 1px solid @ACCENT@; border-radius: 0px; }
+        #topBar { background: @ACTION@; border: none; }
+        #card QLabel { background: transparent; color: #ffdcb0; font-family: @SANS@; font-size: 12px; }
+        QLabel#title { color: #fff6ec; font-size: 14px; font-weight: 700; letter-spacing: 0.6px; }
+        QLabel#subtitle { color: @ACCENT@; font-size: 10px; font-weight: 700; letter-spacing: 1.2px; }
+        QLabel#riskBadge { color: @RISK@; background: @RISK_BG@; border: 1px solid @RISK@;
+            border-radius: 0px; padding: 2px 8px; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; }
+        QLabel#summary { color: #ffdcb0; line-height: 145%; }
+        QLabel#sectionLabel { color: @ACCENT@; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
+        QLabel#pathText { color: #fff6ec; font-family: @MONO@; font-size: 11px; }
+        QLabel#opText { color: #ffdcb0; font-size: 11px; }
+        QLabel#factValue { color: #fff6ec; font-weight: 700; font-size: 12px; }
+        QLabel#factLabel { color: #8a5a34; font-size: 10px; letter-spacing: 0.6px; }
+        QLabel#noticeTitle { color: #fff6ec; font-weight: 700; font-size: 11px; }
+        QLabel#noticeText { color: #cf9a5c; font-size: 11px; }
+        QLabel#instruction { color: #fff6ec; font-size: 11px; }
+        QLabel#hint { color: #8a5a34; font-size: 10px; letter-spacing: 0.5px; }
+        #inset { background: #0e0700; border: 1px solid @ACCENT_LINE@; border-radius: 0px; }
+        #dot { background: @ACCENT@; border-radius: 0px; }
+        #rule { background: @ACCENT_LINE@; border: none; }
+        #cellRule { background: @ACCENT_LINE@; border: none; }
+        #notice { background: #0e0700; border: 1px solid @ACCENT_LINE@; border-radius: 0px; }
         #body, QScrollArea#scroll { background: transparent; border: none; }
         QScrollArea#scroll > QWidget#qt_scrollarea_viewport { background: transparent; }
-        QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }
-        QScrollBar::handle:vertical { background: rgba(255, 255, 255, 44); border-radius: 3px; min-height: 28px; }
-        QScrollBar::handle:vertical:hover { background: rgba(255, 255, 255, 80); }
+        QScrollBar:vertical { background: #070400; width: 6px; margin: 0px; }
+        QScrollBar::handle:vertical { background: @ACCENT_LINE@; border-radius: 0px; min-height: 24px; }
+        QScrollBar::handle:vertical:hover { background: @ACCENT@; }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-        QToolButton#close { background: transparent; color: #8a979f; border: none; border-radius: 6px;
-            font-size: 20px; min-width: 26px; min-height: 26px; }
-        QToolButton#close:hover { background: rgba(255, 255, 255, 22); color: #f4f7f9; }
-        QLineEdit { background: #10171c; color: #f4f7f9; border: 1px solid rgba(255, 255, 255, 40);
-            border-radius: 8px; padding: 8px 10px; font-family: @MONO@; font-size: 13px; }
+        QToolButton#close { background: transparent; color: #cf9a5c; border: 1px solid transparent; border-radius: 0px;
+            font-size: 18px; min-width: 24px; min-height: 24px; }
+        QToolButton#close:hover { border: 1px solid @ACCENT@; background: @ACCENT_BG@; color: #fff6ec; }
+        QLineEdit { background: #0e0700; color: #fff6ec; border: 1px solid @ACCENT_LINE@;
+            border-radius: 0px; padding: 7px 10px; font-family: @MONO@; font-size: 12px; }
         QLineEdit:focus { border: 1px solid @RISK@; }
-        QPushButton { font-family: @SANS@; font-size: 13px; font-weight: 600; border-radius: 8px;
-            min-height: 20px; padding: 7px 18px; }
-        QPushButton#ghost { background: rgba(255, 255, 255, 12); color: #e8edf0;
-            border: 1px solid rgba(255, 255, 255, 34); }
-        QPushButton#ghost:hover { background: rgba(255, 255, 255, 26); }
-        QPushButton#ghost:focus { border: 1px solid rgba(255, 255, 255, 120); }
+        QPushButton { font-family: @SANS@; font-size: 11px; font-weight: 700; letter-spacing: 0.9px; border-radius: 0px;
+            min-height: 22px; padding: 6px 16px; }
+        QPushButton#ghost { background: transparent; color: #ffdcb0;
+            border: 1px solid @ACCENT_LINE@; }
+        QPushButton#ghost:hover { background: @ACCENT_BG@; border: 1px solid @ACCENT@; color: #fff6ec; }
+        QPushButton#ghost:focus { border: 1px solid @ACCENT@; }
         QPushButton#outline { background: transparent; color: @ACCENT@; border: 1px solid @ACCENT_LINE@; }
-        QPushButton#outline:hover { background: @ACCENT_BG@; }
-        QPushButton#outline:disabled { color: #66737b; border: 1px solid rgba(255, 255, 255, 18); }
+        QPushButton#outline:hover { background: @ACCENT_BG@; border: 1px solid @ACCENT@; }
+        QPushButton#outline:disabled { color: #5a341a; border: 1px solid #3a2010; }
         QPushButton#primary { background: @ACTION@; color: @ON_ACTION@; border: 1px solid @ACTION@; }
         QPushButton#primary:hover { background: @ACTION_HOVER@; border: 1px solid @ACTION_HOVER@; }
-        QPushButton#primary:disabled { background: rgba(255, 255, 255, 12); color: #66737b;
-            border: 1px solid rgba(255, 255, 255, 18); }
+        QPushButton#primary:disabled { background: #1a0f05; color: #6e4526;
+            border: 1px solid #3a2010; }
         """
         tokens = {
             "@SANS@": _SANS,
             "@MONO@": _MONO,
             "@ACCENT@": accent.name(),
-            "@ACCENT_LINE@": _rgba(accent, 120),
-            "@ACCENT_BG@": _rgba(accent, 30),
+            "@ACCENT_LINE@": _rgba(accent, 110),
+            "@ACCENT_BG@": _rgba(accent, 42),
             "@ACTION@": action.name(),
             "@ACTION_HOVER@": action.lighter(115).name(),
             "@ON_ACTION@": _on_color(action),
             "@RISK@": risk.name(),
-            "@RISK_BG@": _rgba(risk, 30),
-            "@RISK_LINE@": _rgba(risk, 100),
+            "@RISK_BG@": _rgba(risk, 32),
+            "@RISK_LINE@": _rgba(risk, 110),
         }
         for token, value in tokens.items():
             sheet = sheet.replace(token, value)
@@ -674,6 +688,7 @@ class ConfirmationBroker(QObject):
     """Worker callers block on events; all Qt widgets are created on this object's GUI thread."""
 
     _requested = pyqtSignal(object)
+    _voice_resolved = pyqtSignal(object, object)
 
     def __init__(
         self,
@@ -681,11 +696,15 @@ class ConfirmationBroker(QObject):
         timeout: float = 60.0,
         audit_path: str | Path | None = None,
         accent_provider=None,
+        speak_provider=None,
+        before_present=None,
     ):
         super().__init__(parent)
         self.timeout = max(0.1, float(timeout))
         self.audit_path = Path(audit_path) if audit_path else Path(__file__).resolve().parents[1] / "memory" / "file_access_audit.jsonl"
         self.accent_provider = accent_provider
+        self.speak_provider = speak_provider
+        self.before_present = before_present
         self.accent = "#ff9224"
         self.enabled = True
         self._queue: deque[_PendingRequest] = deque()
@@ -694,9 +713,73 @@ class ConfirmationBroker(QObject):
         self._lock = threading.RLock()
         self._audit_lock = threading.Lock()
         self._requested.connect(self._enqueue, Qt.ConnectionType.QueuedConnection)
+        self._voice_resolved.connect(self._finish, Qt.ConnectionType.QueuedConnection)
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return self._active is not None and not self._active.event.is_set()
+
+    def try_resolve_voice(
+        self,
+        transcript: str,
+        *,
+        source: str = "user_voice",
+        trusted_context: bool = True,
+    ) -> str | None:
+        """Resolve an active permission dialog from natural spoken/typed phrases.
+
+        Accepts phrases similar to 'approve it', 'go ahead', 'allow it',
+        'yes do it', or 'deny it', 'don't do it', 'cancel'. CRITICAL risk plans
+        still require typing CONFIRM in the dialog.
+        """
+        with self._lock:
+            active = self._active
+        if active is None or active.event.is_set():
+            return None
+        if not trusted_context or str(source or "").strip().lower() not in {"user_voice", "user_text"}:
+            return None
+        if active.plan.risk_level is RiskLevel.CRITICAL:
+            return None
+
+        import re as _re
+        text = " ".join(str(transcript or "").split()).strip()
+        if not text:
+            return None
+
+        try:
+            from core.confirm import _BARE_AFFIRMATIVE_RE, _EXPLICIT_APPROVE_RE, _VOICE_APPROVE_RE, _VOICE_DENY_RE
+            denied = bool(_VOICE_DENY_RE.search(text))
+            cleaned_for_approve = _re.sub(
+                r"\b(?:don'?t|do\s+not|never)\s+(?:do\s+it|approve|allow|proceed|confirm|go\s+ahead)\b",
+                "",
+                text,
+                flags=_re.IGNORECASE,
+            )
+            approved = bool(_VOICE_APPROVE_RE.search(cleaned_for_approve))
+            explicit = bool(_EXPLICIT_APPROVE_RE.search(cleaned_for_approve))
+            bare = bool(_BARE_AFFIRMATIVE_RE.match(text))
+        except Exception:
+            denied = bool(_re.search(r"\b(?:no|nope|deny|cancel|stop|don't|reject|decline)\b", text, _re.I))
+            approved = bool(_re.search(r"\b(?:approve|allow|go\s+ahead|proceed|confirm|yes|do\s+it)\b", text, _re.I))
+            explicit = approved
+            bare = False
+
+        if denied and approved:
+            return None
+        if denied:
+            self._voice_resolved.emit(active, ConfirmationDecision.DENY)
+            return "denied"
+        if not approved:
+            return None
+        if len(text.split()) > 10 and not explicit:
+            return None
+        if active.plan.risk_level is RiskLevel.HIGH and bare and not explicit:
+            return None
+        self._voice_resolved.emit(active, ConfirmationDecision.APPROVE)
+        return "approved"
 
     def request_confirmation(
         self, plan: ConfirmationPlan, timeout: float | None = None
@@ -753,27 +836,72 @@ class ConfirmationBroker(QObject):
                 request.decision = ConfirmationDecision.DENY
                 request.event.set()
                 continue
-            self._active = request
+            with self._lock:
+                self._active = request
+            # If A.U.R.A. is minimized or hidden in the tray, restore/maximize it first.
+            if callable(self.before_present):
+                try:
+                    self.before_present()
+                except Exception:
+                    pass
             accent = self.accent_provider() if self.accent_provider is not None else self.accent
-            dialog = ConfirmationDialog(request.plan, accent=accent, parent=self.parent())
+            # Create as an independent top-level window (parent=None) so it floats
+            # reliably above EVERY application regardless of main-window state.
+            dialog = ConfirmationDialog(request.plan, accent=accent, parent=None)
             request.dialog = dialog
-            dialog.finished.connect(lambda _result, item=request: self._finish(item, item.dialog.decision))
+            dialog.finished.connect(
+                lambda _result, item=request: self._finish(
+                    item,
+                    item.dialog.decision if item.dialog is not None else ConfirmationDecision.DENY,
+                )
+            )
             remaining_ms = max(1, int((request.deadline - time.monotonic()) * 1000))
             QTimer.singleShot(remaining_ms, lambda item=request: self._finish(item, ConfirmationDecision.DENY))
             dialog.show()
             dialog.raise_()
             dialog.activateWindow()
+            try:
+                from core.window_control import make_hwnd_topmost, restore_and_focus_hwnd
+                hwnd = int(dialog.winId())
+                make_hwnd_topmost(hwnd, enabled=True)
+                restore_and_focus_hwnd(hwnd, maximize=False, topmost_once=True)
+            except Exception:
+                pass
+            # Proactively ask for permission aloud in A.U.R.A.'s butler voice.
+            if callable(self.speak_provider):
+                try:
+                    if request.plan.risk_level is RiskLevel.CRITICAL:
+                        prompt = (
+                            f"[PERMISSION_REQUEST] Tell the user briefly out loud: "
+                            f"Sir, I need critical confirmation for {request.plan.title}. "
+                            f"Please type CONFIRM in the permission window on screen to proceed, or press Esc to deny."
+                        )
+                    else:
+                        prompt = (
+                            f"[PERMISSION_REQUEST] Tell the user briefly out loud: "
+                            f"Sir, I need your permission for {request.plan.title}. "
+                            f"Say 'approve it' to allow, or 'deny it' to cancel."
+                        )
+                    self.speak_provider(prompt)
+                except Exception:
+                    pass
             return
 
     def _finish(self, request: _PendingRequest, decision: ConfirmationDecision):
         if not request.event.is_set():
             request.decision = decision
             request.event.set()
-        if request.dialog is not None:
-            request.dialog.hide()
-            request.dialog.deleteLater()
-        if self._active is request:
-            self._active = None
+        dlg = request.dialog
+        request.dialog = None
+        if dlg is not None:
+            try:
+                dlg.hide()
+                dlg.deleteLater()
+            except RuntimeError:
+                pass
+        with self._lock:
+            if self._active is request:
+                self._active = None
         QTimer.singleShot(0, self._present_next)
 
     def _audit(self, plan: ConfirmationPlan, decision: ConfirmationDecision, result: str):

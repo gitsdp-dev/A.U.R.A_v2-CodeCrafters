@@ -97,6 +97,7 @@ DEFAULT_ROLES: dict[str, AgentRole] = {
             "desktop_control",
             "earth_control",
             "screen_agent",
+            "vision_computer_use",
             "screen_process",
             "close_camera",
             "screen_tool",
