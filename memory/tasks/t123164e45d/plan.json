@@ -1,0 +1,76 @@
+{
+ "title": "Quantum Computing: State of the Art, Hardware Architectures, Algorithms, and Challenges",
+ "goal": "Provide a comprehensive research report on the current state of quantum computing in 2026, covering hardware architectures, fault tolerance, algorithmic advances, and primary engineering roadblocks.",
+ "language": "English",
+ "complete": "A thorough report detailing quantum computing paradigms (superconducting, trapped ions, neutral atoms, photonic), error correction and fault tolerance milestones, major quantum algorithms, and current physical scaling challenges.",
+ "outline": [
+  "Introduction and Executive Summary",
+  "Hardware Paradigms and Physical Qubit Technologies",
+  "Quantum Error Correction and Fault Tolerance",
+  "Quantum Algorithms and Software Ecosystem",
+  "Current Industrial Landscape and Milestones",
+  "Challenges, Limitations, and Future Outlook"
+ ],
+ "subqs": [
+  {
+   "id": 1,
+   "q": "What are the leading hardware architectures for quantum computing in 2026 and their current scale?",
+   "queries": [
+    "quantum computing hardware roadmap 2026 superconducting trapped ion neutral atom",
+    "state of the art physical qubits 2026 industrial milestone"
+   ],
+   "evidence_needed": "Physical qubit counts, fidelity metrics, and architecture comparisons across IBM, Google, Quantinuum, QuEra, etc.",
+   "status": "pending",
+   "rounds": 0,
+   "summary": "",
+   "confidence": "",
+   "nudged": false,
+   "gap": false
+  },
+  {
+   "id": 2,
+   "q": "What are the major recent breakthroughs in Quantum Error Correction (QEC) and logical qubits?",
+   "queries": [
+    "quantum error correction logical qubits breakthrough 2025 2026",
+    "fault tolerant quantum computing progress physical to logical ratio"
+   ],
+   "evidence_needed": "Demonstrations of logical qubits, fault-tolerant threshold improvements, and error suppression techniques.",
+   "status": "pending",
+   "rounds": 0,
+   "summary": "",
+   "confidence": "",
+   "nudged": false,
+   "gap": false
+  },
+  {
+   "id": 3,
+   "q": "What are the most significant practical quantum algorithms and applications being investigated?",
+   "queries": [
+    "quantum algorithms practical applications chemistry optimization 2026",
+    "utility scale quantum computing applications milestone"
+   ],
+   "evidence_needed": "Specific algorithms beyond Shor's/Grover's showing quantum utility or advantage in simulation, optimization, or machine learning.",
+   "status": "pending",
+   "rounds": 0,
+   "summary": "",
+   "confidence": "",
+   "nudged": false,
+   "gap": false
+  },
+  {
+   "id": 4,
+   "q": "What are the primary engineering and scaling bottlenecks facing quantum computing today?",
+   "queries": [
+    "quantum computing scaling bottlenecks decoherence control electronics",
+    "cryogenic constraints and wiring challenges in quantum computers"
+   ],
+   "evidence_needed": "Detailed analysis of decoherence times, control hardware scaling, thermal loads, and manufacturing limits.",
+   "status": "pending",
+   "rounds": 0,
+   "summary": "",
+   "confidence": "",
+   "nudged": false,
+   "gap": false
+  }
+ ]
+}

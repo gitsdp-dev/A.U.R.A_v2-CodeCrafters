@@ -182,12 +182,20 @@ def match_fast_path(text: str) -> FastIntent | None:
     return None
 
 
+_EXPLICIT_SCREEN_CONTROL = re.compile(
+    _PREFIX + r"(?:use\s+(?:screen\s+control|screen\s+agent|buadive)\s+(?:to\s+)?|control\s+(?:my\s+)?screen\s+(?:to\s+)?)(.+)$",
+    re.IGNORECASE,
+)
+
+
 def is_screen_agent_request(text: str) -> bool:
-    """Return whether a command is an unambiguous desktop-control fast path.
+    """Return whether a command is an unambiguous desktop-control request.
 
     Standalone app launches remain on A.U.R.A.'s existing ``open_app`` route,
     which also handles websites and the project's platform-specific app aliases.
     """
+    if _EXPLICIT_SCREEN_CONTROL.match(" ".join(str(text or "").strip().split())):
+        return True
     intent = match_fast_path(text)
     if intent is None or intent.action == "launch":
         return False

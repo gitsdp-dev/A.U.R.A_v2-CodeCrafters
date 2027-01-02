@@ -1,26 +1,23 @@
-"""core/tasks/web.py — reading a web page or a PDF in full.
+"""core/tasks/web.py — reading a web page or a PDF in full with metadata extraction.
 
 A search result is a snippet, and a report written from snippets is a report
 about headlines. This fetches the page itself and reduces it to its text: the
-title, the headings and the paragraphs, without scripts, menus or footers.
+title, the headings and the paragraphs, without scripts, menus or footers —
+plus bibliographic metadata (author, publication date, site name, canonical URL)
+for real citations and reliability scoring.
 
-fetch_document() returns the text itself — the research runner keeps it, so a
-quote a model attributes to a page can be checked against what the page said.
+fetch_document() returns {"url", "title", "text", "canonical_url", "metadata"}.
 fetch_page() is the tool's answer: the same text, cut to size and wrapped as
 untrusted content (core/outcome.py).
 
 PUBLIC ADDRESSES ONLY
-    The URL comes from a model that has been reading pages written by strangers.
-    A page can tell it to "fetch http://192.168.1.1/admin" — the user's router —
-    or a service on the user's own machine, and the result would land in the
-    agent's context. So every address, and every redirect along the way, is
-    resolved first and refused if it points at a loopback, private, link-local
-    or otherwise non-public network. Redirects are followed by hand for exactly
-    that reason: a public page that redirects inward is still inward.
+    Every address, and every redirect along the way, is resolved first and
+    refused if it points at a loopback, private, link-local or otherwise
+    non-public network. Redirects are followed by hand for that reason.
 
-    It is a boundary, not a sandbox: a hostname that resolves differently the
-    second time it is looked up could still slip through. It closes the easy
-    and the accidental case, which is the one that happens.
+ANTI-HANG
+    Enforces both per-read timeout and total wall-clock download deadline so a
+    slow-trickling server cannot stall a research worker indefinitely.
 """
 from __future__ import annotations
 
@@ -28,6 +25,7 @@ import ipaddress
 import re
 import socket
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -36,7 +34,8 @@ from core import outcome
 _MAX_BYTES = 6_000_000          # a page larger than this is not an article
 _MAX_PDF_BYTES = 20_000_000
 _MAX_REDIRECTS = 4
-_TIMEOUT = 20
+_TIMEOUT = 15
+_TOTAL_DEADLINE_S = 25.0
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -70,11 +69,113 @@ def check_url(url: str) -> str:
     return url
 
 
-def _text_from_html(raw: bytes, encoding: str | None) -> tuple[str, str]:
+def _meta_content(soup, *attrs_list) -> str:
+    for attrs in attrs_list:
+        tag = soup.find("meta", attrs=attrs)
+        if tag:
+            val = str(tag.get("content") or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _clean_date(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    # Prefer ISO YYYY-MM-DD when present (also covers PDF D:YYYYMMDD...)
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m:
+        return m.group(0)
+    m = re.search(r"D:(\d{4})(\d{2})(\d{2})", text)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.search(r"\b(19|20)\d{2}\b", text)
+    return m.group(0) if m else text[:40]
+
+
+def _extract_html_metadata(soup, final_url: str) -> tuple[str, dict]:
+    canonical = ""
+    link = soup.find("link", rel=lambda v: v and "canonical" in [x.lower() for x in (v if isinstance(v, list) else [v])])
+    if link and link.get("href"):
+        candidate = str(link["href"]).strip()
+        if candidate.startswith(("http://", "https://")):
+            canonical = candidate
+        else:
+            canonical = urljoin(final_url, candidate)
+
+    # Authors (multiple meta conventions)
+    authors: list[str] = []
+    for tag in soup.find_all("meta", attrs={"name": re.compile(r"^(author|citation_author|dc\.creator|byl)$", re.I)}):
+        val = " ".join(str(tag.get("content") or "").split())
+        if val and val not in authors:
+            authors.append(val[:120])
+    if not authors:
+        og_author = _meta_content(
+            soup,
+            {"property": "article:author"},
+            {"name": "twitter:creator"},
+        )
+        if og_author and not og_author.startswith(("http://", "https://")):
+            authors.append(og_author[:120])
+
+    pub_date = _clean_date(_meta_content(
+        soup,
+        {"property": "article:published_time"},
+        {"property": "og:published_time"},
+        {"name": "citation_publication_date"},
+        {"name": "citation_date"},
+        {"name": "pubdate"},
+        {"name": "publishdate"},
+        {"name": "date"},
+        {"name": "dc.date"},
+        {"name": "DC.date.issued"},
+    ))
+    if not pub_date:
+        time_tag = soup.find("time", attrs={"datetime": True})
+        if time_tag:
+            pub_date = _clean_date(time_tag.get("datetime") or "")
+
+    site_name = _meta_content(
+        soup,
+        {"property": "og:site_name"},
+        {"name": "application-name"},
+        {"name": "citation_journal_title"},
+        {"name": "publisher"},
+    )[:120]
+
+    description = _meta_content(
+        soup,
+        {"name": "description"},
+        {"property": "og:description"},
+    )[:300]
+
+    doi = _meta_content(
+        soup,
+        {"name": "citation_doi"},
+        {"name": "dc.identifier"},
+        {"name": "DOI"},
+    )
+    if doi:
+        m = re.search(r"10\.\d{4,9}/[-._;()/:A-Z0-9]+", doi, re.I)
+        doi = m.group(0) if m else ""
+
+    return canonical or final_url, {
+        "authors": authors[:8],
+        "publication_date": pub_date,
+        "site_name": site_name,
+        "description": description,
+        "doi": doi,
+        "content_type": "html",
+    }
+
+
+def _text_from_html(raw: bytes, encoding: str | None, final_url: str = "") -> tuple[str, str, str, dict]:
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(raw, "html.parser", from_encoding=encoding)
     title = (soup.title.get_text(" ", strip=True) if soup.title else "")[:300]
+    canonical_url, metadata = _extract_html_metadata(soup, final_url)
     for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "header",
                      "aside", "form", "iframe", "button"]):
         tag.decompose()
@@ -94,10 +195,10 @@ def _text_from_html(raw: bytes, encoding: str | None) -> tuple[str, str]:
     if len(body) < 200:                     # pages that are not built from <p>
         body = root.get_text("\n", strip=True)
     body = re.sub(r"\n{3,}", "\n\n", body)
-    return title, body
+    return title, body, canonical_url, metadata
 
 
-def _text_from_pdf(data: bytes) -> str:
+def _text_from_pdf(data: bytes) -> tuple[str, str, dict]:
     import pdfplumber
 
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as fh:
@@ -105,10 +206,26 @@ def _text_from_pdf(data: bytes) -> str:
         tmp = Path(fh.name)
     try:
         out = []
+        title = ""
+        authors: list[str] = []
+        pub_date = ""
         with pdfplumber.open(str(tmp)) as pdf:
+            meta = pdf.metadata or {}
+            title = str(meta.get("Title") or "").strip()[:300]
+            author_raw = str(meta.get("Author") or "").strip()
+            if author_raw:
+                authors = [a.strip()[:120] for a in re.split(r"[;,]", author_raw) if a.strip()][:8]
+            pub_date = _clean_date(str(meta.get("CreationDate") or meta.get("ModDate") or ""))
             for page in pdf.pages[:40]:
                 out.append(page.extract_text() or "")
-        return "\n\n".join(out).strip()
+        return title, "\n\n".join(out).strip(), {
+            "authors": authors,
+            "publication_date": pub_date,
+            "site_name": "",
+            "description": "",
+            "doi": "",
+            "content_type": "pdf",
+        }
     finally:
         try:
             tmp.unlink()
@@ -116,16 +233,26 @@ def _text_from_pdf(data: bytes) -> str:
             pass
 
 
-def fetch_document(url: str) -> dict:
-    """{"url": final address, "title", "text"}. Raises Refused or FetchError."""
+def fetch_document(url: str, *, deadline_s: float = _TOTAL_DEADLINE_S) -> dict:
+    """{"url", "canonical_url", "title", "text", "metadata"}. Raises Refused or FetchError."""
     import requests
 
+    started = time.monotonic()
+    deadline = started + max(5.0, float(deadline_s))
     current = check_url(url)
     resp = None
     try:
         for _ in range(_MAX_REDIRECTS + 1):
-            resp = requests.get(current, headers={"User-Agent": _UA, "Accept-Language": "*"},
-                                timeout=_TIMEOUT, allow_redirects=False, stream=True)
+            remaining = max(2.0, min(_TIMEOUT, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                raise FetchError("page loading timed out")
+            resp = requests.get(
+                current,
+                headers={"User-Agent": _UA, "Accept-Language": "en,*;q=0.7"},
+                timeout=remaining,
+                allow_redirects=False,
+                stream=True,
+            )
             if resp.is_redirect or resp.status_code in (301, 302, 303, 307, 308):
                 nxt = resp.headers.get("Location")
                 resp.close()
@@ -141,15 +268,20 @@ def fetch_document(url: str) -> dict:
     except Exception as e:
         raise FetchError(f"could not load the page ({type(e).__name__})") from None
 
+    if resp is None:
+        raise FetchError("no response received")
     if resp.status_code >= 400:
+        code = resp.status_code
         resp.close()
-        raise FetchError(f"the site answered {resp.status_code}")
+        raise FetchError(f"the site answered {code}")
 
     ctype = (resp.headers.get("Content-Type") or "").lower()
     limit = _MAX_PDF_BYTES if "pdf" in ctype or current.lower().endswith(".pdf") else _MAX_BYTES
     chunks, size = [], 0
     try:
         for chunk in resp.iter_content(65536):
+            if time.monotonic() >= deadline:
+                break
             size += len(chunk)
             if size > limit:
                 break
@@ -159,12 +291,17 @@ def fetch_document(url: str) -> dict:
     finally:
         resp.close()
     data = b"".join(chunks)
+    if not data:
+        raise FetchError("the page returned empty content")
 
+    canonical_url = current
+    metadata: dict = {"authors": [], "publication_date": "", "site_name": "",
+                      "description": "", "doi": "", "content_type": ctype[:40]}
     try:
         if "pdf" in ctype or data[:5] == b"%PDF-":
-            title, body = "", _text_from_pdf(data)
+            title, body, metadata = _text_from_pdf(data)
         elif "html" in ctype or b"<html" in data[:2000].lower():
-            title, body = _text_from_html(data, resp.encoding)
+            title, body, canonical_url, metadata = _text_from_html(data, resp.encoding, current)
         elif ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
             title, body = "", data.decode(resp.encoding or "utf-8", errors="replace")
         else:
@@ -177,13 +314,29 @@ def fetch_document(url: str) -> dict:
     body = body.strip()
     if not body:
         raise FetchError("the page has no readable text (it may need a browser)")
-    return {"url": current, "title": title, "text": body}
+    return {
+        "url": current,
+        "canonical_url": canonical_url or current,
+        "title": title,
+        "text": body,
+        "metadata": metadata,
+    }
 
 
 def format_page(doc: dict, max_chars: int = 15_000) -> str:
     max_chars = max(2_000, min(40_000, int(max_chars or 15_000)))
     body = doc["text"]
-    text = f"URL: {doc['url']}\nTITLE: {doc.get('title') or ''}\n\n{body[:max_chars]}"
+    meta = doc.get("metadata") or {}
+    meta_lines = [f"URL: {doc['url']}", f"TITLE: {doc.get('title') or ''}"]
+    if meta.get("authors"):
+        meta_lines.append("AUTHORS: " + ", ".join(meta["authors"]))
+    if meta.get("publication_date"):
+        meta_lines.append(f"DATE: {meta['publication_date']}")
+    if meta.get("site_name"):
+        meta_lines.append(f"SITE: {meta['site_name']}")
+    if meta.get("doi"):
+        meta_lines.append(f"DOI: {meta['doi']}")
+    text = "\n".join(meta_lines) + f"\n\n{body[:max_chars]}"
     if len(body) > max_chars:
         text += f"\n\n[page truncated at {max_chars} of {len(body)} characters]"
     return outcome.untrusted("web", text)

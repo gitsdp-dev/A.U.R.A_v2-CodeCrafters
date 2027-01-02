@@ -78,7 +78,13 @@ _OPEN_APP_OBJECTIVE_RE = re.compile(
 
 _IN_APP_OBJECTIVE_RE = re.compile(
     r"^(?:(?:hey|hi|ok|okay)\s+)?(?:aura[,:\s]+)?(?:please\s+)?"
-    r"(?:in|on)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 .+_-]{1,32}?)\s*[,;]\s+\S",
+    r"(?:in|on|using)\s+(?:the\s+)?([A-Za-z0-9][A-Za-z0-9 .+_-]{1,32}?)"
+    r"(?:\s*[,;]\s+\S|\s+(?:click|open|find|search|play|send|navigate|scroll|inspect|fix|remove|edit|download|organi[sz]e|change|select|switch|check|draw|paint|sketch|write|type|create|make|delete|rename|move|save|export|upload|post|commit|push|run|build|close|press|hit|drag|rotate|resize|crop|zoom|copy|paste|undo|redo)\b)",
+    re.IGNORECASE,
+)
+
+_TRAILING_IN_APP_RE = re.compile(
+    r"\s+(?:in|on|using|inside)\s+(?:the\s+)?((?:ms\s+|microsoft\s+|adobe\s+|google\s+|visual\s+studio\s+)?[A-Za-z][A-Za-z0-9 ._-]{1,32}?)\s*[.!?]*$",
     re.IGNORECASE,
 )
 
@@ -86,7 +92,8 @@ _IN_APP_OBJECTIVE_RE = re.compile(
 _NON_APP_WORDS = frozenset({
     "a", "an", "the", "this", "that", "it", "my", "website", "webpage", "site", "link", "url",
     "tab", "window", "page", "file", "folder", "video", "song", "playlist", "settings",
-    "this website", "the website", "my screen", "screen",
+    "this website", "the website", "my screen", "screen", "canvas", "search", "background",
+    "foreground", "browser", "app", "here", "there", "english", "memory", "notes",
 })
 
 
@@ -95,6 +102,13 @@ def extract_target_app(objective: str) -> str:
     raw = (objective or "").strip()
     match = _OPEN_APP_OBJECTIVE_RE.match(raw) or _IN_APP_OBJECTIVE_RE.match(raw)
     if not match:
+        trail = _TRAILING_IN_APP_RE.search(raw)
+        if trail:
+            cand = trail.group(1).strip().strip("\"'.,!?")
+            # Ignore trailing phrases like "by searching it"
+            cand = re.split(r"\s+(?:by|for|to|and|with|from)\s+", cand, maxsplit=1)[0].strip()
+            if cand and cand.lower() not in _NON_APP_WORDS and "://" not in cand and "." not in cand:
+                return cand
         return ""
     candidate = match.group(1).strip().strip("\"'.,!?")
     if not candidate or candidate.lower() in _NON_APP_WORDS:
@@ -168,13 +182,13 @@ class ButlerNarrator:
                 LOGGER.debug("Butler narrator speak failed: %s", type(exc).__name__)
 
 
-def _default_app_launcher(app_name: str) -> str:
-    """Restore/maximize an already-open (even minimized) app first, else launch it."""
+def _default_app_launcher(app_name: str, *, maximize: bool | None = None) -> str:
+    """Restore/maximize an already-open minimized app first (or focus without resizing), else launch it."""
     try:
         from core.window_control import bring_app_to_front
-        ok, msg = bring_app_to_front(app_name, maximize=True)
+        ok, msg = bring_app_to_front(app_name, maximize=maximize)
         if ok:
-            return f"Opened (restored) {app_name}: {msg}"
+            return f"Opened {app_name}: {msg}"
     except Exception:
         pass
     from actions.open_app import open_app
@@ -321,8 +335,14 @@ class VisionTaskLoop:
         monitor_index: int = 1,
         window_title: str = "",
         crop_box: tuple[int, int, int, int] | None = None,
+        for_cloud: bool = True,
     ) -> tuple[ProcessedFrame, str, str]:
-        """Capture, privacy-check, visually redact, and encode one frame in RAM."""
+        """Capture, privacy-check, visually redact, and encode one frame in RAM.
+
+        When ``for_cloud=False`` (intermediate UI settle checks), skips the
+        costly Win32 UIA control scan because the frame is only diffed locally
+        and never uploaded.
+        """
         cfg = self._config_loader()
         max_long_side = int(cfg.get("computer_use_max_long_side", 1280))
         jpeg_quality = int(cfg.get("computer_use_jpeg_quality", 78))
@@ -362,7 +382,7 @@ class VisionTaskLoop:
             label = str(meta_dict.get("label", "desktop"))
 
             redaction_boxes: list[tuple[int, int, int, int]] = []
-            if cfg.get("redact_sensitive_fields", True):
+            if for_cloud and cfg.get("redact_sensitive_fields", True):
                 if self._sensitive_regions_fn is not None:
                     redaction_boxes = list(self._sensitive_regions_fn() or [])
                 elif self._custom_capture_fn is None:
@@ -521,8 +541,27 @@ class VisionTaskLoop:
                             f"Already attempted opening '{target_app}' deterministically ({launch_msg}). "
                             "Verify the ACTIVE WINDOW header matches it before interacting inside it."
                         )
-                        # Give the newly opened window a brief moment to draw.
-                        session.cancel_event.wait(0.25)
+                        # Actively wait for the launched app window to appear & gain focus
+                        # (up to 4.5s on real desktops) so Step 1 captures the target app
+                        # instead of A.U.R.A. or the empty desktop.
+                        if self._custom_capture_fn is None:
+                            from core.vision.capture import get_active_window_info
+                            from core.window_control import bring_app_to_front
+
+                            wait_deadline = time.monotonic() + 4.5
+                            while time.monotonic() < wait_deadline and not session.is_cancelled:
+                                info = get_active_window_info()
+                                if _window_matches_app(info["title"], info["app"], target_app) and info["title"]:
+                                    bring_app_to_front(target_app, maximize=None)
+                                    session.cancel_event.wait(0.25)
+                                    break
+                                ok_fg, _ = bring_app_to_front(target_app, maximize=None)
+                                if ok_fg:
+                                    session.cancel_event.wait(0.25)
+                                    break
+                                session.cancel_event.wait(0.2)
+                        else:
+                            session.cancel_event.wait(0.1)
                     else:
                         extra_feedback = (
                             f"Deterministic launch of '{target_app}' returned: {launch_msg}. "
@@ -848,23 +887,42 @@ class VisionTaskLoop:
                         capturer=capturer,
                         monitor_index=monitor_index,
                         window_title=window_title,
+                        for_cloud=False,
                     )
                     _meta["title"] = t
                     _meta["app"] = a
                     return fr
 
                 if self._settle_timeout_s > 0 and exec_res.ok and action.action not in {"wait", "move"}:
-                    next_frame = wait_for_screen_stable(
+                    settled = wait_for_screen_stable(
                         _cap_step,
                         timeout_s=self._settle_timeout_s,
                         poll_interval_s=self._poll_interval_s,
                         cancel_event=session.cancel_event,
                     )
+                    # Re-apply cloud redaction once on the settled frame only when real
+                    # UIA scanning is enabled.
+                    if self._custom_capture_fn is None and cfg.get("redact_sensitive_fields", True):
+                        settled.release()
+                        next_frame, active_title, active_app = self._capture_processed(
+                            session=session,
+                            capturer=capturer,
+                            monitor_index=monitor_index,
+                            window_title=window_title,
+                            for_cloud=True,
+                        )
+                    else:
+                        next_frame = settled
+                        active_title = latest_meta["title"]
+                        active_app = latest_meta["app"]
                 else:
-                    next_frame = _cap_step()
-
-                active_title = latest_meta["title"]
-                active_app = latest_meta["app"]
+                    next_frame, active_title, active_app = self._capture_processed(
+                        session=session,
+                        capturer=capturer,
+                        monitor_index=monitor_index,
+                        window_title=window_title,
+                        for_cloud=True,
+                    )
 
                 act_ver = verify_action_effect(current_frame, next_frame, action, exec_res)
                 if current_frame is not None:
@@ -880,6 +938,14 @@ class VisionTaskLoop:
                     and "search" not in active_title.lower()
                     and action.action in {"click", "double_click", "keypress"}
                 ):
+                    if self._custom_capture_fn is None:
+                        try:
+                            from core.window_control import bring_app_to_front
+                            ok_refocus, _ = bring_app_to_front(target_app, maximize=None)
+                            if ok_refocus:
+                                session.cancel_event.wait(0.2)
+                        except Exception:
+                            pass
                     extra_feedback = (
                         f"WRONG APP DETECTED: The active window is '{active_title}', not '{target_app}'. "
                         f"Do NOT interact inside '{active_title}'. Press 'win', type '{target_app}', "

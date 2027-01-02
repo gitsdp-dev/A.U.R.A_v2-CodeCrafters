@@ -33,6 +33,7 @@ _INTERACTIVE_ACTIONS = frozenset({
     "type",
     "keypress",
     "scroll",
+    "batch",
 })
 
 

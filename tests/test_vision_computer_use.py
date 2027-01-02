@@ -765,3 +765,85 @@ def test_desktop_capturer_reuses_single_mss_handle():
     assert mock_mss.call_count == 1
     fake_sct.close.assert_called_once()
 
+
+def test_universal_natural_phrasing_routes_without_hardcoded_apps():
+    from core.vision.task_loop import extract_target_app
+
+    for cmd, expected_app in (
+        ("draw a house in paint", "paint"),
+        ("draw a smiley face in ms paint", "ms paint"),
+        ("in paint draw a star", "paint"),
+        ("play Blinding Lights on spotify", "spotify"),
+        ("play Blinding Lights in spotify by searching it", "spotify"),
+        ("search for cats on chrome", "chrome"),
+        ("open Figma and create a rectangle", "Figma"),
+        ("in Blender, rotate the cube", "Blender"),
+    ):
+        assert match_computer_use_intent(cmd) is not None, f"Should route: {cmd}"
+        assert extract_target_app(cmd).lower() == expected_app.lower(), f"Bad app for {cmd}"
+
+    # Must NOT hijack non-GUI commands
+    for non_gui in (
+        "what time is it",
+        "what's on my screen",
+        "open Chrome",
+        "search the web for python",
+        "set a timer for 5 minutes",
+        "remember that my favorite color is blue",
+    ):
+        assert match_computer_use_intent(non_gui) is None, f"Should NOT hijack: {non_gui}"
+
+
+def test_batch_action_validation_and_execution():
+    bounds = (0, 0, 1919, 1079)
+    act = validate_action(
+        {
+            "action": "batch",
+            "step_label": "Search and submit",
+            "steps": [
+                {"action": "click", "x": 300, "y": 150},
+                {"action": "type", "text": "example query", "press_enter": True},
+                {"action": "drag", "x1": 200, "y1": 200, "x2": 600, "y2": 400},
+            ],
+        },
+        screen_bounds=bounds,
+    )
+    assert act.action == "batch"
+    assert len(act.steps) == 3
+
+    driver = _MockDriver()
+    res = VisionActionExecutor(driver=driver).execute(act)
+    assert res.ok and len(driver.events) == 3
+    assert driver.events[0][0] == "click"
+    assert driver.events[1][0] == "type"
+    assert driver.events[2][0] == "drag"
+
+    # Reject nested batches, finish inside batch, and consequential step inside batch
+    for bad in (
+        {"action": "batch", "steps": []},
+        {"action": "batch", "steps": [{"action": "finish", "summary": "x"}]},
+        {"action": "batch", "steps": [{"action": "batch", "steps": [{"action": "wait", "seconds": 0.1}]}]},
+        {"action": "batch", "steps": [{"action": "click", "x": 100, "y": 100, "step_label": "Delete file"}]},
+    ):
+        with pytest.raises(ActionValidationError):
+            validate_action(bad, screen_bounds=bounds)
+
+
+def test_pyautogui_driver_drag_uses_smooth_mousedown_move_mouseup():
+    from core.vision.action_executor import PyAutoGUIDriver
+
+    events: list[tuple] = []
+    fake_gui = SimpleNamespace(
+        moveTo=lambda x, y, duration=0.0: events.append(("move", x, y)),
+        mouseDown=lambda x, y, button="left": events.append(("down", x, y, button)),
+        mouseUp=lambda x, y, button="left": events.append(("up", x, y, button)),
+    )
+    drv = PyAutoGUIDriver()
+    drv._pyautogui = fake_gui
+    drv.drag(100, 100, 400, 300, button="left", duration=0.01)
+    assert events[0][0] == "move"
+    assert events[1] == ("down", 100, 100, "left")
+    assert events[-1] == ("up", 400, 300, "left")
+    assert sum(1 for e in events if e[0] == "move") >= 5
+
+

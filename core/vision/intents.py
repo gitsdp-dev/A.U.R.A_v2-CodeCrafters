@@ -118,14 +118,34 @@ def match_vision_intent(text: str, *, has_selected_file: bool = False) -> Vision
 
 
 _RE_COMPUTER_USE_ACTION = re.compile(
-    r"\b(?:"
-    r"(?:open|launch|start|go\s+to|switch\s+to|bring\s+up|maximi[sz]e|restore)\s+[^,;.]+?(?:,\s*|\s+(?:and|then|to)\s+)\S+|"
-    r"visit\s+(?:this\s+website|https?://|\S+\.\S+).*?\b(?:navigate|click|download|find|open|go\s+to|search|check|read)\b|"
-    r"(?:in|on)\s+(?:the\s+)?[A-Za-z][A-Za-z0-9 ._-]{1,30},\s+(?:click|open|find|search|play|send|navigate|scroll|inspect|fix|remove|edit|download|organi[sz]e|change|select|switch|check)\b|"
-    r"find\s+(?:a|the)\s+(?:particular\s+)?setting\s+in\s+(?:windows|settings)|"
-    r"use\s+vision\s+to\s+.+|"
-    r"visually\s+(?:navigate|click|operate|control|interact|find|open|play|search|inspect)\s+.+"
+    r"(?:"
+    # "open/launch/go to/switch to/bring up/maximize/restore <app> and/then/to/, <task>"
+    r"\b(?:open|launch|start|go\s+to|switch\s+to|bring\s+up|maximi[sz]e|restore)\s+[^,;.]+?(?:,\s*|\s+(?:and|then|to)\s+)\S+|"
+    # "visit <url/site> ... navigate/click/download/find/..."
+    r"\bvisit\s+(?:this\s+website|https?://|\S+\.\S+).*?\b(?:navigate|click|download|find|open|go\s+to|search|check|read)\b|"
+    # "in/on/using <app>, <any task>" (comma guarantees explicit app target)
+    r"^\s*(?:(?:hey|hi|ok|okay)\s+)?(?:aura[,:\s]+)?(?:please\s+)?(?:in|on|using)\s+(?:the\s+)?[A-Za-z][A-Za-z0-9 ._-]{1,30},\s+\S|"
+    # "in/on/using <app> <verb> ..." (no comma: require clear action verb)
+    r"^\s*(?:(?:hey|hi|ok|okay)\s+)?(?:aura[,:\s]+)?(?:please\s+)?(?:in|on|using)\s+(?:the\s+)?[A-Za-z][A-Za-z0-9 ._-]{1,30}\s+(?:click|open|find|search|play|send|navigate|scroll|inspect|fix|remove|edit|download|organi[sz]e|change|select|switch|check|draw|paint|sketch|write|type|create|make|delete|rename|move|save|export|upload|post|commit|push|run|build|close|press|hit|drag|rotate|resize|crop|zoom|copy|paste|undo|redo)\b|"
+    # "<verb> ... in/on/using <app>" (e.g. "draw a house in paint", "play X on spotify", "search cats on chrome")
+    r"^\s*(?:(?:hey|hi|ok|okay)\s+)?(?:aura[,:\s]+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:draw|paint|sketch|design|create|make|play|search|find|click|select|navigate|go\s+to|edit|remove|organi[sz]e|inspect|fix|check|send|post|upload|download|change|open|browse|scroll)\s+.{2,80}?\s+(?:in|on|using|inside)\s+(?:the\s+)?(?:ms\s+|microsoft\s+|adobe\s+|google\s+|visual\s+studio\s+)?[A-Za-z][A-Za-z0-9 ._-]{1,30}\s*[.!?]*$|"
+    # Settings / explicit vision keywords
+    r"\bfind\s+(?:a|the)\s+(?:particular\s+)?setting\s+in\s+(?:windows|settings)|"
+    r"\buse\s+vision\s+to\s+.+|"
+    r"\bvisually\s+(?:navigate|click|operate|control|interact|find|open|play|search|inspect|draw|paint|sketch)\s+.+"
     r")",
+    re.IGNORECASE,
+)
+
+# Phrases that belong to dedicated non-GUI handlers (never hijack these).
+_RE_NOT_COMPUTER_USE = re.compile(
+    r"^\s*(?:(?:hey|hi|ok|okay)\s+)?(?:aura[,:\s]+)?(?:please\s+)?"
+    r"(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:time|date|weather|news|temperature)|"
+    r"what(?:'s|\s+is)\s+on\s+(?:my\s+)?screen|"
+    r"remember\s+(?:that|this|what)|"
+    r"search\s+(?:the\s+web|google|online)\s+for\b|"
+    r"send\s+(?:a\s+)?(?:whatsapp|telegram|email)\s+to\b|"
+    r"set\s+(?:a\s+)?(?:timer|alarm|reminder)\b)",
     re.IGNORECASE,
 )
 
@@ -134,11 +154,14 @@ def match_computer_use_intent(text: str) -> str | None:
     """Return the cleaned objective if *text* asks for multi-step visual computer use.
 
     Works universally across ANY desktop app, browser, or website (not limited
-    to any single app). Leaves simple single-step commands (like 'open Chrome'
-    or 'what's on my screen') on A.U.R.A.'s faster dedicated handlers.
+    to any single app). Leaves simple single-step commands (like 'open Chrome',
+    'what's on my screen', weather, timers, reminders) on A.U.R.A.'s faster
+    dedicated handlers.
     """
     raw = (text or "").strip()
     if not raw or raw.startswith("["):
+        return None
+    if _RE_NOT_COMPUTER_USE.search(raw):
         return None
     if _RE_COMPUTER_USE_ACTION.search(raw):
         return raw

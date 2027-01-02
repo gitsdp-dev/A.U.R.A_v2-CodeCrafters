@@ -58,6 +58,7 @@ _SYSTEM_PROMPT = (
     '- {"action":"keypress","keys":"ctrl+l","confidence":0.95,"step_label":"...","reason":"..."}\n'
     '- {"action":"scroll","direction":"down","amount":4,"x":500,"y":500,"confidence":0.9,"step_label":"...","reason":"..."}\n'
     '- {"action":"wait","seconds":1.5,"confidence":0.9,"step_label":"...","reason":"..."}\n'
+    '- {"action":"batch","steps":[...up to 12 safe click/drag/move/type/keypress/scroll/wait actions...],"confidence":0.9,"step_label":"...","reason":"...","say":"..."}\n'
     '- {"action":"screenshot","confidence":0.9,"step_label":"re-observe","reason":"..."}\n'
     '- {"action":"ask_user","question":"specific question for user","confidence":0.9,"step_label":"need input","reason":"..."}\n'
     '- {"action":"finish","summary":"concise factual summary of completed result","confidence":0.95,"step_label":"done","reason":"..."}\n\n'
@@ -80,7 +81,10 @@ _SYSTEM_PROMPT = (
     "5. If a password manager, UAC prompt, CAPTCHA, anti-bot gate, login screen requiring credentials, or payment page blocks progress, return ask_user immediately. Never attempt to bypass CAPTCHAs or access controls.\n"
     "6. Only return finish when the requested outcome is actually visible on screen.\n"
     "7. Optionally include a short, natural British-butler progress phrase in \"say\" (max 100 chars, e.g. \"Opening the search bar, sir.\"). Never include coordinates, JSON, passwords, or API keys in \"say\".\n"
-    "8. Never emit Python code, shell scripts, or multiple actions."
+    "8. Use 'batch' when a small sequence of safe, deterministic steps shares one visible canvas/state "
+    "(e.g. clicking a search input, typing a query, and pressing Enter; or drawing multiple connected strokes "
+    "on an open blank canvas). Never put consequential actions or finish inside a batch.\n"
+    "9. Never emit Python code or shell scripts."
 )
 
 _VERIFY_SYSTEM_PROMPT = (
@@ -220,13 +224,13 @@ def _default_gemini_call(
         import model_router
 
         resp, meta = model_router.router.generate(
-            "qa",
+            "reasoning",
             contents,
             config=config,
             timeout_ms=max(gemini.MIN_TIMEOUT_MS, int(timeout_ms)),
             key=key,
             allow_local_fallback=False,
-            legacy_tier=gemini.FAST,
+            legacy_tier=gemini.SMART,
         )
         model_used = getattr(meta, "model_used", "") if meta is not None else ""
         if not model_used and isinstance(meta, dict):
@@ -235,11 +239,11 @@ def _default_gemini_call(
     except ImportError:
         resp = gemini.call(
             contents,
-            tier=gemini.FAST,
+            tier=gemini.SMART,
             config=config,
             timeout_ms=max(gemini.MIN_TIMEOUT_MS, int(timeout_ms)),
             key=key,
-            task_type="qa",
+            task_type="reasoning",
             raise_errors=True,
         )
         if resp is None:

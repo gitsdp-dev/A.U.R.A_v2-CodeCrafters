@@ -31,10 +31,29 @@ class ProactiveEngine:
         self.check_cooldown   = check_cooldown
         self._last_triggered  = 0.0
         self._rotation        = 0          # cycles through context focus areas
+        from screen_agent.butler import ButlerPolicy
+        self.butler = ButlerPolicy()
 
     # ── Trigger gate ───────────────────────────────────────────────────────────
 
     def should_trigger(self, last_user_speech: float) -> bool:
+        try:
+            from screen_agent.butler import (
+                get_butler_settings,
+                is_fullscreen_app_active,
+                is_user_recently_typing,
+            )
+            bcfg = get_butler_settings()
+            if not bcfg.get("enabled", True):
+                return False
+            if bcfg.get("autonomy") == "quiet":
+                return False
+            if bcfg.get("suppress_fullscreen", True) and is_fullscreen_app_active():
+                return False
+            if is_user_recently_typing(float(bcfg.get("typing_quiet_s", 4.0))):
+                return False
+        except Exception:
+            pass
         now = time.monotonic()
         return (
             (now - last_user_speech) >= self.min_silence_secs

@@ -175,8 +175,39 @@ def find_windows(query: str, process_hint: str = "") -> list[tuple[int, str, str
     return [(hwnd, title, proc) for _score, hwnd, title, proc in matches]
 
 
-def bring_app_to_front(query: str, *, maximize: bool = True) -> tuple[bool, str]:
-    """Restore (from taskbar if minimized), focus, and optionally maximize an open app."""
+import re
+
+_EXPLICIT_MAXIMIZE_RE = re.compile(
+    r"\b(?:maximi[sz]e|full\s*screen|fullscreen|expand\s+window|make\s+(?:it|the\s+window)\s+big)\b",
+    re.IGNORECASE,
+)
+
+
+def explicit_maximize_requested(text: str) -> bool:
+    """Return True only when the user explicitly asked to maximize a window."""
+    return bool(_EXPLICIT_MAXIMIZE_RE.search(str(text or "")))
+
+
+def is_window_minimized(hwnd: int) -> bool:
+    """Return True when the given HWND currently sits minimized on the taskbar."""
+    if not _IS_WINDOWS or not hwnd:
+        return False
+    try:
+        import win32gui
+        return bool(win32gui.IsWindow(hwnd) and win32gui.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def bring_app_to_front(query: str, *, maximize: bool | None = None) -> tuple[bool, str]:
+    """Restore (from taskbar if minimized) and focus an open app.
+
+    Maximize policy:
+      - ``maximize=True``: always restore and maximize (user explicitly asked).
+      - ``maximize=False``: never force-maximize (keep current window size).
+      - ``maximize=None`` (default): maximize **only** if the window was minimized;
+        if already open and visible, focus it without maximizing.
+    """
     cleaned = (query or "").strip()
     if not cleaned:
         return False, "No application or window name provided."
@@ -188,8 +219,13 @@ def bring_app_to_front(query: str, *, maximize: bool = True) -> tuple[bool, str]
         return False, f"No open window matching '{cleaned}' was found."
 
     hwnd, title, _proc = found[0]
-    ok = restore_and_focus_hwnd(hwnd, maximize=maximize)
+    was_minimized = is_window_minimized(hwnd)
+    should_max = was_minimized if maximize is None else bool(maximize)
+    ok = restore_and_focus_hwnd(hwnd, maximize=should_max)
     if not ok:
         return False, f"Found '{title}' but could not bring it to the foreground."
-    verb = "Restored and maximized" if maximize else "Focused"
+    if should_max:
+        verb = "Restored and maximized"
+    else:
+        verb = "Focused"
     return True, f"{verb} window: {title}"

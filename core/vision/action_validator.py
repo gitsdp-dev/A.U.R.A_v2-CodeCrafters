@@ -29,9 +29,13 @@ SUPPORTED_ACTIONS: frozenset[str] = frozenset({
     "scroll",
     "wait",
     "screenshot",
+    "batch",
     "finish",
     "ask_user",
 })
+
+_MAX_BATCH_STEPS = 12
+_BATCH_DISALLOWED_ACTIONS: frozenset[str] = frozenset({"batch", "finish", "ask_user", "screenshot"})
 
 ALLOWED_BUTTONS: frozenset[str] = frozenset({"left", "right", "middle"})
 ALLOWED_SCROLL_DIRECTIONS: frozenset[str] = frozenset({"up", "down", "left", "right"})
@@ -137,10 +141,14 @@ class VisionAction:
     requires_confirmation: bool = False
     confirmation_reason: str = ""
     coordinate_space: str = "screen"
+    steps: tuple[VisionAction, ...] = ()
     raw_meta: dict[str, Any] = field(default_factory=dict)
 
     def target_signature(self) -> str:
         """Compact fingerprint for loop/repeated-action detection."""
+        if self.action == "batch":
+            inner = ";".join(s.target_signature() for s in self.steps[:4])
+            return f"batch:{len(self.steps)}:{inner}"
         if self.action in {"click", "double_click", "right_click", "move"}:
             # Bucket coordinates slightly (12px) to catch near-identical retries.
             bx = (self.x // 12) * 12 if self.x is not None else -1
@@ -470,6 +478,45 @@ def validate_action(
             raise ActionValidationError(
                 f"Wait duration {seconds}s must be between 0 and {_MAX_WAIT_SECONDS}s."
             )
+
+    elif action == "batch":
+        raw_steps = raw.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            raise ActionValidationError("Action 'batch' requires a non-empty 'steps' list.")
+        if len(raw_steps) > _MAX_BATCH_STEPS:
+            raise ActionValidationError(
+                f"Batch has {len(raw_steps)} steps; maximum allowed is {_MAX_BATCH_STEPS}."
+            )
+        validated_steps: list[VisionAction] = []
+        for idx, sub in enumerate(raw_steps):
+            if not isinstance(sub, dict):
+                raise ActionValidationError(f"Batch step {idx + 1} must be a JSON object.")
+            sub_name = str(sub.get("action") or "").strip().lower()
+            if sub_name in _BATCH_DISALLOWED_ACTIONS:
+                raise ActionValidationError(
+                    f"Action '{sub_name}' is not allowed inside a batch."
+                )
+            sub_action = validate_action(
+                sub,
+                screen_bounds=screen_bounds,
+                mapper=mapper,
+                default_coord_space=coord_space,
+                cancelled=cancelled,
+            )
+            if sub_action.requires_confirmation:
+                raise ActionValidationError(
+                    f"Batch step {idx + 1} ('{sub_action.action}') requires confirmation and must be executed alone."
+                )
+            validated_steps.append(sub_action)
+        return VisionAction(
+            action="batch",
+            confidence=confidence,
+            step_label=step_label or f"Execute {len(validated_steps)} steps",
+            reason=reason,
+            say=say,
+            steps=tuple(validated_steps),
+            coordinate_space="screen",
+        )
 
     elif action == "ask_user":
         question = str(raw.get("question") or raw.get("reason") or "").strip()[:400]

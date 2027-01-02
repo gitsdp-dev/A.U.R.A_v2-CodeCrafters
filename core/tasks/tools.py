@@ -206,9 +206,15 @@ class TaskTools:
         if not rows:
             return outcome.failed("search_web", "no results — try other words or another language",
                                   query=query)
-        lines = [f"Results for: {query}"]
+        try:
+            from core.tasks.sources import rank_search_results
+            rows = rank_search_results(rows)
+        except Exception:
+            pass
+        lines = [f"Results for: {query} (ranked by authority heuristic)"]
         for i, r in enumerate(rows, 1):
-            lines.append(f"{i}. {r.get('title', '')}\n   {r['url']}\n   {(r.get('snippet') or '')[:300]}")
+            hint = f" [{r['source_type']}]" if r.get("source_type") else ""
+            lines.append(f"{i}. {r.get('title', '')}{hint}\n   {r['url']}\n   {(r.get('snippet') or '')[:300]}")
         return outcome.untrusted("web", "\n".join(lines))
 
     def _notes(self, args: dict) -> str:

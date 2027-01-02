@@ -1,0 +1,22 @@
+{
+  "binary": "F:\\A.U.R.A. PROJECT FOLDERS\\v2_main\\bin\\aura-engine.exe",
+  "binary_mb": 10.38,
+  "protocol": "aura-engine/1.0",
+  "dpi_scale_pct": 100,
+  "cold_start_plus_health_ms": 82.83,
+  "warm_rpc_ping_median_ms": 0.13,
+  "local_route_median_ms": 0.13,
+  "list_windows_ms": 2.74,
+  "window_count": 7,
+  "uia_dump_wall_ms": 216.56,
+  "uia_dump_internal_ms": 215,
+  "uia_total_nodes": 55,
+  "cv_diff_wall_ms": 30.73,
+  "cv_diff_internal_us": 30415,
+  "rss_mb": 27.53,
+  "model_calls": 0,
+  "held_inputs": [
+    0,
+    0
+  ]
+}

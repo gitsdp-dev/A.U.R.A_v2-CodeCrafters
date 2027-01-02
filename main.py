@@ -1102,11 +1102,17 @@ class AuraLive:
                 ),
             )
             if hasattr(self.ui, "set_orchestration_cancel"):
-                self.ui.set_orchestration_cancel(self._orchestrator.cancel_active)
+                self.ui.set_orchestration_cancel(self._cancel_all_tasks_from_ui)
             if hasattr(self.ui, "set_orchestration_pause"):
-                self.ui.set_orchestration_pause(self._orchestrator.pause_active)
+                self.ui.set_orchestration_pause(self._pause_all_tasks_from_ui)
             if hasattr(self.ui, "set_orchestration_resume"):
-                self.ui.set_orchestration_resume(self._resume_orchestration_from_ui)
+                self.ui.set_orchestration_resume(self._resume_all_tasks_from_ui)
+            if hasattr(self.ui, "set_screen_control_callbacks"):
+                self.ui.set_screen_control_callbacks(
+                    on_pause=self._pause_all_tasks_from_ui,
+                    on_resume=self._resume_all_tasks_from_ui,
+                    on_stop=self._cancel_all_tasks_from_ui,
+                )
             _resumable = self._orchestrator.list_resumable_plans()
             if _resumable:
                 self.ui.write_log(
@@ -1114,6 +1120,15 @@ class AuraLive:
                 )
         except Exception as _orch_exc:
             print(f"[Orchestration] Disabled due to init error: {_orch_exc}")
+        # [AURA-FEATURE: background-research]
+        self._task_engine = None
+        try:
+            from core.tasks import desktop as _task_desktop
+            self._task_engine = _task_desktop.attach(self.ui)
+            if hasattr(self.ui, "update_background_tasks"):
+                self.ui.update_background_tasks(self._task_engine.monitor_snapshot())
+        except Exception as _task_exc:
+            print(f"[Tasks] Background research engine unavailable: {_task_exc}")
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = lambda: (
             self._plugin_registry.settings_schemas()
@@ -1603,6 +1618,66 @@ class AuraLive:
         except Exception:
             pass
 
+    def _is_vision_scan_active(self) -> bool:
+        try:
+            from core.vision.object_scan import get_scan_session
+
+            sess = get_scan_session()
+            if sess.is_active:
+                return True
+        except Exception:
+            pass
+        fn = getattr(self.ui, "is_vision_scan_open", None)
+        return bool(callable(fn) and fn())
+
+    def _try_handle_vision_scan_text(self, text: str) -> bool:
+        """Route 'Scan This' and Vision Scan voice/text commands immediately."""
+        try:
+            from core.vision.object_scan.intents import match_vision_scan_intent
+
+            vs_intent = match_vision_scan_intent(
+                text, scan_active=self._is_vision_scan_active()
+            )
+        except Exception:
+            return False
+        if vs_intent is None:
+            return False
+        self._dispatch_vision_scan_intent(vs_intent)
+        return True
+
+    def _dispatch_vision_scan_intent(self, vs_intent) -> None:
+        if getattr(vs_intent, "needs_clarification", False):
+            msg = "Did you want me to activate the camera and scan the object in front of you?"
+            self.ui.write_log(f"SYS: Vision Scan — {msg}")
+            if callable(self.speak):
+                try:
+                    self.speak(msg)
+                except Exception:
+                    pass
+            return
+        action = str(getattr(vs_intent, "action", "") or "start")
+        target_hint = str(getattr(vs_intent, "target_hint", "") or "")
+        self.ui.write_log(f"SYS: Vision Scan command -> {action}")
+
+        def _run():
+            try:
+                out = self._action_registry.run(
+                    "vision_scan",
+                    {"action": action, "target_hint": target_hint},
+                    {
+                        "player": self.ui,
+                        "speak": self.speak,
+                        "response": None,
+                        "session_memory": None,
+                    },
+                )
+                if out:
+                    self.ui.write_log(f"SYS: Vision Scan — {str(out)[:220]}")
+            except Exception as exc:
+                self.ui.write_log(f"SYS: Vision Scan error ({type(exc).__name__}).")
+
+        threading.Thread(target=_run, name="aura-vision-scan-cmd", daemon=True).start()
+
     def _handle_presence_command(self, intent: str) -> None:
         pm = get_feature_registry().presence_manager
         if not pm:
@@ -1789,6 +1864,145 @@ class AuraLive:
                 )
         except Exception as exc:
             self.ui.write_log(f"SYS: Welcome greeting unavailable: {exc}")
+
+    # [AURA-FEATURE: background-research]
+    def _pause_all_tasks_from_ui(self, plan_id: str | None = None) -> None:
+        try:
+            from screen_agent import pause_active
+            pause_active()
+        except Exception:
+            pass
+        try:
+            from core.vision.session_manager import get_vision_session_manager
+            get_vision_session_manager().pause_active()
+        except Exception:
+            pass
+        if getattr(self, "_orchestrator", None) is not None:
+            self._orchestrator.pause_active(plan_id)
+        try:
+            from core.tasks import desktop as _task_desktop
+            active = _task_desktop.active_research()
+            eng = _task_desktop.engine()
+            if active and eng:
+                eng.pause(active["id"])
+        except Exception:
+            pass
+
+    def _cancel_all_tasks_from_ui(self, plan_id: str | None = None) -> None:
+        try:
+            from screen_agent import request_stop
+            request_stop()
+        except Exception:
+            pass
+        try:
+            from core.vision.session_manager import get_vision_session_manager
+            get_vision_session_manager().stop_all("Stopped from A.U.R.A. overlay.")
+        except Exception:
+            pass
+        if getattr(self, "_orchestrator", None) is not None:
+            self._orchestrator.cancel_active(plan_id)
+        try:
+            from core.tasks import desktop as _task_desktop
+            active = _task_desktop.active_research()
+            eng = _task_desktop.engine()
+            if active and eng:
+                eng.cancel(active["id"])
+        except Exception:
+            pass
+
+    def _resume_all_tasks_from_ui(self, plan_id: str | None = None) -> None:
+        try:
+            from screen_agent import resume_active
+            resume_active()
+        except Exception:
+            pass
+        try:
+            from core.vision.session_manager import get_vision_session_manager
+            get_vision_session_manager().resume_active()
+        except Exception:
+            pass
+        self._resume_orchestration_from_ui(plan_id)
+        try:
+            from core.tasks import desktop as _task_desktop
+            active = _task_desktop.active_research()
+            eng = _task_desktop.engine()
+            if active and eng and active.get("status") in ("paused", "waiting_quota"):
+                eng.resume(active["id"])
+        except Exception:
+            pass
+
+    def _try_handle_research_intent(self, text: str) -> str | None:
+        """Route explicit deep-research & active-research control commands directly
+        without blocking normal conversation or restarting ongoing work."""
+        try:
+            from core.tasks import desktop as _task_desktop
+            from core.tasks.intent import classify_research_intent, format_status_reply
+            from core.tasks.research import infer_request_spec
+
+            eng = getattr(self, "_task_engine", None) or _task_desktop.engine()
+            active = _task_desktop.active_research()
+            match = classify_research_intent(text, has_active_research=active is not None)
+            if not match:
+                return None
+
+            if eng is None:
+                eng = _task_desktop.ensure(self.ui)
+
+            kind = match["intent"]
+            if kind == "status_research":
+                summary = eng.progress_summary(active["id"]) if active else None
+                return format_status_reply(summary)
+
+            if kind == "pause_research":
+                if active and eng.pause(active["id"]):
+                    return f"Certainly — I've paused '{active['title']}' and saved its progress, sir."
+                return "There isn't a running research task to pause right now, sir."
+
+            if kind == "resume_research":
+                if active and eng.resume(active["id"]):
+                    return f"Right away — resuming '{active['title']}' from the saved checkpoint."
+                if active:
+                    return f"'{active['title']}' is already active in the background, sir."
+                return "There is no paused research task to resume, sir."
+
+            if kind == "cancel_research":
+                if active and eng.cancel(active["id"]):
+                    return f"Understood — I've cancelled '{active['title']}'."
+                return "There is no active research task to cancel, sir."
+
+            if kind == "finish_research":
+                if active and eng.cancel(active["id"], finish=True):
+                    return f"Understood — wrapping up '{active['title']}' now and preparing the document from what's gathered."
+                return "There is no active research task to wrap up, sir."
+
+            if kind == "steer_research":
+                if active and eng.steer(active["id"], match["note"]):
+                    return f"Noted — I've added that direction to '{active['title']}' without restarting it."
+                return None
+
+            if kind == "start_research":
+                spec = infer_request_spec(match["task"])
+                minutes = 12 if spec["doc_type"] in ("academic_paper", "comprehensive_research", "technical_paper", "literature_review") else 8
+                task = eng.start(
+                    task=match["task"],
+                    agent="researcher",
+                    minutes=minutes,
+                    deliver="voice",
+                    priority="background",
+                    extra={"research_options": spec},
+                )
+                dest = (
+                    f" and save it for {spec['editor'].title()}"
+                    if spec.get("editor") and spec["editor"] != "default"
+                    else f" as a formatted {spec['output_format'].upper()} document"
+                )
+                return (
+                    f"Certainly, sir. I've started background research on '{task['title']}'{dest}. "
+                    "I'll share milestone updates as it progresses, and I remain available for conversation or other tasks."
+                )
+        except Exception as exc:
+            print(f"[ResearchIntent] {exc}")
+        return None
 
     # [AURA-FEATURE: parallel-orchestration]
     def _resume_orchestration_from_ui(self, plan_id: str | None = None) -> None:
@@ -2189,9 +2403,12 @@ class AuraLive:
                 {"player": self.ui, "speak": self.speak,
                  "response": None, "session_memory": None},
             )
-            self.ui.write_log("SYS: Screen Agent task finished.")
+            self.ui.write_log(f"SYS: Screen Control — {str(result)[:220]}" if result else "SYS: Screen Control task finished.")
             if result:
                 await self._local_speak_sentence(str(result)[:320])
+            return
+        # [AURA-FEATURE: vision-scan]
+        if self._try_handle_vision_scan_text(text):
             return
         from core.vision.intents import match_computer_use_intent
         _cu_goal = match_computer_use_intent(text)
@@ -2819,6 +3036,9 @@ class AuraLive:
         self._begin_model_task()
         if self._cad_hooks.handle_text(text, speak=self.speak):
             return
+        # [AURA-FEATURE: vision-scan]
+        if self._try_handle_vision_scan_text(text):
+            return
         # [AURA-FEATURE: advanced-vision]
         from core.vision.intents import match_vision_intent
         from core.vision.service import get_vision_service
@@ -2906,9 +3126,34 @@ class AuraLive:
         except Exception:
             pass
         if self._local_mode_active and self._local_brain is not None:
+            _research_reply = self._try_handle_research_intent(text)
+            if _research_reply:
+                self.ui.write_log(f"{self._asst_name}: {_research_reply}")
+                self.ui.show_background_reply(_research_reply)
+                return
             asyncio.run_coroutine_threadsafe(
                 self._local_turn(text, log_user=False), self._loop
             )
+            return
+        # [AURA-FEATURE: background-research]
+        # Handle deep-research & ongoing-research control intents immediately
+        # without interrupting or restarting unrelated background work.
+        _research_reply = self._try_handle_research_intent(text)
+        if _research_reply:
+            self._record_user_text_turn(text)
+            self.ui.write_log(f"{self._asst_name}: {_research_reply}")
+            self.ui.show_background_reply(_research_reply)
+            if self.session:
+                self._submit_text_coro(
+                    self._send_text_to_session(
+                        text,
+                        prompt_override=(
+                            f"[BACKGROUND_RESEARCH_ALREADY_HANDLED] Tell the user in one concise, "
+                            f"natural butler sentence (do not call any tool): {_research_reply}"
+                        ),
+                    ),
+                    text,
+                )
             return
         # Proactively open A.U.R.A's built-in browser for direct search commands
         # so the browser responds immediately instead of waiting on a tool round-trip.
@@ -5050,6 +5295,15 @@ class AuraLive:
                                     continue
                                 if _is_open_aura_command(full_in):
                                     self._open_aura_window()
+                                # [AURA-FEATURE: vision-scan]
+                                if self._try_handle_vision_scan_text(full_in):
+                                    self.ui.write_log(f"You: {full_in}")
+                                    in_buf = []
+                                    out_buf = []
+                                    gemini_audio_buffer.clear()
+                                    if self._turn_done_event:
+                                        self._turn_done_event.set()
+                                    continue
                                 # [AURA-FEATURE: presence-awareness]
                                 presence_intent = match_presence_intent(full_in)
                                 if presence_intent:
@@ -5801,6 +6055,18 @@ class AuraLive:
                         for t in snap.get("tasks", [])
                         if t.get("status") in ("running", "waiting", "pending")
                     ] or None
+                try:
+                    from core.tasks import desktop as _task_desktop
+                    bg_snap = _task_desktop.monitor_snapshot()
+                    bg_active = [
+                        f"{t['title']} ({t['stage']})"
+                        for t in bg_snap.get("tasks", [])
+                        if t.get("status") in ("running", "queued", "paused", "waiting_quota")
+                    ]
+                    if bg_active:
+                        active_tasks = list(active_tasks or []) + bg_active
+                except Exception:
+                    pass
                 prompt = self._proactive.build_prompt(
                     memory       = memory,
                     monitors     = monitors or None,

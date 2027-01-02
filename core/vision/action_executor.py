@@ -67,7 +67,8 @@ class PyAutoGUIDriver:
 
     def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
         gui = self._gui()
-        gui.moveTo(int(x), int(y), duration=0.06)
+        gui.moveTo(int(x), int(y), duration=0.05)
+        time.sleep(0.03)
         gui.click(x=int(x), y=int(y), button=button, clicks=int(clicks))
 
     def move(self, x: int, y: int, *, duration: float = 0.08) -> None:
@@ -78,12 +79,25 @@ class PyAutoGUIDriver:
         self, x1: int, y1: int, x2: int, y2: int, *, button: str = "left", duration: float = 0.24
     ) -> None:
         gui = self._gui()
-        gui.moveTo(int(x1), int(y1), duration=0.06)
-        gui.dragTo(
-            int(x2), int(y2),
-            duration=max(0.08, min(1.5, float(duration))),
-            button=button,
-        )
+        sx, sy, ex, ey = int(x1), int(y1), int(x2), int(y2)
+        total_dur = max(0.08, min(1.5, float(duration)))
+        # Use explicit mouseDown -> smooth intermediate moves -> mouseUp so canvas
+        # apps (Paint, Whiteboard, Figma, etc.) register crisp continuous strokes.
+        gui.moveTo(sx, sy, duration=0.05)
+        time.sleep(0.02)
+        gui.mouseDown(x=sx, y=sy, button=button)
+        try:
+            steps = max(4, min(16, int(max(abs(ex - sx), abs(ey - sy)) // 35) + 4))
+            step_sleep = total_dur / float(steps)
+            for i in range(1, steps + 1):
+                t = i / float(steps)
+                ix = int(round(sx + (ex - sx) * t))
+                iy = int(round(sy + (ey - sy) * t))
+                gui.moveTo(ix, iy, duration=0.0)
+                if step_sleep > 0.002:
+                    time.sleep(step_sleep)
+        finally:
+            gui.mouseUp(x=ex, y=ey, button=button)
 
     def type_text(self, text: str, *, clear_first: bool = False, press_enter: bool = False) -> None:
         gui = self._gui()
@@ -246,6 +260,33 @@ class VisionActionExecutor:
                 else:
                     time.sleep(remaining)
                 summary = f"Waited {remaining:.1f}s"
+
+            elif name == "batch":
+                done_summaries: list[str] = []
+                for idx, sub in enumerate(action.steps):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return ActionExecutionResult(
+                            ok=False,
+                            action="batch",
+                            summary=f"Completed {idx}/{len(action.steps)} before cancel",
+                            error="Session cancelled during batch execution.",
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            cancelled=True,
+                        )
+                    sub_res = self.execute(sub, cancel_event=cancel_event)
+                    if not sub_res.ok:
+                        return ActionExecutionResult(
+                            ok=False,
+                            action="batch",
+                            summary=f"Step {idx + 1}/{len(action.steps)} failed ({sub.action})",
+                            error=sub_res.error,
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            cancelled=sub_res.cancelled,
+                        )
+                    done_summaries.append(sub_res.summary)
+                summary = f"Executed {len(done_summaries)} steps: " + "; ".join(done_summaries[:4])
+                if len(done_summaries) > 4:
+                    summary += f" (+{len(done_summaries) - 4} more)"
 
             elif name == "screenshot":
                 summary = "Captured fresh screenshot"

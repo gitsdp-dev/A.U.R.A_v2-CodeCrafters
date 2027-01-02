@@ -49,12 +49,45 @@ def cloud_allowed(settings: dict[str, Any]) -> bool:
     return bool(settings.get("cloud_opt_in"))
 
 
+def pause_active() -> bool:
+    """Pause the active Screen Control task (Rust sidecar + legacy session)."""
+    paused = False
+    try:
+        from .aura_engine import get_shared_engine
+        eng = get_shared_engine()
+        if eng.is_running:
+            eng.pause()
+            paused = True
+    except Exception:
+        pass
+    return paused
+
+
+def resume_active() -> bool:
+    """Resume the paused Screen Control task."""
+    resumed = False
+    try:
+        from .aura_engine import get_shared_engine
+        eng = get_shared_engine()
+        if eng.is_running:
+            eng.resume()
+            resumed = True
+    except Exception:
+        pass
+    return resumed
+
+
 def request_stop() -> None:
-    """Cancel the active Screen Agent operation, including a running CLI process."""
+    """Cancel the active Screen Agent operation, including Rust sidecar or CLI."""
     with _ACTIVE_LOCK:
         active = _ACTIVE_EVENT
     if active is not None:
         active.set()
+    try:
+        from .aura_engine import get_shared_engine
+        get_shared_engine().cancel("Stopped by user.")
+    except Exception:
+        pass
 
 
 def _reserve_rate_limit() -> bool:
@@ -86,6 +119,7 @@ class ScreenAgent:
         if settings:
             self.settings.update(settings)
         self._event = threading.Event()
+        self._explicit_client = client is not None
         if client is not None:
             self.client = client
         else:
@@ -955,6 +989,62 @@ class ScreenAgent:
             self._status(f"Verified accessibility state after step {step + 1}.")
         return f"Screen Agent stopped at its {max_steps}-step limit."
 
+    def _run_rust_engine(self, request: str) -> str | None:
+        """Delegate multi-step computer use to the persistent BUADive Rust sidecar."""
+        from .aura_engine import AuraEngineError, get_aura_ui_color, get_shared_engine
+
+        engine = get_shared_engine()
+        if not engine.available:
+            return None
+        provider_mode = str(self.settings.get("provider_mode") or "aura_gemini").lower()
+        coding_agent = str(self.settings.get("coding_agent") or "antigravity").lower()
+        model = (
+            str(self.settings.get("coding_agent_model") or "").strip()
+            if provider_mode == "coding_agent"
+            else str(self.settings.get("dedicated_gemini_model") or "gemini-2.5-flash").strip()
+            if provider_mode == "dedicated_gemini"
+            else ""
+        )
+        effort = str(self.settings.get("reasoning_effort") or "none").lower()
+
+        if provider_mode == "dedicated_gemini" and not str(self.settings.get("dedicated_gemini_api_key") or "").strip():
+            return (
+                "No dedicated Screen-Control Gemini API key is configured. "
+                "Open Settings → Screen Control to add one, or switch provider mode."
+            )
+        if not cloud_allowed(self.settings) and self.settings.get("engine") == "gemini":
+            return (
+                "Sending screen state to Google Gemini is disabled. Enable "
+                "'Allow accessibility text to be sent to Google Gemini' in Screen Control settings."
+            )
+
+        self._status(
+            f"Running via BUADive ({coding_agent if provider_mode == 'coding_agent' else provider_mode})."
+        )
+        try:
+            event = engine.run_task(
+                request,
+                max_turns=int(self.settings.get("max_model_turns", 12)),
+                show_overlay=bool(self.settings.get("show_cursor_overlay", True)),
+                provider_mode=provider_mode,
+                coding_agent=coding_agent,
+                model=model,
+                reasoning_effort=effort,
+                theme_color=get_aura_ui_color(),
+            )
+        except AuraEngineError as exc:
+            self._status("BUADive engine unavailable; check Screen Control settings.")
+            return f"BUADive engine error: {exc}"
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        calls = int(data.get("model_calls") or 0)
+        if event.get("type") == "result":
+            summary = str(data.get("summary") or "Task completed.").strip()
+            self._status(f"Done ({calls} model calls).")
+            return summary
+        message = str(data.get("message") or "Task stopped before completion.").strip()
+        self._status(f"Stopped ({calls} model calls).")
+        return message
+
     def run(self, goal: str) -> str:
         """Run the fast path or bounded accessibility-tree model loop."""
         global _ACTIVE_EVENT
@@ -968,18 +1058,37 @@ class ScreenAgent:
         if self.settings["engine"] == "gemini" and not cloud_allowed(self.settings):
             return "Enable the explicit cloud privacy opt-in before using Gemini for screen access."
         if not self.client.available:
-            self._status("No desktop accessibility backend is available.")
-            return (
-                "No desktop accessibility backend is available. Install pywinauto/pywin32 "
-                "(Windows) or `npm install -g agent-desktop`."
-            )
+            # Allow the bundled BUADive Rust sidecar even if Python UIA extras are absent.
+            if self.settings.get("backend", "auto") != "legacy":
+                from .aura_engine import get_shared_engine
+                if not get_shared_engine().available:
+                    self._status("No desktop accessibility backend is available.")
+                    return (
+                        "No desktop accessibility backend is available. Build aura-engine "
+                        "or install pywinauto/pywin32 (Windows)."
+                    )
+            else:
+                self._status("No desktop accessibility backend is available.")
+                return (
+                    "No desktop accessibility backend is available. Install pywinauto/pywin32 "
+                    "(Windows) or `npm install -g agent-desktop`."
+                )
         if not _RUN_LOCK.acquire(blocking=False):
             return "Screen Agent is already handling a desktop task."
 
         with _ACTIVE_LOCK:
             _ACTIVE_EVENT = self._event
         try:
-            self._status("Screen Agent started.")
+            self._status("Screen Control started.")
+            backend = str(self.settings.get("backend", "rust")).lower()
+            # Default backend is Rust (`aura-engine.exe`): skip slow Python pywinauto fastpath
+            # and route straight into BUADive's native Rust router/UIA/harness.
+            if backend in {"rust", "auto"} and self._llm_override is None and not self._explicit_client:
+                rust_result = self._run_rust_engine(request)
+                if rust_result is not None:
+                    return rust_result
+                if backend == "rust":
+                    return "The BUADive Rust engine (bin/aura-engine.exe) is not available."
             intent = match_fast_path(request)
             if intent is not None:
                 try:
@@ -1007,13 +1116,123 @@ class ScreenAgent:
             _RUN_LOCK.release()
 
 
-def run_screen_agent_action(parameters: dict[str, Any], player=None) -> str:
-    """Action-registry adapter; executes on the existing worker executor."""
+def _friendly_step_explanation(raw_message: str, state: str) -> str:
+    """Turn concise Rust TraceEvent titles into clear, plain-English butler updates."""
+    msg = " ".join(str(raw_message or "").split()).strip()
+    if state == "paused":
+        return "Paused — waiting for Resume or Stop."
+    if state == "cancelled":
+        return "Stopped right away and released all controls."
+    if not msg:
+        return "Working on the active screen."
+    low = msg.lower()
+    if "model" in low or "turn" in low or "planning" in low:
+        return f"Thinking through the next step ({msg})."
+    if "verify" in low or "check" in low:
+        return f"Double-checking the screen ({msg})."
+    if "approval" in low or "confirm" in low:
+        return f"Waiting for your approval before continuing ({msg})."
+    return msg
+
+
+def run_screen_agent_action(parameters: dict[str, Any], player=None, speak=None) -> str:
+    """Action-registry adapter; executes on the existing worker executor with live narration."""
+    from .aura_engine import get_shared_engine
+    from core.window_control import explicit_maximize_requested
+
     goal = str(parameters.get("goal") or parameters.get("request") or "").strip()
     status_callback = getattr(player, "write_log", None)
+    show_hud = getattr(player, "show_screen_control_hud", None)
+    update_hud = getattr(player, "update_screen_control_hud", None)
+    hide_hud = getattr(player, "hide_screen_control_hud", None)
+
+    last_narrated_at = [0.0]
+    last_narrated_text = [""]
+
+    def _narrate(text: str, *, force: bool = False) -> None:
+        safe = " ".join(str(text or "").split()).strip()[:180]
+        if not safe:
+            return
+        now = time.monotonic()
+        if not force and (safe == last_narrated_text[0] or (now - last_narrated_at[0]) < 3.5):
+            return
+        last_narrated_at[0] = now
+        last_narrated_text[0] = safe
+        if callable(status_callback):
+            try:
+                status_callback(f"A.U.R.A. (Screen Control): {safe}")
+            except Exception:
+                pass
+        if callable(speak) and force:
+            try:
+                speak(safe)
+            except Exception:
+                pass
+
+    cfg = get_settings()
+    pmode = str(cfg.get("provider_mode") or "aura_gemini").lower()
+    provider_label = (
+        f"Coding Agent ({cfg.get('coding_agent', 'antigravity')})"
+        if pmode == "coding_agent"
+        else ("Dedicated Gemini Key" if pmode == "dedicated_gemini" else "A.U.R.A. Gemini Key")
+    )
+
+    if callable(show_hud) and goal:
+        try:
+            show_hud(goal)
+        except Exception:
+            pass
+
+    if goal:
+        max_note = (
+            " I'll maximize the window as requested."
+            if explicit_maximize_requested(goal)
+            else " I'll keep windows at their normal size unless minimized."
+        )
+        _narrate(
+            f"Starting BUADive Screen Control via {provider_label} for: {goal}.{max_note}",
+            force=True,
+        )
+
+    def _on_hud_event(msg: dict[str, Any]) -> None:
+        mtype = str(msg.get("type") or "")
+        data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+        state = str(data.get("state") or mtype or "running")
+        if mtype == "result":
+            state = "cancelled" if data.get("cancelled") else ("done" if data.get("ok") else "failed")
+        raw_msg = str(data.get("message") or data.get("summary") or "").strip()
+        friendly = _friendly_step_explanation(raw_msg, state)
+        step_num = int(data.get("step") or 0)
+        display_msg = f"Step {step_num} · {friendly}" if step_num > 0 else friendly
+        calls = int(data.get("model_calls") or 0)
+        paused = bool(data.get("paused", False))
+
+        if state in {"paused", "cancelled"} or "approval" in raw_msg.lower():
+            _narrate(display_msg, force=True)
+        elif state == "running" and step_num > 0:
+            _narrate(display_msg, force=False)
+
+        if callable(update_hud):
+            try:
+                update_hud(state, display_msg, calls, paused)
+            except Exception:
+                pass
+
+    eng = get_shared_engine()
+    eng.set_hud_callback(_on_hud_event)
     if callable(status_callback):
         def report(message: str) -> None:
-            status_callback(f"SYS: Screen Agent — {message}")
+            status_callback(f"SYS: Screen Control — {message}")
     else:
         report = None
-    return ScreenAgent(status=report).run(goal)
+    try:
+        result = ScreenAgent(status=report).run(goal)
+        _narrate(f"Finished: {str(result)[:140]}", force=True)
+        return result
+    finally:
+        eng.set_hud_callback(None)
+        if callable(hide_hud):
+            try:
+                hide_hud()
+            except Exception:
+                pass

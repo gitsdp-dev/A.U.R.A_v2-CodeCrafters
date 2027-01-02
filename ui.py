@@ -685,6 +685,19 @@ def apply_ui_accent(accent_hex: str) -> bool:
         r, g, b = colorsys.hsv_to_rgb((h + dh) % 1.0, s, v)
         setattr(C, key, "#{:02x}{:02x}{:02x}".format(
             int(r * 255 + 0.5), int(g * 255 + 0.5), int(b * 255 + 0.5)))
+    # Sync live accent color to the BUADive cursor overlay only if it is already running.
+    try:
+        from screen_agent.aura_engine import get_shared_engine
+        _eng = get_shared_engine()
+        if _eng.is_running:
+            _hex = str(C.PRI)
+            threading.Thread(
+                target=lambda c=_hex, e=_eng: e.set_theme(c),
+                name="aura-engine-theme",
+                daemon=True,
+            ).start()
+    except Exception:
+        pass
     return True
 
 
@@ -2249,13 +2262,14 @@ class ReactorButtonRing(QWidget):
 
     _ITEMS = (
         ("news",    "NEWS",    "News / Briefing",          -90.0),
-        ("room",    "CAM",     "Room Watch  [F8]",         -45.0),
-        ("godseye", "OSIRIS",  "God's Eye / OSIRIS  [F10]",  0.0),
-        ("usdinr",  "USD/INR", "USD / INR Chart",           45.0),
-        ("neural",  "NEURAL",  "Neural Map  [Ctrl+Shift+N]", 90.0),
-        ("stats",   "SYS",     "System Stats",             135.0),
-        ("livetv",  "LIVE TV", "Live TV (Republic World)", 180.0),
-        ("weather", "WEATHER", "Weather  [F9]",           -135.0),
+        ("room",    "CAM",     "Room Watch  [F8]",         -50.0),
+        ("godseye", "OSIRIS",  "God's Eye / OSIRIS  [F10]", -10.0),
+        ("usdinr",  "USD/INR", "USD / INR Chart",           30.0),
+        ("scan",    "SCAN",    "Vision Scan",               70.0),
+        ("neural",  "NEURAL",  "Neural Map  [Ctrl+Shift+N]", 110.0),
+        ("stats",   "SYS",     "System Stats",             150.0),
+        ("livetv",  "LIVE TV", "Live TV (Republic World)", 190.0),
+        ("weather", "WEATHER", "Weather  [F9]",           -130.0),
     )
 
     def __init__(self, parent=None):
@@ -2412,6 +2426,21 @@ class ReactorButtonRing(QWidget):
             for idx, bh in enumerate((0.55, 0.95, 0.72)):
                 bx = x + (idx - 1) * r * 0.62
                 p.drawLine(QPointF(bx, y + r * 0.75), QPointF(bx, y + r * (0.75 - 1.45 * bh)))
+        elif key == "scan":
+            b = r * 0.88
+            t = r * 0.44
+            # Four corner reticle brackets
+            p.drawLine(QPointF(x - b, y - b), QPointF(x - b + t, y - b))
+            p.drawLine(QPointF(x - b, y - b), QPointF(x - b, y - b + t))
+            p.drawLine(QPointF(x + b - t, y - b), QPointF(x + b, y - b))
+            p.drawLine(QPointF(x + b, y - b), QPointF(x + b, y - b + t))
+            p.drawLine(QPointF(x - b, y + b - t), QPointF(x - b, y + b))
+            p.drawLine(QPointF(x - b, y + b), QPointF(x - b + t, y + b))
+            p.drawLine(QPointF(x + b - t, y + b), QPointF(x + b, y + b))
+            p.drawLine(QPointF(x + b, y + b - t), QPointF(x + b, y + b))
+            # Center scan line + target ellipse
+            p.drawLine(QPointF(x - r * 0.62, y), QPointF(x + r * 0.62, y))
+            p.drawEllipse(QPointF(x, y), r * 0.28, r * 0.28)
         elif key == "neural":
             pts = (
                 QPointF(x, y - r * 0.75),
@@ -8373,7 +8402,7 @@ class PluginSettingsOverlay(QWidget):
                 ab.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
                 ab.setCursor(Qt.CursorShape.PointingHandCursor)
                 ab.setStyleSheet(f"""
-                    QPushButton {{ background: #1f0e00; color: {C.PRI};
+                    QPushButton {{ background: {C.PANEL2}; color: {C.PRI};
                         border: 1px solid {C.PRI_DIM}; border-radius: 0px; }}
                     QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}
                 """)
@@ -9633,6 +9662,7 @@ class OrchestrationMonitorWidget(QFrame):
         self._on_resume = on_resume
         self._details_expanded = False
         self._last_snapshot: dict = {"active_workers": 0, "queued_tasks": 0, "tasks": []}
+        self._bg_snapshot: dict = {}
         self.setObjectName("OrchestrationMonitorWidget")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -9730,10 +9760,18 @@ class OrchestrationMonitorWidget(QFrame):
 
     def _handle_pause_resume(self) -> None:
         st = str(self._last_snapshot.get("plan_status", "idle")).lower()
-        if st == "paused":
+        if st == "paused" or self._pause_btn.text() == "RESUME":
+            self._pause_btn.setText("PAUSE")
+            self._verif_badge.setText("[RUNNING]")
+            self._verif_badge.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+            self._last_snapshot["plan_status"] = "running"
             if callable(self._on_resume):
                 self._on_resume(self._last_snapshot.get("plan_id") or None)
         else:
+            self._pause_btn.setText("RESUME")
+            self._verif_badge.setText("[PAUSED]")
+            self._verif_badge.setStyleSheet("color: #e6b74f; background: transparent;")
+            self._last_snapshot["plan_status"] = "paused"
             if callable(self._on_pause):
                 self._on_pause(self._last_snapshot.get("plan_id") or None)
 
@@ -9804,12 +9842,48 @@ class OrchestrationMonitorWidget(QFrame):
         vbox = QVBoxLayout(content)
         vbox.setContentsMargins(2, 2, 2, 2)
         vbox.setSpacing(4)
-        tasks = self._last_snapshot.get("tasks") or []
-        if not tasks:
+        tasks = list(self._last_snapshot.get("tasks") or [])
+        bg_tasks = list(getattr(self, "_bg_snapshot", {}).get("tasks") or [])
+        if not tasks and not bg_tasks:
             empty = QLabel("No active tasks.")
             empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
             vbox.addWidget(empty)
         else:
+            for bt in bg_tasks[:6]:
+                raw_st = str(bt.get("status", "queued")).lower()
+                stage = str(bt.get("stage") or raw_st).upper()
+                color = {
+                    "running": C.PRI,
+                    "done": "#5ce6a0",
+                    "paused": "#e6b74f",
+                    "waiting_quota": "#e6b74f",
+                    "failed": "#ff6b6b",
+                }.get(raw_st, C.TEXT_DIM)
+                title = str(bt.get("title") or bt.get("id") or "Research")
+                sub = ""
+                if bt.get("subtopics_total"):
+                    sub = f" {bt.get('subtopics_done', 0)}/{bt['subtopics_total']} topics"
+                if bt.get("sources_read"):
+                    sub += f" · {bt['sources_read']} src"
+                if bt.get("stale"):
+                    sub += " · STALLED?"
+                line = f"[{stage}] {title[:40]}{sub}"
+                row = QLabel(line)
+                row.setFont(QFont("Courier New", 8))
+                row.setStyleSheet(f"color: {color}; background: transparent;")
+                row.setWordWrap(self._details_expanded)
+                vbox.addWidget(row)
+                if self._details_expanded and bt.get("last_update"):
+                    detail = QLabel(f"   ↳ {str(bt['last_update'])[:96]}")
+                    detail.setFont(QFont("Courier New", 7))
+                    detail.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+                    detail.setWordWrap(True)
+                    vbox.addWidget(detail)
+                if self._details_expanded and bt.get("document"):
+                    doc_lbl = QLabel(f"   📄 {Path(str(bt['document'])).name}")
+                    doc_lbl.setFont(QFont("Courier New", 7))
+                    doc_lbl.setStyleSheet(f"color: #5ce6a0; background: transparent;")
+                    vbox.addWidget(doc_lbl)
             for t in tasks:
                 raw_st = str(t.get("status", "waiting")).lower()
                 label, color = self._STATUS_LABELS.get(raw_st, ("Waiting", C.TEXT_DIM))
@@ -9828,6 +9902,277 @@ class OrchestrationMonitorWidget(QFrame):
                 vbox.addWidget(row)
         vbox.addStretch()
         self._scroll.setWidget(content)
+
+    def update_background_snapshot(self, snapshot: dict) -> None:
+        self._bg_snapshot = dict(snapshot or {})
+        self.update_snapshot(self._last_snapshot)
+
+
+class ScreenControlOverlay(QWidget):
+    """Always-on-top, draggable HUD bar tracking live BUADive Screen Control progress.
+
+    Floats cleanly above all other apps (Notepad, Calculator, Chrome, etc.) while a
+    task is running or paused, styled from A.U.R.A.'s live palette (`C.*`).
+    """
+
+    def __init__(self, on_pause=None, on_resume=None, on_stop=None, parent=None):
+        super().__init__(parent)
+        self._on_pause = on_pause
+        self._on_resume = on_resume
+        self._on_stop = on_stop
+        self._paused = False
+        self._stopped = False
+        self._started_at = 0.0
+        self._model_calls = 0
+        self._drag_pos: QPoint | None = None
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setObjectName("ScreenControlOverlay")
+        self.setFixedWidth(430)
+
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(500)
+        self._tick_timer.timeout.connect(self._update_meta)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 9, 12, 10)
+        outer.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self._badge = QLabel("● BUADIVE · RUNNING")
+        self._badge.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        top.addWidget(self._badge)
+        top.addStretch()
+        self._meta = QLabel("0 calls · 00:00")
+        self._meta.setFont(QFont("Courier New", 8))
+        top.addWidget(self._meta)
+        self._close_btn = QPushButton("✕")
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._close_btn.clicked.connect(self.hide)
+        top.addWidget(self._close_btn)
+        outer.addLayout(top)
+
+        self._goal_lbl = QLabel("")
+        self._goal_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._goal_lbl.setWordWrap(False)
+        outer.addWidget(self._goal_lbl)
+
+        self._step_lbl = QLabel("Preparing task…")
+        self._step_lbl.setFont(QFont("Courier New", 8))
+        self._step_lbl.setWordWrap(False)
+        outer.addWidget(self._step_lbl)
+
+        self._progress = QProgressBar()
+        self._progress.setFixedHeight(4)
+        self._progress.setTextVisible(False)
+        self._progress.setRange(0, 0)
+        outer.addWidget(self._progress)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self._pause_btn = QPushButton("PAUSE")
+        self._pause_btn.setFixedHeight(26)
+        self._pause_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._pause_btn.clicked.connect(self._toggle_pause)
+        btns.addWidget(self._pause_btn, stretch=1)
+
+        self._stop_btn = QPushButton("STOP")
+        self._stop_btn.setFixedHeight(26)
+        self._stop_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._stop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._stop_btn.clicked.connect(self._handle_stop)
+        btns.addWidget(self._stop_btn, stretch=1)
+        outer.addLayout(btns)
+
+        self.apply_theme()
+
+    def set_callbacks(self, on_pause=None, on_resume=None, on_stop=None) -> None:
+        self._on_pause = on_pause
+        self._on_resume = on_resume
+        self._on_stop = on_stop
+
+    def apply_theme(self) -> None:
+        self.setStyleSheet(f"""
+            QWidget#ScreenControlOverlay {{
+                background: {C.DARK};
+                border: 1px solid {C.PRI};
+                border-radius: 0px;
+            }}
+        """)
+        self._badge.setStyleSheet(
+            f"color: {'#e6b74f' if self._paused else ('#ff6b6b' if self._stopped else C.PRI)}; background: transparent;"
+        )
+        self._meta.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._goal_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        self._step_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; }}"
+            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; }}"
+        )
+        self._progress.setStyleSheet(f"""
+            QProgressBar {{ background: {C.PANEL2}; border: 1px solid {C.BORDER}; border-radius: 0px; }}
+            QProgressBar::chunk {{ background: {('#e6b74f' if self._paused else C.PRI)}; border-radius: 0px; }}
+        """)
+        self._pause_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.PRI}; border: 1px solid {C.PRI_DIM}; }}"
+            f"QPushButton:hover {{ background: {C.PRI_GHO}; border-color: {C.PRI}; }}"
+        )
+        self._stop_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 68, 68, 0.14); color: #ff6b6b; border: 1px solid #ff4444; }"
+            "QPushButton:hover { background: rgba(255, 68, 68, 0.28); color: #ffffff; }"
+        )
+
+    def _position_top_center(self) -> None:
+        if self.isVisible():
+            return
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        self.adjustSize()
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + 18
+        self.move(x, y)
+
+    def _update_meta(self) -> None:
+        elapsed = int(max(0.0, time.monotonic() - self._started_at)) if self._started_at else 0
+        mm, ss = divmod(elapsed, 60)
+        self._meta.setText(f"{self._model_calls} calls · {mm:02d}:{ss:02d}")
+
+    def _toggle_pause(self) -> None:
+        if self._stopped:
+            return
+        if self._paused:
+            self._paused = False
+            self._pause_btn.setText("PAUSE")
+            self._badge.setText("● BUADIVE · RUNNING")
+            self._step_lbl.setText("Resuming…")
+            self._progress.setRange(0, 0)
+            self.apply_theme()
+            if callable(self._on_resume):
+                threading.Thread(target=self._on_resume, daemon=True).start()
+        else:
+            self._paused = True
+            self._pause_btn.setText("RESUME")
+            self._badge.setText("❚❚ BUADIVE · PAUSED")
+            self._step_lbl.setText("Paused — click RESUME or STOP.")
+            self._progress.setRange(0, 100)
+            self._progress.setValue(50)
+            self.apply_theme()
+            if callable(self._on_pause):
+                threading.Thread(target=self._on_pause, daemon=True).start()
+
+    def _handle_stop(self) -> None:
+        self._stopped = True
+        self._paused = False
+        self._badge.setText("■ BUADIVE · STOPPED")
+        self._step_lbl.setText("Stopping immediately…")
+        self._pause_btn.setEnabled(False)
+        self._stop_btn.setEnabled(False)
+        self._progress.setRange(0, 100)
+        self._progress.setValue(0)
+        self._tick_timer.stop()
+        self.apply_theme()
+        if callable(self._on_stop):
+            threading.Thread(target=self._on_stop, daemon=True).start()
+        self._hide_timer.start(1800)
+
+    def handle_event(self, payload: dict) -> None:
+        action = str(payload.get("action") or "")
+        if action == "show":
+            self._hide_timer.stop()
+            self._paused = False
+            self._stopped = False
+            self._model_calls = 0
+            self._started_at = time.monotonic()
+            goal = str(payload.get("goal") or "").strip()
+            self._goal_lbl.setText(goal if len(goal) <= 58 else goal[:55] + "...")
+            self._step_lbl.setText("Starting BUADive engine…")
+            self._badge.setText("● BUADIVE · RUNNING")
+            self._pause_btn.setText("PAUSE")
+            self._pause_btn.setEnabled(True)
+            self._stop_btn.setEnabled(True)
+            self._progress.setRange(0, 0)
+            self.apply_theme()
+            self._update_meta()
+            self._position_top_center()
+            self.show()
+            self.raise_()
+            self._tick_timer.start()
+        elif action == "update":
+            if self._stopped:
+                return
+            state = str(payload.get("state") or "running").lower()
+            text = str(payload.get("step_text") or "").strip()
+            self._model_calls = int(payload.get("model_calls") or self._model_calls)
+            paused = bool(payload.get("paused", state == "paused"))
+            self._paused = paused
+            if state == "cancelled":
+                self._stopped = True
+                self._badge.setText("■ BUADIVE · STOPPED")
+                self._progress.setRange(0, 100)
+                self._progress.setValue(0)
+                self._tick_timer.stop()
+            elif state == "done":
+                self._badge.setText("✓ BUADIVE · DONE")
+                self._progress.setRange(0, 100)
+                self._progress.setValue(100)
+                self._tick_timer.stop()
+            elif state == "failed":
+                self._badge.setText("! BUADIVE · STOPPED")
+                self._progress.setRange(0, 100)
+                self._progress.setValue(0)
+                self._tick_timer.stop()
+            elif paused:
+                self._badge.setText("❚❚ BUADIVE · PAUSED")
+                self._pause_btn.setText("RESUME")
+                self._progress.setRange(0, 100)
+                self._progress.setValue(50)
+            else:
+                self._badge.setText("● BUADIVE · RUNNING")
+                self._pause_btn.setText("PAUSE")
+                self._progress.setRange(0, 0)
+            if text:
+                self._step_lbl.setText(text if len(text) <= 64 else text[:61] + "...")
+            self._update_meta()
+            self.apply_theme()
+            if not self.isVisible():
+                self._position_top_center()
+                self.show()
+                self.raise_()
+        elif action == "hide":
+            self._tick_timer.stop()
+            if self.isVisible():
+                self._hide_timer.start(2200)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, _event):
+        self._drag_pos = None
 
 
 @_motion_overlay
@@ -11340,94 +11685,137 @@ def _browser_stylesheet() -> str:
     """Built from the live palette; retheme_all_widgets() swaps the colours in
     these sheets when the accent changes, like every other panel."""
     return f"""
-        QWidget#AuraBrowserWin {{ background: {C.DARK}; }}
-        QFrame#BrowserBody {{ background: {C.DARK}; border: 1px solid {C.BORDER_B}; }}
-        QWidget#BrowserHdr {{ background: {C.DARK}; border-bottom: 1px solid {C.BORDER}; }}
-        QWidget#BrowserNote {{ background: {C.PRI_GHO}; border-bottom: 1px solid {C.BORDER}; }}
+        QWidget#AuraBrowserWin {{ background: transparent; }}
+        QFrame#BrowserBody {{ background: transparent; border: none; }}
+        QWidget#BrowserHdr {{ background: transparent; border: none; }}
+        QWidget#BrowserBar {{ background: {C.DARK}; border-bottom: 1px solid {C.BORDER}; }}
+        QLabel#BrowserBadge {{
+            color: {C.PRI}; background: {C.PRI_GHO};
+            border: 1px solid {C.BORDER_A}; border-radius: 0px;
+            padding: 1px 6px; letter-spacing: 1px;
+        }}
+        QLabel#BrowserUrlPrefix {{
+            color: {C.TEXT_DIM}; background: {C.DARK};
+            border: 1px solid {C.BORDER}; border-right: none;
+            padding: 0px 6px;
+        }}
+        QWidget#BrowserNote {{
+            background: {C.PRI_GHO};
+            border-bottom: 1px solid {C.BORDER_A};
+            border-left: 2px solid {C.PRI};
+        }}
         QLabel#BrowserNoteText {{ color: {C.TEXT}; background: transparent; border: none; }}
         QLineEdit#BrowserUrl {{
-            background: {C.DARK}; color: {C.TEXT};
-            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 3px 8px;
+            background: {C.DARK}; color: {C.WHITE};
+            border: 1px solid {C.BORDER_A}; border-radius: 0px; padding: 3px 8px;
             selection-background-color: {C.PRI_GHO};
+            selection-color: {C.PRI};
         }}
         QLineEdit#BrowserUrl:focus {{ border: 1px solid {C.PRI}; }}
         QPushButton#BrowserBtn, QPushButton#BrowserTextBtn {{
             background: {C.PANEL}; color: {C.PRI};
-            border: 1px solid {C.PRI_DIM}; border-radius: 0px;
+            border: 1px solid {C.BORDER_A}; border-radius: 0px;
+            letter-spacing: 1px;
         }}
         QPushButton#BrowserTextBtn {{ padding: 0 10px; }}
         QPushButton#BrowserBtn:hover, QPushButton#BrowserTextBtn:hover {{
-            background: {C.PRI_GHO}; border: 1px solid {C.PRI};
+            background: {C.PRI_GHO}; color: {C.WHITE}; border: 1px solid {C.PRI};
         }}
         QPushButton#BrowserBtn:disabled {{ color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; }}
-        QPushButton#BrowserClose {{ background: transparent; color: {C.TEXT_DIM}; border: none; }}
-        QPushButton#BrowserClose:hover {{ color: {C.MUTED_C}; }}
+        QPushButton#BrowserMax {{
+            background: transparent; color: {C.TEXT_DIM};
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px;
+        }}
+        QPushButton#BrowserMax:hover {{
+            color: {C.PRI}; border-color: {C.PRI}; background: {C.PRI_GHO};
+        }}
+        QPushButton#BrowserClose {{
+            background: transparent; color: {C.TEXT_DIM};
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px;
+        }}
+        QPushButton#BrowserClose:hover {{
+            color: {C.MUTED_C}; border-color: {C.MUTED_C};
+            background: rgba(255, 51, 85, 28);
+        }}
         QProgressBar#BrowserProgress {{ background: {C.DARK}; border: none; }}
         QProgressBar#BrowserProgress::chunk {{ background: {C.PRI}; }}
     """
 
 
 class _BrowserPopup(_FramelessEdges, QWidget):
-    """Small window for a page's pop-up (sign-in dialogs and the like). The
+    """Small HUD window for a page's pop-up (sign-in dialogs and the like). The
     address stays visible so you can see where you are signing in."""
 
     closed = pyqtSignal(object)
+    _HUD_CUT = 11.0
+    _HUD_HDR_H = 32.0
 
     def __init__(self, owner: "AuraBrowserWindow"):
         super().__init__(owner, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self._owner = owner
+        self._last_mask_key = None
         self.setObjectName("AuraBrowserWin")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMouseTracking(True)
         self.setMinimumSize(360, 300)
 
-        E = self._EDGE
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(E, E, E, E)
-        outer.setSpacing(0)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(8, 2, 8, 8)
+        self._outer.setSpacing(0)
         self._body = QFrame(self)
         self._body.setObjectName("BrowserBody")
         self._body.setCursor(Qt.CursorShape.ArrowCursor)
-        outer.addWidget(self._body)
+        self._outer.addWidget(self._body)
         body = QVBoxLayout(self._body)
-        body.setContentsMargins(1, 1, 1, 1)
+        body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
         self._hdr = _BrowserHeader(self)
         hl = QHBoxLayout(self._hdr)
-        hl.setContentsMargins(10, 0, 6, 0)
-        hl.setSpacing(8)
+        hl.setContentsMargins(10, 0, 2, 0)
+        hl.setSpacing(6)
         dot = QLabel("◈")
         dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
         dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(dot)
-        tag = QLabel("POP-UP")
-        tag.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1px; border: none;")
+        tag = QLabel("POP-UP // WEB VIEWPORT")
+        tag.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px; border: none;")
         tag.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(tag)
         self._title = QLabel("")
-        self._title.setFont(QFont("Courier New", 8))
+        self._title.setFont(QFont("Consolas", 8))
         self._title.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
         self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(self._title, 1)
         close = QPushButton("✕")
         close.setObjectName("BrowserClose")
-        close.setFixedSize(22, 22)
-        close.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        close.setFixedSize(18, 18)
+        close.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setToolTip("Close pop-up")
         close.clicked.connect(self.close)
         hl.addWidget(close)
         body.addWidget(self._hdr)
 
         bar = QWidget(self._body)
+        bar.setObjectName("BrowserBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(8, 6, 8, 6)
+        bl.setContentsMargins(8, 5, 8, 5)
+        bl.setSpacing(0)
+        pref = QLabel("URL")
+        pref.setObjectName("BrowserUrlPrefix")
+        pref.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        pref.setFixedHeight(26)
+        pref.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bl.addWidget(pref)
         self._url = QLineEdit()
         self._url.setObjectName("BrowserUrl")
-        self._url.setFont(QFont("Courier New", 9))
+        self._url.setFont(QFont("Consolas", 9))
+        self._url.setFixedHeight(26)
         self._url.setReadOnly(True)
         bl.addWidget(self._url)
         body.addWidget(bar)
@@ -11439,6 +11827,11 @@ class _BrowserPopup(_FramelessEdges, QWidget):
         self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         body.addWidget(self.view, 1)
 
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self._grip.setStyleSheet("background: transparent;")
+        self._grip.raise_()
+
         self.page.windowCloseRequested.connect(self.close)     # window.close()
         self.page.geometryChangeRequested.connect(self._on_geometry)
         self.view.urlChanged.connect(self._on_url)
@@ -11446,9 +11839,39 @@ class _BrowserPopup(_FramelessEdges, QWidget):
         self.setStyleSheet(_browser_stylesheet())
 
         self._place(520, 680)
+        self._sync_frame_mask()
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _sync_frame_mask(self) -> None:
+        key = (self.width(), self.height())
+        if key == self._last_mask_key:
+            return
+        self._last_mask_key = key
+        self.setMask(_hud_frame_region(self.rect(), cut=self._HUD_CUT))
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C.DARK))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        _paint_hud_frame(
+            p,
+            QRectF(self.rect()),
+            cut=self._HUD_CUT,
+            accent_hex=C.PRI,
+            header_h=self._HUD_HDR_H,
+            ticks=True,
+            fan_side="left",
+        )
+        p.end()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._sync_frame_mask()
+        if hasattr(self, "_grip"):
+            self._grip.move(max(0, self.width() - 18), max(0, self.height() - 18))
+            self._grip.raise_()
 
     def toggle_maximize(self) -> None:          # the header's double-click
         return
@@ -11498,6 +11921,8 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
     native_stream_requested = pyqtSignal(str)       # user asked to play this stream natively
 
     _EDGE = 7                               # invisible resize border, px
+    _HUD_CUT = 11.0
+    _HUD_HDR_H = 32.0
     _NEWS_W, _NEWS_H = 520, 280             # the briefing panel's largest size
     _SCALE = 3
 
@@ -11505,9 +11930,10 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         super().__init__(main, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self._main = main
         self._backend = backend                 # "qt" = built-in Chromium · "edge" = WebView2
+        self._last_mask_key = None
         self.setObjectName("AuraBrowserWin")
         self.setWindowTitle("A.U.R.A Browser")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMouseTracking(True)
         self.setMinimumSize(480, 320)
 
@@ -11569,53 +11995,58 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
                 pass
 
     def _build_ui(self) -> None:
-        E = self._EDGE
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(E, E, E, E)
-        outer.setSpacing(0)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(8, 2, 8, 8)
+        self._outer.setSpacing(0)
 
         self._body = QFrame(self)
         self._body.setObjectName("BrowserBody")
         self._body.setCursor(Qt.CursorShape.ArrowCursor)
-        outer.addWidget(self._body)
+        self._outer.addWidget(self._body)
         body = QVBoxLayout(self._body)
-        body.setContentsMargins(1, 1, 1, 1)
+        body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
         # header ----------------------------------------------------------
         self._hdr = _BrowserHeader(self)
         hl = QHBoxLayout(self._hdr)
-        hl.setContentsMargins(10, 0, 6, 0)
-        hl.setSpacing(8)
+        hl.setContentsMargins(10, 0, 2, 0)
+        hl.setSpacing(6)
         dot = QLabel("◈")
         dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
         dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(dot)
-        tag = QLabel("BROWSER" if self._backend == "qt" else "BROWSER · EDGE")
-        tag.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1px; border: none;")
+        tag = QLabel("BROWSER // WEB VIEWPORT" if self._backend == "qt" else "BROWSER · EDGE // WEB VIEWPORT")
+        tag.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px; border: none;")
         tag.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(tag)
         self._title = QLabel("")
-        self._title.setFont(QFont("Courier New", 8))
+        self._title.setFont(QFont("Consolas", 8))
         self._title.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
         self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(self._title, 1)
 
+        engine_badge = QLabel("CHROMIUM" if self._backend == "qt" else "EDGE")
+        engine_badge.setObjectName("BrowserBadge")
+        engine_badge.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        engine_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(engine_badge)
+
         self._max_btn = QPushButton("▢")
-        self._max_btn.setObjectName("BrowserClose")
-        self._max_btn.setFixedSize(22, 22)
-        self._max_btn.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        self._max_btn.setObjectName("BrowserMax")
+        self._max_btn.setFixedSize(18, 18)
+        self._max_btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._max_btn.setToolTip("Maximise / restore")
         self._max_btn.clicked.connect(self.toggle_maximize)
         hl.addWidget(self._max_btn)
         close = QPushButton("✕")
         close.setObjectName("BrowserClose")
-        close.setFixedSize(22, 22)
-        close.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        close.setFixedSize(18, 18)
+        close.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setToolTip("Close (stops playback)")
         close.clicked.connect(self.close)
@@ -11624,15 +12055,17 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
 
         # toolbar ---------------------------------------------------------
         self._bar = QWidget(self._body)
+        self._bar.setObjectName("BrowserBar")
+        self._bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         bl = QHBoxLayout(self._bar)
-        bl.setContentsMargins(8, 6, 8, 6)
+        bl.setContentsMargins(8, 5, 8, 5)
         bl.setSpacing(5)
 
         def _btn(txt: str, tip: str, fn) -> QPushButton:
             b = QPushButton(txt)
             b.setObjectName("BrowserBtn")
-            b.setFixedSize(30, 26)
-            b.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+            b.setFixedSize(28, 24)
+            b.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip(tip)
             b.clicked.connect(fn)
@@ -11651,14 +12084,26 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         self._reload = _btn("⟳", "Reload (F5)", self._reload_or_stop)
         self._sound = _btn("🔊", "Sound on / off", self._toggle_sound)
         self._ext = _btn("↗", "Open this page in the PC browser", self._open_external)
+
+        url_wrap = QHBoxLayout()
+        url_wrap.setSpacing(0)
+        url_prefix = QLabel("URL")
+        url_prefix.setObjectName("BrowserUrlPrefix")
+        url_prefix.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        url_prefix.setFixedHeight(24)
+        url_prefix.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        url_wrap.addWidget(url_prefix)
         self._url = QLineEdit()
         self._url.setObjectName("BrowserUrl")
-        self._url.setFont(QFont("Courier New", 9))
-        self._url.setPlaceholderText("Type a website or a search…")
+        self._url.setFont(QFont("Consolas", 9))
+        self._url.setFixedHeight(24)
+        self._url.setPlaceholderText("Enter URL or search query…")
         self._url.returnPressed.connect(lambda: self.go_text(self._url.text()))
+        url_wrap.addWidget(self._url, 1)
+
         for w in (self._back, self._fwd, self._reload):
             bl.addWidget(w)
-        bl.addWidget(self._url, 1)
+        bl.addLayout(url_wrap, 1)
         bl.addWidget(self._sound)
         bl.addWidget(self._ext)
         body.addWidget(self._bar)
@@ -11680,13 +12125,13 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         nl.setSpacing(8)
         self._note_text = QLabel("")
         self._note_text.setObjectName("BrowserNoteText")
-        self._note_text.setFont(QFont("Courier New", 8))
+        self._note_text.setFont(QFont("Consolas", 8))
         self._note_text.setWordWrap(True)
         nl.addWidget(self._note_text, 1)
         self._note_edge = QPushButton("PLAY HERE · EDGE ENGINE")
         self._note_edge.setObjectName("BrowserTextBtn")
         self._note_edge.setFixedHeight(22)
-        self._note_edge.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._note_edge.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
         self._note_edge.setCursor(Qt.CursorShape.PointingHandCursor)
         self._note_edge.clicked.connect(self._request_edge)
         self._note_edge.hide()
@@ -11694,7 +12139,7 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         self._note_native = QPushButton("▶ PLAY NATIVE (HLS)")
         self._note_native.setObjectName("BrowserTextBtn")
         self._note_native.setFixedHeight(22)
-        self._note_native.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._note_native.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
         self._note_native.setCursor(Qt.CursorShape.PointingHandCursor)
         self._note_native.clicked.connect(self._request_native_stream)
         self._note_native.hide()
@@ -11702,14 +12147,14 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         note_btn = QPushButton("OPEN IN PC BROWSER ↗")
         note_btn.setObjectName("BrowserTextBtn")
         note_btn.setFixedHeight(22)
-        note_btn.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        note_btn.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
         note_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         note_btn.clicked.connect(self._open_external)
         nl.addWidget(note_btn)
         note_x = QPushButton("✕")
         note_x.setObjectName("BrowserClose")
-        note_x.setFixedSize(20, 20)
-        note_x.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        note_x.setFixedSize(18, 18)
+        note_x.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         note_x.setCursor(Qt.CursorShape.PointingHandCursor)
         note_x.clicked.connect(self._notice.hide)
         nl.addWidget(note_x)
@@ -11718,6 +12163,11 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
 
         self.view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         body.addWidget(self.view, 1)
+
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self._grip.setStyleSheet("background: transparent;")
+        self._grip.raise_()
 
         # wiring ----------------------------------------------------------
         self.view.loadStarted.connect(self._on_load_started)
@@ -11768,12 +12218,53 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
                 self.open_url(url, fb)
         self.view.setFocus()
 
+    def _sync_frame_mask(self) -> None:
+        full = self.isMaximized() or self.isFullScreen()
+        key = (bool(full), self.width(), self.height())
+        if key == getattr(self, "_last_mask_key", None):
+            return
+        self._last_mask_key = key
+        target_m = (0, 0, 0, 0) if self.isFullScreen() else ((2, 2, 2, 2) if self.isMaximized() else (8, 2, 8, 8))
+        if hasattr(self, "_outer"):
+            cm = self._outer.contentsMargins()
+            if (cm.left(), cm.top(), cm.right(), cm.bottom()) != target_m:
+                self._outer.setContentsMargins(*target_m)
+        if full:
+            self.clearMask()
+        else:
+            self.setMask(_hud_frame_region(self.rect(), cut=self._HUD_CUT))
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C.DARK))
+        if not self.isFullScreen():
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if self.isMaximized():
+                r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+                p.setPen(QPen(qcol(C.PRI), 1.0))
+                p.drawRect(r)
+                hy = r.top() + self._HUD_HDR_H
+                p.setPen(QPen(qcol(C.BORDER_A), 1.0))
+                p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
+            else:
+                _paint_hud_frame(
+                    p,
+                    QRectF(self.rect()),
+                    cut=self._HUD_CUT,
+                    accent_hex=C.PRI,
+                    header_h=self._HUD_HDR_H,
+                    ticks=True,
+                    fan_side="left",
+                )
+        p.end()
+
     def present(self) -> None:
         if not self._placed:
             self._place()
             self._placed = True
         if self.isMinimized():
             self.showNormal()
+        self._sync_frame_mask()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -11782,11 +12273,17 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
         if self.isFullScreen():
             return
         if self.isMaximized():
+            self._last_mask_key = None
             self.showNormal()
             self._max_btn.setText("▢")
+            self._sync_frame_mask()
         else:
+            self.clearMask()
+            self._last_mask_key = None
             self.showMaximized()
             self._max_btn.setText("❐")
+            self._sync_frame_mask()
+        self.update()
 
     def shutdown(self) -> None:
         """App exit: release the engine objects in a safe order."""
@@ -11909,13 +12406,26 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._sync_frame_mask()
         self._refresh_title()
+        if hasattr(self, "_grip"):
+            self._grip.move(max(0, self.width() - 18), max(0, self.height() - 18))
+            self._grip.setVisible(not (self.isMaximized() or self.isFullScreen()))
+            self._grip.raise_()
 
     def _set_chrome(self, on: bool) -> None:
         self._hdr.setVisible(on)
         self._bar.setVisible(on)
-        m = self._EDGE if on else 0
-        self.layout().setContentsMargins(m, m, m, m)
+        self._last_mask_key = None
+        if on:
+            m = (2, 2, 2, 2) if self.isMaximized() else (8, 2, 8, 8)
+        else:
+            m = (0, 0, 0, 0)
+        self.layout().setContentsMargins(*m)
+        if not on:
+            self.clearMask()
+        else:
+            self._sync_frame_mask()
 
     def _on_fullscreen_request(self, req) -> None:
         """The page's own fullscreen button (e.g. YouTube) — the chrome steps
@@ -12082,27 +12592,48 @@ class AuraBrowserWindow(_FramelessEdges, QWidget):
 
 def _stream_stylesheet() -> str:
     return f"""
-        QWidget#AuraStreamWin {{ background: {C.DARK}; }}
-        QFrame#StreamBody {{ background: {C.DARK}; border: 1px solid {C.BORDER_B}; }}
-        QWidget#StreamHdr {{ background: {C.DARK}; border-bottom: 1px solid {C.BORDER}; }}
+        QWidget#AuraStreamWin {{ background: transparent; }}
+        QFrame#StreamBody {{ background: transparent; border: none; }}
+        QWidget#StreamHdr {{ background: transparent; border: none; }}
         QWidget#StreamBar {{ background: {C.DARK}; border-bottom: 1px solid {C.BORDER}; }}
         QLabel#StreamBadge {{
-            color: {C.BG}; background: {C.PRI};
-            padding: 1px 6px; border: none;
+            color: {C.PRI}; background: {C.PRI_GHO};
+            border: 1px solid {C.PRI}; border-radius: 0px;
+            padding: 1px 7px; letter-spacing: 1px;
         }}
-        QLabel#StreamStatus {{ color: {C.TEXT_DIM}; background: transparent; border: none; }}
+        QLabel#StreamStatus {{ color: {C.TEXT_MED}; background: transparent; border: none; }}
         QPushButton#StreamBtn, QPushButton#StreamTextBtn {{
             background: {C.PANEL}; color: {C.PRI};
-            border: 1px solid {C.PRI_DIM}; border-radius: 0px;
+            border: 1px solid {C.BORDER_A}; border-radius: 0px;
+            letter-spacing: 1px;
         }}
-        QPushButton#StreamTextBtn {{ padding: 0 10px; }}
+        QPushButton#StreamTextBtn {{ padding: 0 12px; }}
         QPushButton#StreamBtn:hover, QPushButton#StreamTextBtn:hover {{
-            background: {C.PRI_GHO}; border: 1px solid {C.PRI};
+            background: {C.PRI_GHO}; color: {C.WHITE}; border: 1px solid {C.PRI};
         }}
-        QPushButton#StreamClose {{ background: transparent; color: {C.TEXT_DIM}; border: none; }}
-        QPushButton#StreamClose:hover {{ color: {C.MUTED_C}; }}
-        QFrame#StreamOverlay {{ background: rgba(0, 0, 0, 225); border: none; }}
-        QLabel#StreamOverlayTitle {{ color: {C.PRI}; background: transparent; border: none; }}
+        QPushButton#StreamMax {{
+            background: transparent; color: {C.TEXT_DIM};
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px;
+        }}
+        QPushButton#StreamMax:hover {{
+            color: {C.PRI}; border-color: {C.PRI}; background: {C.PRI_GHO};
+        }}
+        QPushButton#StreamClose {{
+            background: transparent; color: {C.TEXT_DIM};
+            border: 1px solid {C.BORDER}; border-radius: 0px; padding: 0px;
+        }}
+        QPushButton#StreamClose:hover {{
+            color: {C.MUTED_C}; border-color: {C.MUTED_C};
+            background: rgba(255, 51, 85, 28);
+        }}
+        QFrame#StreamOverlay {{ background: rgba(0, 0, 0, 232); border: none; }}
+        QFrame#StreamOverlayCard {{
+            background: {C.PANEL};
+            border: 1px solid {C.BORDER_A};
+            border-top: 2px solid {C.PRI};
+            border-radius: 0px;
+        }}
+        QLabel#StreamOverlayTitle {{ color: {C.PRI}; background: transparent; border: none; letter-spacing: 2px; }}
         QLabel#StreamOverlayDetail {{ color: {C.TEXT}; background: transparent; border: none; }}
     """
 
@@ -12186,14 +12717,17 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
     browser_fallback_requested = pyqtSignal(str)
 
     _EDGE = 7
+    _HUD_CUT = 11.0
+    _HUD_HDR_H = 32.0
     _DEFAULT_W, _DEFAULT_H = 840, 500
 
     def __init__(self, main: QWidget):
         super().__init__(main, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self._main = main
+        self._last_mask_key = None
         self.setObjectName("AuraStreamWin")
         self.setWindowTitle("A.U.R.A Live Stream")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMouseTracking(True)
         self.setMinimumSize(420, 280)
 
@@ -12223,44 +12757,43 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
         self._retry_timer.timeout.connect(self.reload)
 
     def _build_ui(self) -> None:
-        E = self._EDGE
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(E, E, E, E)
-        outer.setSpacing(0)
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(8, 2, 8, 8)
+        self._outer.setSpacing(0)
 
         self._body = QFrame(self)
         self._body.setObjectName("StreamBody")
         self._body.setCursor(Qt.CursorShape.ArrowCursor)
-        outer.addWidget(self._body)
+        self._outer.addWidget(self._body)
         body = QVBoxLayout(self._body)
-        body.setContentsMargins(1, 1, 1, 1)
+        body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
         self._hdr = _StreamHeader(self)
         hl = QHBoxLayout(self._hdr)
-        hl.setContentsMargins(10, 0, 6, 0)
-        hl.setSpacing(8)
+        hl.setContentsMargins(10, 0, 2, 0)
+        hl.setSpacing(6)
         dot = QLabel("◈")
         dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
         dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(dot)
-        self._tag = QLabel("NATIVE STREAM")
-        self._tag.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        self._tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 1px; border: none;")
+        self._tag = QLabel("STREAM // NATIVE HLS PLAYER")
+        self._tag.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        self._tag.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px; border: none;")
         self._tag.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(self._tag)
         self._title = QLabel("")
-        self._title.setFont(QFont("Courier New", 8))
+        self._title.setFont(QFont("Consolas", 8))
         self._title.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
         self._title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         hl.addWidget(self._title, 1)
 
         self._max_btn = QPushButton("▢")
-        self._max_btn.setObjectName("StreamClose")
-        self._max_btn.setFixedSize(22, 22)
-        self._max_btn.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        self._max_btn.setObjectName("StreamMax")
+        self._max_btn.setFixedSize(18, 18)
+        self._max_btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._max_btn.setToolTip("Maximise / restore")
         self._max_btn.clicked.connect(self.toggle_maximize)
@@ -12268,8 +12801,8 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
 
         close = QPushButton("✕")
         close.setObjectName("StreamClose")
-        close.setFixedSize(22, 22)
-        close.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        close.setFixedSize(18, 18)
+        close.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         close.setCursor(Qt.CursorShape.PointingHandCursor)
         close.setToolTip("Close (stops playback)")
         close.clicked.connect(self.close)
@@ -12285,12 +12818,12 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
 
         self._live_badge = QLabel("HLS")
         self._live_badge.setObjectName("StreamBadge")
-        self._live_badge.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
+        self._live_badge.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
         bl.addWidget(self._live_badge)
 
         self._status = QLabel("Ready")
         self._status.setObjectName("StreamStatus")
-        self._status.setFont(QFont("Courier New", 8))
+        self._status.setFont(QFont("Consolas", 8))
         self._status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         bl.addWidget(self._status, 1)
 
@@ -12298,7 +12831,7 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
             b = QPushButton(txt)
             b.setObjectName("StreamBtn")
             b.setFixedSize(28, 24)
-            b.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+            b.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip(tip)
             b.clicked.connect(fn)
@@ -12360,18 +12893,26 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
 
         self._overlay = QFrame(self._stage)
         self._overlay.setObjectName("StreamOverlay")
-        ol = QVBoxLayout(self._overlay)
-        ol.setContentsMargins(24, 18, 24, 18)
+        ol_root = QVBoxLayout(self._overlay)
+        ol_root.setContentsMargins(24, 18, 24, 18)
+        ol_root.addStretch(1)
+        ov_card_row = QHBoxLayout()
+        ov_card_row.addStretch(1)
+        ov_card = QFrame(self._overlay)
+        ov_card.setObjectName("StreamOverlayCard")
+        ov_card.setMinimumWidth(280)
+        ov_card.setMaximumWidth(460)
+        ol = QVBoxLayout(ov_card)
+        ol.setContentsMargins(22, 16, 22, 16)
         ol.setSpacing(10)
-        ol.addStretch(1)
-        self._ov_title = QLabel("RESOLVING STREAM…")
+        self._ov_title = QLabel("◈ RESOLVING STREAM…")
         self._ov_title.setObjectName("StreamOverlayTitle")
-        self._ov_title.setFont(QFont("Courier New", 10, QFont.Weight.Bold))
+        self._ov_title.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
         self._ov_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ol.addWidget(self._ov_title)
         self._ov_detail = QLabel("")
         self._ov_detail.setObjectName("StreamOverlayDetail")
-        self._ov_detail.setFont(QFont("Courier New", 8))
+        self._ov_detail.setFont(QFont("Consolas", 8))
         self._ov_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._ov_detail.setWordWrap(True)
         ol.addWidget(self._ov_detail)
@@ -12382,7 +12923,7 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
         self._ov_retry = QPushButton("RETRY")
         self._ov_retry.setObjectName("StreamTextBtn")
         self._ov_retry.setFixedHeight(24)
-        self._ov_retry.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._ov_retry.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._ov_retry.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ov_retry.clicked.connect(self.reload)
         self._ov_retry.hide()
@@ -12390,17 +12931,25 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
         self._ov_browser = QPushButton("OPEN IN BROWSER ↗")
         self._ov_browser.setObjectName("StreamTextBtn")
         self._ov_browser.setFixedHeight(24)
-        self._ov_browser.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._ov_browser.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._ov_browser.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ov_browser.clicked.connect(self._open_in_browser)
         self._ov_browser.hide()
         ov_btns.addWidget(self._ov_browser)
         ov_btns.addStretch(1)
         ol.addLayout(ov_btns)
-        ol.addStretch(1)
+        ov_card_row.addWidget(ov_card)
+        ov_card_row.addStretch(1)
+        ol_root.addLayout(ov_card_row)
+        ol_root.addStretch(1)
         self._overlay.hide()
 
         body.addWidget(self._stage, 1)
+
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self._grip.setStyleSheet("background: transparent;")
+        self._grip.raise_()
 
         for seq, fn in (
             ("M", self.toggle_mute),
@@ -12430,12 +12979,53 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
         y = max(area.top(), min(c.y() - h // 2, area.bottom() - h + 1))
         self.setGeometry(x, y, w, h)
 
+    def _sync_frame_mask(self) -> None:
+        full = self.isMaximized() or self.isFullScreen()
+        key = (bool(full), self.width(), self.height())
+        if key == getattr(self, "_last_mask_key", None):
+            return
+        self._last_mask_key = key
+        target_m = (0, 0, 0, 0) if self.isFullScreen() else ((2, 2, 2, 2) if self.isMaximized() else (8, 2, 8, 8))
+        if hasattr(self, "_outer"):
+            cm = self._outer.contentsMargins()
+            if (cm.left(), cm.top(), cm.right(), cm.bottom()) != target_m:
+                self._outer.setContentsMargins(*target_m)
+        if full:
+            self.clearMask()
+        else:
+            self.setMask(_hud_frame_region(self.rect(), cut=self._HUD_CUT))
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C.DARK))
+        if not self.isFullScreen():
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if self.isMaximized():
+                r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+                p.setPen(QPen(qcol(C.PRI), 1.0))
+                p.drawRect(r)
+                hy = r.top() + self._HUD_HDR_H
+                p.setPen(QPen(qcol(C.BORDER_A), 1.0))
+                p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
+            else:
+                _paint_hud_frame(
+                    p,
+                    QRectF(self.rect()),
+                    cut=self._HUD_CUT,
+                    accent_hex=C.PRI,
+                    header_h=self._HUD_HDR_H,
+                    ticks=True,
+                    fan_side="left",
+                )
+        p.end()
+
     def present(self) -> None:
         if not self._placed:
             self._place()
             self._placed = True
         if self.isMinimized():
             self.showNormal()
+        self._sync_frame_mask()
         self.show()
         self.raise_()
         self.activateWindow()
@@ -12691,18 +13281,32 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
     def _set_chrome(self, on: bool) -> None:
         self._hdr.setVisible(on)
         self._bar.setVisible(on)
-        m = self._EDGE if on else 0
-        self.layout().setContentsMargins(m, m, m, m)
+        self._last_mask_key = None
+        if on:
+            m = (2, 2, 2, 2) if self.isMaximized() else (8, 2, 8, 8)
+        else:
+            m = (0, 0, 0, 0)
+        self.layout().setContentsMargins(*m)
+        if not on:
+            self.clearMask()
+        else:
+            self._sync_frame_mask()
 
     def toggle_maximize(self) -> None:
         if self.isFullScreen():
             return
         if self.isMaximized():
+            self._last_mask_key = None
             self.showNormal()
             self._max_btn.setText("▢")
+            self._sync_frame_mask()
         else:
+            self.clearMask()
+            self._last_mask_key = None
             self.showMaximized()
             self._max_btn.setText("❐")
+            self._sync_frame_mask()
+        self.update()
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -12733,9 +13337,14 @@ class NativeStreamWindow(_FramelessEdges, QWidget):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._sync_frame_mask()
         self._refresh_title()
         self._sync_overlay()
         self._fit_video()
+        if hasattr(self, "_grip"):
+            self._grip.move(max(0, self.width() - 18), max(0, self.height() - 18))
+            self._grip.setVisible(not (self.isMaximized() or self.isFullScreen()))
+            self._grip.raise_()
 
     def shutdown(self) -> None:
         if self._closed:
@@ -15991,6 +16600,242 @@ class _NeuralMapWindow(_FramelessEdges, QWidget):
 # ═══════ NEURAL MAP MODE – END ═══════
 
 
+class _VisionScanWinHeader(QWidget):
+    """Draggable title bar for the standalone resizable Vision Scan window."""
+
+    def __init__(self, win: "_VisionScanWindow"):
+        super().__init__(win)
+        self._win = win
+        self._off = None
+        self.setFixedHeight(28)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setStyleSheet("background: transparent; border: none;")
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and not (self._win.isFullScreen() or self._win.isMaximized()):
+            h = self._win.windowHandle()
+            try:
+                if h is not None and h.startSystemMove():
+                    ev.accept()
+                    return
+            except Exception:
+                pass
+            self._off = ev.globalPosition().toPoint() - self._win.frameGeometry().topLeft()
+            ev.accept()
+            return
+        super().mousePressEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if (ev.buttons() & Qt.MouseButton.LeftButton) and self._off is not None:
+            self._win.move(ev.globalPosition().toPoint() - self._off)
+            ev.accept()
+            return
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        self._off = None
+        super().mouseReleaseEvent(ev)
+
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._win.toggle_maximize()
+            ev.accept()
+            return
+        super().mouseDoubleClickEvent(ev)
+
+
+class _VisionScanWindow(_FramelessEdges, QWidget):
+    """Floating, draggable, resizable HUD window hosting VisionScanVisor."""
+
+    closed_sig = pyqtSignal()
+
+    def __init__(self, visor: QWidget, parent_win=None):
+        super().__init__(parent_win, Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self._main = parent_win
+        self._visor = visor
+        self._placed = False
+        self._last_mask_key = None
+        self._hud_cut = 11.0
+        self._hud_header_h = 30.0
+        self._closing_internal = False
+        self.setObjectName("VisionScanWindow")
+        self.setWindowTitle("A.U.R.A — Vision Scan")
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setMouseTracking(True)
+        self.setMinimumSize(820, 520)
+
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(8, 2, 8, 8)
+        self._outer.setSpacing(2)
+
+        hdr = _VisionScanWinHeader(self)
+        hl = QHBoxLayout(hdr)
+        hl.setContentsMargins(10, 0, 2, 0)
+        hl.setSpacing(6)
+        dot = QLabel("◈")
+        dot.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        dot.setStyleSheet(f"color: {C.PRI}; background: transparent; border: none;")
+        dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(dot)
+        ttl = QLabel("VISION SCAN // OPTICAL TELEMETRY")
+        ttl.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        ttl.setStyleSheet(f"color: {C.PRI}; background: transparent; letter-spacing: 2px; border: none;")
+        ttl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hl.addWidget(ttl)
+        hl.addStretch(1)
+
+        self._max_btn = QPushButton("▢")
+        self._max_btn.setFixedSize(18, 18)
+        self._max_btn.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        self._max_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._max_btn.setToolTip("Maximise / restore")
+        self._max_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; border-radius: 0px; }}"
+            f"QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; background: {C.PRI_GHO}; }}"
+        )
+        self._max_btn.clicked.connect(self.toggle_maximize)
+        hl.addWidget(self._max_btn)
+
+        close_btn = QPushButton("✕")
+        _style_angular_close_btn(close_btn, "Close Vision Scan")
+        close_btn.clicked.connect(self.close)
+        hl.addWidget(close_btn)
+        self._outer.addWidget(hdr)
+
+        visor.setParent(self)
+        self._outer.addWidget(visor, 1)
+
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(14, 14)
+        self._grip.setStyleSheet("background: transparent;")
+        self._grip.raise_()
+
+        visor.closed.connect(self._on_visor_closed)
+
+    def _on_visor_closed(self) -> None:
+        if self._closing_internal:
+            return
+        self._closing_internal = True
+        try:
+            self.hide()
+            self.closed_sig.emit()
+        finally:
+            self._closing_internal = False
+
+    def _sync_frame_mask(self) -> None:
+        full = self.isMaximized() or self.isFullScreen()
+        key = (bool(full), self.width(), self.height())
+        if key == getattr(self, "_last_mask_key", None):
+            return
+        self._last_mask_key = key
+        target_m = (2, 2, 2, 2) if full else (8, 2, 8, 8)
+        if hasattr(self, "_outer"):
+            cm = self._outer.contentsMargins()
+            if (cm.left(), cm.top(), cm.right(), cm.bottom()) != target_m:
+                self._outer.setContentsMargins(*target_m)
+        if full:
+            self.clearMask()
+        else:
+            self.setMask(_hud_frame_region(self.rect(), cut=self._hud_cut))
+
+    def paintEvent(self, _ev) -> None:
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(C.DARK))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self.isMaximized() or self.isFullScreen():
+            r = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+            p.setPen(QPen(qcol(C.PRI), 1.0))
+            p.drawRect(r)
+            hy = r.top() + self._hud_header_h
+            p.setPen(QPen(qcol(C.BORDER_A), 1.0))
+            p.drawLine(QPointF(r.left(), hy), QPointF(r.right(), hy))
+        else:
+            _paint_hud_frame(
+                p,
+                QRectF(self.rect()),
+                cut=self._hud_cut,
+                accent_hex=C.PRI,
+                header_h=self._hud_header_h,
+                ticks=True,
+                fan_side="left",
+            )
+        p.end()
+
+    def toggle_maximize(self) -> None:
+        if self.isMaximized():
+            if hasattr(self, "_outer"):
+                self._outer.setContentsMargins(8, 2, 8, 8)
+            self._last_mask_key = None
+            self.showNormal()
+            self._max_btn.setText("▢")
+            self._sync_frame_mask()
+        else:
+            if hasattr(self, "_outer"):
+                self._outer.setContentsMargins(2, 2, 2, 2)
+            self.clearMask()
+            self._last_mask_key = None
+            self.showMaximized()
+            self._max_btn.setText("❐")
+        self.update()
+
+    def present(self) -> None:
+        if not self._placed:
+            self._placed = True
+            try:
+                screen = (self._main.screen() if self._main else None) or QApplication.primaryScreen()
+                area = screen.availableGeometry()
+            except Exception:
+                area = QRect(0, 0, 1280, 800)
+            w = max(self.minimumWidth(), min(int(area.width() * 0.80), area.width() - 32))
+            h = max(self.minimumHeight(), min(int(area.height() * 0.80), area.height() - 32))
+            self.setGeometry(
+                area.left() + (area.width() - w) // 2,
+                area.top() + (area.height() - h) // 2,
+                w, h,
+            )
+        if self.isMinimized():
+            self.showNormal()
+        self._sync_frame_mask()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def shutdown(self) -> None:
+        self._closing_internal = True
+        try:
+            self._visor.close_visor(async_stop=False)
+        except TypeError:
+            self._visor.close_visor()
+        except Exception:
+            pass
+        finally:
+            self._closing_internal = False
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._sync_frame_mask()
+        if hasattr(self, "_grip"):
+            self._grip.move(max(0, self.width() - 18), max(0, self.height() - 18))
+            self._grip.setVisible(not (self.isMaximized() or self.isFullScreen()))
+            self._grip.raise_()
+
+    def closeEvent(self, ev):
+        if _Motion.quitting:
+            self.shutdown()
+            super().closeEvent(ev)
+            return
+        ev.ignore()
+        if self._closing_internal:
+            return
+        self._closing_internal = True
+        try:
+            self.hide()
+            self._visor.close_visor(async_stop=True)
+            self.closed_sig.emit()
+        finally:
+            self._closing_internal = False
+
+
 class _WinCtl(QPushButton):
     """Window-control button (minimise / maximise-restore / close).
 
@@ -17054,11 +17899,14 @@ class MainWindow(QMainWindow):
     _notification_unavailable_sig = pyqtSignal(str)
     _notification_reading_sig = pyqtSignal(str)
     _orch_monitor_sig = pyqtSignal(object)  # [AURA-FEATURE: parallel-orchestration]
+    _bg_tasks_sig = pyqtSignal(object)      # [AURA-FEATURE: background-research]
+    _screen_ctrl_sig = pyqtSignal(object)   # Always-on-top BUADive progress overlay
     # [AURA-FEATURE: advanced-vision]
     _vision_indicator_sig = pyqtSignal(str, bool)
     _vision_result_sig = pyqtSignal(str, str, str)
     _vision_preview_sig = pyqtSignal(bytes, str, object)
     _vision_session_sig = pyqtSignal(object)
+    _vision_scan_cmd_sig = pyqtSignal(str, object)
     _notification_read_sig = pyqtSignal(str)
     _notification_command_sig = pyqtSignal(str)
     _system_panel_sig = pyqtSignal(str)
@@ -17383,6 +18231,9 @@ class MainWindow(QMainWindow):
         self._vision_result_sig.connect(self._on_vision_result)
         self._vision_preview_sig.connect(self._on_vision_preview)
         self._vision_session_sig.connect(self._on_vision_session_update)
+        self._vision_scan_cmd_sig.connect(self._on_vision_scan_cmd)
+        self._vision_scan_visor = None
+        self._vision_scan_win = None
         self._vision_pill = self._build_vision_pill()
         self._vision_pulse_state = False
         self._vision_pulse_timer = QTimer(self)
@@ -17516,6 +18367,9 @@ class MainWindow(QMainWindow):
         self._orch_monitor = OrchestrationMonitorWidget(parent=self.centralWidget())
         self._orch_monitor.hide()
         self._orch_monitor_sig.connect(self._orch_monitor.update_snapshot)
+        self._bg_tasks_sig.connect(self._orch_monitor.update_background_snapshot)
+        self._screen_ctrl_overlay = ScreenControlOverlay()
+        self._screen_ctrl_sig.connect(self._screen_ctrl_overlay.handle_event)
         self._notification_panel.close_requested.connect(self._notification_panel_closed)
         self._notification_warning_shown = False
         self._notification_sig.connect(self._on_notification)
@@ -18887,6 +19741,16 @@ class MainWindow(QMainWindow):
         ):                                  # first pass: fade everything out, then re-enter
             return
         _Motion.quitting = True             # really closing: no more deferred fades
+        try:
+            vs_win = getattr(self, "_vision_scan_win", None)
+            if vs_win is not None:
+                vs_win.shutdown()
+            else:
+                visor = getattr(self, "_vision_scan_visor", None)
+                if visor is not None:
+                    visor.close_visor(async_stop=False)
+        except Exception:
+            pass
         self._background_orb.hide()
         try:
             self._edge_resizer.detach()
@@ -19889,6 +20753,7 @@ class MainWindow(QMainWindow):
             "room":    self._toggle_room_watch,
             "godseye": self._toggle_earth_widget,
             "usdinr":  self._toggle_fx_graph_panel,
+            "scan":    self._toggle_vision_scan,
             "stats":   self._toggle_stats_box,
             "neural":  self._toggle_hud_mode,
         }
@@ -19910,6 +20775,8 @@ class MainWindow(QMainWindow):
         )
         ge_vis = bool(getattr(self, "_earth_box", None) and self._earth_box.isVisible())
         fx_vis = bool(getattr(self, "_fx_graph_panel", None) and not getattr(self._fx_graph_panel, "_closed", True))
+        vs_win = getattr(self, "_vision_scan_win", None)
+        vs_vis = bool(vs_win is not None and vs_win.isVisible())
         st_vis = bool(getattr(self, "_stats_box", None) and self._stats_box.isVisible())
         nm_vis = bool(getattr(self, "_neural_win", None) and self._neural_win.isVisible())
         ring.set_active_states({
@@ -19919,6 +20786,7 @@ class MainWindow(QMainWindow):
             "room":    rm_vis,
             "godseye": ge_vis,
             "usdinr":  fx_vis,
+            "scan":    vs_vis,
             "stats":   st_vis,
             "neural":  nm_vis,
         })
@@ -19974,6 +20842,7 @@ class MainWindow(QMainWindow):
         cinematic = getattr(self, "_cinematic_opening", None)
         if cinematic and cinematic.isVisible():
             cinematic.setGeometry(cw.rect())
+        # [AURA-FEATURE: vision-scan] — floating window manages its own geometry
         if hasattr(self, "_video_item"):
             self._fit_video()
         # Face-unlock screen covers the whole window
@@ -21054,12 +21923,18 @@ class MainWindow(QMainWindow):
             return
         self._cad_progress_cancel_btn.setEnabled(False)
         self._cad_progress_status.setText("Cancellation requested…")
-        try:
-            callback()
-        except Exception:
-            _LOGGER.exception("Could not cancel the active CAD job")
-            self._cad_progress_cancel_btn.setEnabled(True)
-            self._cad_progress_status.setText("Could not cancel; the job is still running.")
+
+        def _do_cancel() -> None:
+            try:
+                callback()
+            except Exception:
+                _LOGGER.exception("Could not cancel the active CAD job")
+                QTimer.singleShot(0, self, lambda: (
+                    self._cad_progress_cancel_btn.setEnabled(True),
+                    self._cad_progress_status.setText("Could not cancel; the job is still running."),
+                ))
+
+        threading.Thread(target=_do_cancel, name="aura-cad-ui-cancel", daemon=True).start()
 
     def _show_content(self, title: str, text: str):
         """Slot — runs on Qt main thread. Updates and shows the content panel."""
@@ -21254,6 +22129,74 @@ class MainWindow(QMainWindow):
                 self._log_sig.emit("SYS: No vision result available to save.")
         except Exception as exc:
             self._log_sig.emit(f"SYS: Could not save note ({type(exc).__name__}).")
+
+    def _ensure_vision_scan_visor(self):
+        visor = getattr(self, "_vision_scan_visor", None)
+        win = getattr(self, "_vision_scan_win", None)
+        if visor is None or win is None:
+            from ui_vision_scan import VisionScanVisor
+
+            visor = VisionScanVisor(None, ui_bridge=self, embedded=True)
+            win = _VisionScanWindow(visor, self)
+            win.closed_sig.connect(self._sync_reactor_buttons)
+            win.installEventFilter(self)
+            self._vision_scan_visor = visor
+            self._vision_scan_win = win
+        return visor
+
+    def _toggle_vision_scan(self) -> None:
+        win = getattr(self, "_vision_scan_win", None)
+        if win is not None and win.isVisible():
+            win.close()
+        else:
+            self._on_vision_scan_cmd("start", {})
+        self._sync_reactor_buttons()
+
+    def _set_vision_scan_cover(self, _active: bool) -> None:
+        """No-op: Vision Scan now runs in a floating window like Neural Map."""
+        return
+
+    def _on_vision_scan_cmd(self, action: str, payload: object) -> None:
+        act = str(action or "start").strip().lower()
+        visor = self._ensure_vision_scan_visor()
+        win = getattr(self, "_vision_scan_win", None)
+        if act in {"start", "open", "refresh"}:
+            if win is not None:
+                win.present()
+            visor.activate_scan(refresh_if_active=True, async_start=True)
+            self._sync_reactor_buttons()
+        elif act == "close":
+            if win is not None:
+                win.close()
+            else:
+                visor.close_visor(async_stop=True)
+            self._sync_reactor_buttons()
+        elif act == "stop":
+            visor._on_stop_clicked()
+        elif act == "pause":
+            visor._session.pause()
+        elif act == "resume":
+            visor._session.resume()
+        elif act in {"show_internal", "internal"}:
+            if win is not None:
+                win.present()
+            visor.show()
+            visor.raise_()
+            visor._session.request_internal_structure()
+            self._sync_reactor_buttons()
+        elif act == "explode":
+            if win is not None:
+                win.present()
+            visor.show()
+            visor.raise_()
+            visor._session.set_mode(visor._session.mode.__class__.EDUCATIONAL_INTERNAL)
+            visor._internal_widget.toggle_explode()
+            self._sync_reactor_buttons()
+        elif act in {"detail", "detail_component"}:
+            comp_id = payload.get("component_id", "") if isinstance(payload, dict) else ""
+            visor._session.analyze_selected(str(comp_id or ""))
+        elif act == "next_object":
+            visor._session.cycle_next_object()
 
     def _followup_vision(self) -> None:
         self._input.setFocus()
@@ -21968,6 +22911,7 @@ class MainWindow(QMainWindow):
                     getattr(self, "_earth_box", None),
                     getattr(self, "_stats_box", None),
                     getattr(self, "_neural_win", None),
+                    getattr(self, "_vision_scan_win", None),
                 )):
             QTimer.singleShot(0, self._sync_reactor_buttons)
         return super().eventFilter(watched, event)
@@ -22855,6 +23799,8 @@ class MainWindow(QMainWindow):
         old = current_palette()
         if apply_ui_accent(hex_color):
             retheme_all_widgets(old, current_palette())
+            if hasattr(self, "_screen_ctrl_overlay"):
+                self._screen_ctrl_overlay.apply_theme()
 
     def _apply_name_update(self, user_name: str, ui_color: str = "",
                            voice: str = "", local_voice: bool = False):
@@ -22872,6 +23818,8 @@ class MainWindow(QMainWindow):
             if apply_ui_accent(ui_color):
                 # Tüm arayüzü (paneller, butonlar, kenarlıklar, HUD) canlı boya
                 retheme_all_widgets(old, current_palette())
+                if hasattr(self, "_screen_ctrl_overlay"):
+                    self._screen_ctrl_overlay.apply_theme()
                 color_changed = old["PRI"] != C.PRI
 
         # Voice change → persist and, if it actually changed, rebuild the Live
@@ -23445,6 +24393,14 @@ class AuraUI:
         self._win.on_text_command = cb
 
     @property
+    def on_cad_cancel(self):
+        return self._win.on_cad_cancel
+
+    @on_cad_cancel.setter
+    def on_cad_cancel(self, cb):
+        self._win.on_cad_cancel = cb
+
+    @property
     def on_voice_text(self):
         return self._win.on_voice_text
 
@@ -23646,6 +24602,11 @@ class AuraUI:
         """Thread-safe: update the live parallel task monitor widget."""
         self._win._orch_monitor_sig.emit(dict(snapshot))
 
+    # [AURA-FEATURE: background-research]
+    def update_background_tasks(self, snapshot: dict) -> None:
+        """Thread-safe: update background research tasks inside the task monitor."""
+        self._win._bg_tasks_sig.emit(dict(snapshot))
+
     def set_orchestration_cancel(self, cb) -> None:
         """Bind the cancel button of the live task monitor."""
         if hasattr(self._win, "_orch_monitor"):
@@ -23660,6 +24621,32 @@ class AuraUI:
         """Bind the resume button of the live task monitor."""
         if hasattr(self._win, "_orch_monitor"):
             self._win._orch_monitor.set_resume_callback(cb)
+
+    def set_screen_control_callbacks(self, on_pause=None, on_resume=None, on_stop=None) -> None:
+        """Bind PAUSE / RESUME / STOP buttons on the always-on-top BUADive overlay."""
+        ov = getattr(self._win, "_screen_ctrl_overlay", None)
+        if ov is not None:
+            ov.set_callbacks(on_pause=on_pause, on_resume=on_resume, on_stop=on_stop)
+
+    def show_screen_control_hud(self, goal: str) -> None:
+        """Thread-safe: show floating always-on-top Screen Control progress bar."""
+        self._win._screen_ctrl_sig.emit({"action": "show", "goal": str(goal or "")})
+
+    def update_screen_control_hud(
+        self, state: str, step_text: str, model_calls: int = 0, paused: bool = False
+    ) -> None:
+        """Thread-safe: update floating always-on-top Screen Control progress bar."""
+        self._win._screen_ctrl_sig.emit({
+            "action": "update",
+            "state": str(state or "running"),
+            "step_text": str(step_text or ""),
+            "model_calls": int(model_calls or 0),
+            "paused": bool(paused),
+        })
+
+    def hide_screen_control_hud(self) -> None:
+        """Thread-safe: auto-hide floating always-on-top Screen Control progress bar."""
+        self._win._screen_ctrl_sig.emit({"action": "hide"})
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
@@ -23856,3 +24843,23 @@ class AuraUI:
     def toggle_learning_mode(self) -> None:
         """Thread-safe: toggle the Learning Mode setting."""
         self._win._toggle_learning_mode()
+
+    # [AURA-FEATURE: vision-scan]
+    def open_vision_scan(self) -> None:
+        """Thread-safe: open the JARVIS-inspired Vision Scan visor and start scanning."""
+        self._win._vision_scan_cmd_sig.emit("start", {})
+
+    def close_vision_scan(self) -> None:
+        """Thread-safe: close the Vision Scan visor and release camera resources."""
+        self._win._vision_scan_cmd_sig.emit("close", {})
+
+    def vision_scan_command(self, action: str, payload: dict | None = None) -> None:
+        """Thread-safe: dispatch a Vision Scan visor/session command on the Qt thread."""
+        self._win._vision_scan_cmd_sig.emit(str(action or "start"), dict(payload or {}))
+
+    def is_vision_scan_open(self) -> bool:
+        win = getattr(self._win, "_vision_scan_win", None)
+        if win is not None:
+            return bool(win.isVisible())
+        visor = getattr(self._win, "_vision_scan_visor", None)
+        return bool(visor is not None and visor.isVisible())

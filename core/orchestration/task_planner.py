@@ -61,10 +61,17 @@ class CallableLLMProvider:
 
 
 def is_multi_task_candidate(request: str) -> bool:
-    """Cheap deterministic router: skip orchestration for simple/conversational turns."""
+    """Cheap deterministic router: skip orchestration for simple/conversational turns
+    and dedicated long-form research-paper requests."""
     text = str(request or "").strip()
     if len(text) < 12:
         return False
+    try:
+        from core.tasks.intent import is_deep_research_request
+        if is_deep_research_request(text):
+            return False
+    except Exception:
+        pass
     if _MULTI_STEP_PATTERNS.search(text):
         return True
     verbs = _ACTION_VERBS.findall(text)

@@ -1,0 +1,33 @@
+{
+  "binary": "F:\\A.U.R.A. PROJECT FOLDERS\\v2_main\\bin\\aura_engine.exe",
+  "binary_kb": 657.0,
+  "local_route_avg_us": 14.0,
+  "rust_cold_start_plus_health_ms": 37.62,
+  "rust_warm_rpc_ping_ms": 0.26,
+  "protocol": "aura-engine/1.0",
+  "py_list_windows_ms": 69.51,
+  "rust_list_windows_ms": 1.22,
+  "py_uia_snapshot_ms": 455.93,
+  "py_uia_elements": 60,
+  "rust_uia_snapshot_ms": 367.38,
+  "rust_uia_elements": 41,
+  "py_capture_process_diff_ms": 100.72,
+  "rust_capture_signature_diff_ms": 32.28,
+  "telemetry": {
+    "avg_request_us": 37273,
+    "batches": 0,
+    "cancellations": 0,
+    "captures": 6,
+    "diffs": 6,
+    "errors": 0,
+    "inputs_dispatched": 0,
+    "last_capture_us": 0,
+    "last_diff_us": 32304,
+    "last_uia_us": 313204,
+    "requests": 35,
+    "semantic_waits": 0,
+    "uia_invokes": 0,
+    "uia_snapshots": 3,
+    "uptime_ms": 3538
+  }
+}

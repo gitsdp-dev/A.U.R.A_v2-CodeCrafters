@@ -1,0 +1,46 @@
+[package]
+name = "buadive-cursor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+base64.workspace = true
+buadive-core.workspace = true
+fontdue.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+rustybuzz = "0.20"
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-bidi = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+buadive-uia.workspace = true
+windows.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+buadive-uia.workspace = true
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-application-services.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-graphics.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
+objc2-screen-capture-kit.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
+buadive-uia.workspace = true
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["fs", "time"] }

@@ -73,8 +73,8 @@ the original memory data remains on this device.
 
 | Requirement | Details |
 |---|---|
-| **Operating System** | Windows recommended; macOS and Linux may be supported |
-| **Python** | Python 3.10–3.14 supported; Python 3.15 is best-effort |
+| **Operating System**| Windows 10 version 22H2 or higher required  | 
+| **Python** | Python 3.12 is must required due to its versatility |
 | **Internet** | Required for Gemini, web research, Edge TTS, ElevenLabs, and other online features |
 | **Microphone** | Recommended for voice interaction |
 | **Speaker / Headset** | Recommended for voice output |
@@ -1158,6 +1158,39 @@ A.U.R.A Adaptive Intelligence provides a high-performance, provider-agnostic, ze
 2. **Permissions Cannot Be Elevated**: Learned routines and procedures can never grant permissions, bypass user confirmation dialogs, or auto-execute dangerous operations (file deletions, system setting edits, terminal execution). A.U.R.A's native confirmation dialogs always take precedence.
 3. **Transparent Curation**: Every learned preference and skill is fully user-viewable, editable, and deletable from the Knowledge Matrix. Deletions are real database deletions that remove entries from SQLite and FTS tables.
 4. **Resilient Storage**: Features SQLite WAL mode, foreign keys, busy timeouts, automated periodic VACUUM/pruning, and auto-recovery with timestamped backups in case of sudden power loss.
+
+---
+
+# Native Computer-Use Engine (BUADive Rust Sidecar)
+
+A.U.R.A.'s desktop automation layer integrates the **BUADive** Rust engine (vendored inside `native/buadive/`, MIT License, Copyright (c) 2026 Ali Sharjeel — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [native/buadive/UPSTREAM_CHANGES.md](native/buadive/UPSTREAM_CHANGES.md)) as a single persistent sidecar binary (`bin/aura-engine.exe`). Crediting Him for his Best efforts to make BUADive. Absolutely love his project. helped me a lot through making A.U.R.A's Screen Control Systems. 
+
+### Three-Layer Architecture
+
+| Layer | Role | Owns |
+|---|---|---|
+| **Gemini** | Brain | Understanding, planning, decisions, conversation (via the user's own API key and `model_router.py`) |
+| **BUADive (Rust)** | Hands & eyes | Windows UI Automation, native input, tile-based change detection, waits, verification, steering hub |
+| **A.U.R.A. (Python)** | Butler | Voice, wake word, personality, memory, tasks, confirmations, UI, proactive Butler policy |
+
+### Build Steps (Contributors Only)
+
+End users do **not** need Rust installed; ship the compiled `bin/aura-engine.exe` alongside A.U.R.A. (no self-updater or downloaded executables in Store builds).
+
+```powershell
+cd native\buadive
+cargo build --release -p aura-engine
+Copy-Item target\release\aura-engine.exe ..\..\bin\aura-engine.exe
+```
+
+### Privacy, Free-Tier Discipline & Attribution
+
+- **Zero API keys in Rust:** Gemini calls are executed in Python via `core/gemini.py` and `model_router.py` through versioned JSON-RPC (`aura-engine/1.0`) over stdin/stdout.
+- **No subscription CLIs or paid fallbacks:** Upstream `byos/` CLI runners, `byok/` HTTP clients, `reqwest`, `jev`, `buadive-app`, and GPL `tinyasr` were removed.
+- **Quota discipline:** Clear local commands run with **0 model calls**; readiness probes, background pre-warm, and model-based pre-compaction are disabled; partial speech stays local; verification checks UIA + tile-based diff before sending screenshots.
+- **Note on billing:** Free-tier limits are per Google AI Studio project and may change. If your API key has billing enabled, usage can incur charges that A.U.R.A. cannot detect on its own.
+- **Safety & privacy:** Password fields are redacted from UI snapshots before leaving Rust; consequential actions require confirmation through `ConfirmationBroker` (deny-by-default); `cancel` and parent-exit release held inputs immediately. Screenshots stay in memory; traces are stored locally under `memory/engine/` and can be cleared via `clear_history`.
+- **Legacy fallback:** Keep `screen_agent.backend` set to `"legacy"` in Screen Agent settings to force the previous Python backend, or `"auto"` (default) to use `aura-engine.exe` when bundled.
 
 ---
 

@@ -43,9 +43,12 @@ from core.tasks import agents as agent_profiles
 from core.tasks.brain import NoModel
 from core.tasks.store import TaskStore, new_id
 
-ACTIVE = ("queued", "scheduled", "running", "waiting_quota")
+ACTIVE = ("queued", "scheduled", "running", "waiting_quota", "paused")
+RUNNING_STATES = ("queued", "scheduled", "running", "waiting_quota")
 MAX_ATTEMPTS = 3
 QUOTA_WAIT = 300                 # seconds a task sleeps when no model answered
+STALE_SECONDS = 240              # emit a stale-task warning after 4 min without activity
+_PRIORITY_ORDER = {"high": 0, "normal": 1, "background": 2}
 _RESULT_CAP = 40_000
 _CONTEXT_CHARS = 160_000         # past this, old tool results are shortened
 _KEEP_RECENT_TOOL_TURNS = 8
@@ -190,7 +193,8 @@ class TaskEngine:
     # ── the public surface ───────────────────────────────────────────────────
     def start(self, task: str, agent: str = "general", minutes=None, rounds=None,
               deliver: str = "voice", origin: str = "desk", not_before: float = 0.0,
-              files=None, title: str = "", extra: dict | None = None) -> dict:
+              files=None, title: str = "", priority: str = "background",
+              extra: dict | None = None) -> dict:
         """`extra` is the caller's own bookkeeping, kept on the task and never read
         here — the cloud body keeps which chat a task reports to. It cannot
         overwrite a field the engine owns."""
@@ -203,19 +207,25 @@ class TaskEngine:
         now = self._clock()
         minutes = max(1, min(720, int(minutes or prof.minutes)))
         rounds = max(1, min(400, int(rounds or prof.rounds)))
+        prio = str(priority or "background").strip().lower()
+        if prio not in _PRIORITY_ORDER:
+            prio = "background"
         tid = new_id()
         copied = self._copy_inputs(tid, files or [])
         not_before = float(not_before or 0)
         task_doc = {
             "id": tid, "agent": prof.name, "title": _title(title or text), "task": text,
             "origin": origin, "deliver": deliver if deliver in ("voice", "panel", "silent") else "voice",
+            "priority": prio,
             "status": "scheduled" if not_before > now else "queued",
-            "created": now, "started": 0.0, "finished": 0.0, "not_before": not_before,
+            "stage": "CREATED",
+            "created": now, "started": 0.0, "finished": 0.0, "last_activity": now,
+            "not_before": not_before,
             "budget": {"minutes": minutes, "rounds": rounds},
             "used": {"rounds": 0, "seconds": 0.0},
             "attempts": 0, "quota_until": 0.0, "wrap_up": False,
             "notes_in": [], "events": [], "files": copied,
-            "result": "", "report": "", "error": "",
+            "result": "", "report": "", "document": "", "error": "",
         }
         for key, value in (extra or {}).items():
             task_doc.setdefault(key, value)
@@ -238,15 +248,112 @@ class TaskEngine:
             flags = self._flags.get(tid)
             if flags is not None:                   # running now
                 flags["finish" if finish else "cancel"] = True
+                ev = flags.get("cancel_event")
+                if ev is not None and not finish:
+                    ev.set()
                 return True
         if finish and (self.store.load_turns(tid) or (t.get("research") or {}).get("plan")):
-            # It has work to write up but is not running: let it run one last,
-            # tool-less round as soon as a worker and a model are free.
             self.store.update(tid, wrap_up=True, status="queued", not_before=0.0, quota_until=0.0)
             self._wake.set()
             return True
+        self.store.update(tid, stage="CANCELLED")
         self._finish(tid, "cancelled")
         return True
+
+    def pause(self, tid: str) -> bool:
+        """Pause a running or queued task cleanly at its next checkpoint."""
+        t = self.store.get(tid)
+        if not t or t["status"] not in RUNNING_STATES:
+            return False
+        with self._lock:
+            flags = self._flags.get(tid)
+            if flags is not None:
+                flags["pause"] = True
+                ev = flags.get("cancel_event")
+                if ev is not None:
+                    ev.set()
+                return True
+        self.store.mutate(tid, lambda x: (
+            x.update(status="paused", stage="PAUSED", last_activity=self._clock()),
+            x.setdefault("research", {}).update(stage="PAUSED") if x.get("research") else None,
+        ))
+        self._event(tid, "state", "paused")
+        self._notify("paused", tid, "Task paused; progress saved.")
+        return True
+
+    def resume(self, tid: str) -> bool:
+        """Resume a paused or quota-waiting task from its last checkpoint."""
+        t = self.store.get(tid)
+        if not t or t["status"] not in ("paused", "waiting_quota"):
+            return False
+        self.store.mutate(tid, lambda x: x.update(
+            status="queued",
+            quota_until=0.0,
+            last_activity=self._clock(),
+        ))
+        self._event(tid, "state", "resumed")
+        self._notify("progress", tid, "Resuming from the saved checkpoint.")
+        self._wake.set()
+        return True
+
+    def progress_summary(self, tid: str) -> dict | None:
+        """Factual, non-fabricated progress summary for butler queries and UI."""
+        t = self.store.get(tid)
+        if not t:
+            return None
+        research = t.get("research") or {}
+        plan = research.get("plan") or {}
+        subqs = plan.get("subqs") or []
+        done_subq = sum(1 for s in subqs if s.get("status") == "done")
+        source_stats = research.get("source_stats") or {}
+        stage = str(t.get("stage") or research.get("stage") or t.get("status") or "").upper()
+        used_s = float((t.get("used") or {}).get("seconds") or 0.0)
+        elapsed_s = max(used_s, (self._clock() - float(t["started"])) if t.get("started") and not t.get("finished") else used_s)
+        events = t.get("events") or []
+        last_update = research.get("last_milestone") or (events[-1]["text"] if events else "")
+        return {
+            "id": t["id"],
+            "title": t.get("title") or "",
+            "agent": t.get("agent") or "",
+            "priority": t.get("priority") or "background",
+            "status": t.get("status") or "",
+            "stage": stage,
+            "subtopics_done": done_subq,
+            "subtopics_total": len(subqs),
+            "sources_total": int(source_stats.get("total") or 0),
+            "sources_read": int(source_stats.get("read_in_full") or 0),
+            "unique_domains": int(source_stats.get("unique_domains") or 0),
+            "elapsed_seconds": round(elapsed_s, 1),
+            "budget_minutes": int((t.get("budget") or {}).get("minutes") or 0),
+            "last_update": last_update,
+            "document": t.get("document") or (research.get("document") or {}).get("path", ""),
+            "report": t.get("report") or "",
+            "error": t.get("error") or "",
+            "stale": bool(
+                t.get("status") == "running"
+                and (self._clock() - float(t.get("last_activity") or t.get("started") or self._clock())) > STALE_SECONDS
+            ),
+        }
+
+    def monitor_snapshot(self, limit: int = 8) -> dict:
+        """Compact snapshot compatible with AuraUI's task monitor."""
+        tasks = self.list(limit)
+        summaries = [self.progress_summary(t["id"]) for t in tasks if t.get("id")]
+        summaries = [s for s in summaries if s is not None]
+        active = [s for s in summaries if s["status"] in ACTIVE]
+        running = sum(1 for s in summaries if s["status"] == "running")
+        queued = sum(1 for s in summaries if s["status"] in ("queued", "scheduled", "waiting_quota", "paused"))
+        completed = sum(1 for s in summaries if s["status"] == "done")
+        failed = sum(1 for s in summaries if s["status"] in ("failed", "cancelled"))
+        return {
+            "active_workers": running,
+            "queued_tasks": queued,
+            "completed_tasks": completed,
+            "failed_tasks": failed,
+            "active_count": len(active),
+            "tasks": summaries,
+            "primary": active[0] if active else (summaries[0] if summaries else None),
+        }
 
     def steer(self, tid: str, note: str) -> bool:
         note = " ".join(str(note or "").split())
@@ -271,14 +378,36 @@ class TaskEngine:
         now = self._clock()
         with self._lock:
             self._workers = {k: v for k, v in self._workers.items() if v.is_alive()}
-            for t in self.store.all():
+            # Watchdog: warn once when a running worker shows no activity for STALE_SECONDS
+            for tid in list(self._workers):
+                t = self.store.get(tid)
+                if not t or t.get("status") != "running":
+                    continue
+                idle = now - float(t.get("last_activity") or t.get("started") or now)
+                if idle > STALE_SECONDS and not t.get("_stale_warned"):
+                    self.store.update(tid, _stale_warned=True)
+                    self._event(tid, "state", f"no activity for {int(idle)}s — still waiting or may be stalled")
+                    self._notify("waiting", tid, f"No activity for {int(idle)}s; you can pause or cancel.")
+
+            # Priority-ordered dispatch (high -> normal -> background, then oldest first)
+            candidates = sorted(
+                self.store.all(),
+                key=lambda x: (_PRIORITY_ORDER.get(str(x.get("priority") or "background"), 2), float(x.get("created") or 0)),
+            )
+            for t in candidates:
                 if len(self._workers) >= self.max_parallel:
                     return
                 if t["status"] not in ("queued", "scheduled", "waiting_quota") or t["id"] in self._workers:
                     continue
                 if now < float(t.get("not_before") or 0) or now < float(t.get("quota_until") or 0):
                     continue
-                self._flags[t["id"]] = {"cancel": False, "finish": bool(t.get("wrap_up")), "halt": False}
+                self._flags[t["id"]] = {
+                    "cancel": False,
+                    "finish": bool(t.get("wrap_up")),
+                    "pause": False,
+                    "halt": False,
+                    "cancel_event": threading.Event(),
+                }
                 th = threading.Thread(target=self._work, args=(t["id"],), daemon=True,
                                       name=f"task-{t['id']}")
                 self._workers[t["id"]] = th
@@ -441,11 +570,20 @@ class TaskEngine:
 
     # ── bookkeeping ──────────────────────────────────────────────────────────
     def _account(self, tid: str, seconds: float, rounds: int) -> None:
-        self.store.mutate(tid, lambda x: x.update(used={"rounds": rounds, "seconds": round(seconds, 1)}))
+        now = self._clock()
+        self.store.mutate(tid, lambda x: x.update(
+            used={"rounds": rounds, "seconds": round(seconds, 1)},
+            last_activity=now,
+            _stale_warned=False,
+        ))
 
     def _event(self, tid: str, kind: str, text: str) -> None:
-        entry = {"t": self._clock(), "kind": kind, "text": " ".join(str(text or "").split())[:300]}
-        self.store.mutate(tid, lambda x: x.setdefault("events", []).append(entry))
+        now = self._clock()
+        entry = {"t": now, "kind": kind, "text": " ".join(str(text or "").split())[:300]}
+        self.store.mutate(tid, lambda x: (
+            x.setdefault("events", []).append(entry),
+            x.update(last_activity=now, _stale_warned=False),
+        ))
 
     def _notify(self, event: str, tid: str, text: str) -> None:
         try:
@@ -453,14 +591,21 @@ class TaskEngine:
         except Exception:
             traceback.print_exc()
 
-    def _complete(self, tid: str, result: str) -> None:
+    def _complete(self, tid: str, result: str, document_path: str = "") -> None:
         task = self.store.get(tid)
         report = ""
         try:
             report = str(self._write_report(task, result))
         except Exception as e:
             self._log(f"[Tasks] report for {tid} could not be written: {e}")
-        self._finish(tid, "done", result=result[:_RESULT_CAP], report=report)
+        self._finish(
+            tid,
+            "done",
+            stage="COMPLETED",
+            result=result[:_RESULT_CAP],
+            report=report,
+            document=str(document_path or ""),
+        )
 
     def _write_report(self, task: dict, result: str) -> Path:
         self.reports_dir.mkdir(parents=True, exist_ok=True)

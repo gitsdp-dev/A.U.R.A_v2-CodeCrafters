@@ -571,6 +571,48 @@ def text(contents, tier: str = FAST, config=None,
     return (getattr(resp, "text", None) or "").strip() or default
 
 
+def parse_json(raw: str | None, default=None):
+    """Extract and parse a JSON object or array from a model reply.
+
+    Tolerates markdown code fences, thinking/reasoning blocks, and trailing
+    prose containing braces (unlike naive first-'{'-to-last-'}' slicing).
+    Returns `default` when parsing fails.
+    """
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    if not text:
+        return default
+
+    # Strip <think>...</think> or similar reasoning blocks if present.
+    import re as _re
+    text = _re.sub(r"<think>.*?</think>", "", text, flags=_re.S | _re.I).strip()
+
+    # Prefer fenced JSON blocks first.
+    fenced = _re.findall(r"```(?:json)?\s*([\s\S]*?)```", text, flags=_re.I)
+    candidates = [block.strip() for block in fenced if block.strip()]
+    candidates.append(text)
+
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            return json.loads(candidate)
+        except Exception:
+            pass
+        # Scan from each '{' or '[' using raw_decode so trailing prose with
+        # braces never breaks decoding.
+        for idx, ch in enumerate(candidate):
+            if ch not in "{[":
+                continue
+            try:
+                value, _end = decoder.raw_decode(candidate[idx:])
+                if isinstance(value, (dict, list)):
+                    return value
+            except Exception:
+                continue
+    return default
+
+
 def as_json(contents, tier: str = FAST, config=None,
             timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = "", default=None,
             task_type: str | None = None):
@@ -582,12 +624,8 @@ def as_json(contents, tier: str = FAST, config=None,
     )
     if not raw:
         return default
-    if "{" in raw and "}" in raw:
-        raw = raw[raw.find("{"): raw.rfind("}") + 1]
-    elif "[" in raw and "]" in raw:
-        raw = raw[raw.find("["): raw.rfind("]") + 1]
-    try:
-        return json.loads(raw)
-    except Exception as e:
-        print(f"[Gemini] reply was not JSON: {e}")
+    parsed = parse_json(raw, default=None)
+    if parsed is None:
+        print("[Gemini] reply was not JSON")
         return default
+    return parsed

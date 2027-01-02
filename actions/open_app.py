@@ -192,10 +192,12 @@ def _website_url(value: str) -> str | None:
     return candidate
 
 
-def _focus_hwnd_windows(hwnd: int) -> bool:
+def _focus_hwnd_windows(hwnd: int, *, maximize: bool | None = None) -> bool:
+    """Focus an existing window; maximize ONLY if minimized or explicitly requested."""
     try:
-        from core.window_control import restore_and_focus_hwnd
-        return restore_and_focus_hwnd(hwnd, maximize=True)
+        from core.window_control import is_window_minimized, restore_and_focus_hwnd
+        should_max = is_window_minimized(hwnd) if maximize is None else bool(maximize)
+        return restore_and_focus_hwnd(hwnd, maximize=should_max)
     except Exception:
         return False
 

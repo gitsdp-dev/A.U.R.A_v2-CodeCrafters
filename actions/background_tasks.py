@@ -1,88 +1,16 @@
 from __future__ import annotations
 
-import threading
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from core import outcome
-from core.tasks.engine import ACTIVE, TaskEngine
-
-_BASE = Path(__file__).resolve().parent.parent
-_LOCK = threading.RLock()
-_ENGINE: TaskEngine | None = None
-_PLAYER = None
+from core.tasks import desktop as _desktop
+from core.tasks.engine import ACTIVE
 
 
-def _task_dir() -> Path:
-    return _BASE / "memory" / "tasks"
-
-
-def _reports_dir() -> Path:
-    return _BASE / "reports"
-
-
-def _agents_dir() -> Path:
-    return _BASE / "agents"
-
-
-def _notify(event: str, task: dict | None, text: str) -> None:
-    if task is None:
-        return
-
-    player = _PLAYER
-    if player is None:
-        return
-
-    title = task.get("title") or task.get("task") or "Background task"
-
-    try:
-        if event == "started":
-            player.write_log(f"SYS: Background task started — {title}")
-
-        elif event == "progress":
-            player.write_log(f"SYS: {title} — {text}")
-
-        elif event == "done":
-            player.write_log(f"SYS: Background task finished — {title}")
-            result = str(task.get("result") or "").strip()
-            report = str(task.get("report") or "").strip()
-            body = f"{title}\n\n{result}"
-            if report:
-                body += f"\n\nFull report: {report}"
-            player.show_content("BACKGROUND TASK", body[:12000])
-
-            if hasattr(player, "request_say"):
-                player.request_say(f"The background task '{title}' is complete.")
-
-        elif event == "failed":
-            error = str(task.get("error") or text or "unknown error")
-            player.write_log(f"ERR: Background task failed — {title}: {error}")
-
-        elif event == "waiting":
-            player.write_log(f"SYS: Background task waiting for the model — {title}")
-
-    except Exception as exc:
-        print(f"[Tasks] notification failed: {exc}")
-
-
-def _engine(player=None) -> TaskEngine:
-    global _ENGINE, _PLAYER
-
-    with _LOCK:
-        if player is not None:
-            _PLAYER = player
-
-        if _ENGINE is None:
-            _ENGINE = TaskEngine(
-                root=_task_dir(),
-                reports_dir=_reports_dir(),
-                agents_dirs=[_agents_dir()],
-                notify=_notify,
-                max_parallel=2,
-            )
-
-        return _ENGINE
+def _engine(player=None):
+    """Reuse the single shared desktop TaskEngine (no duplicate scheduler)."""
+    return _desktop.ensure(player)
 
 
 def _when(value: str) -> float:
@@ -98,20 +26,11 @@ def _when(value: str) -> float:
     try:
         parsed = datetime.strptime(text, "%H:%M")
     except ValueError:
-        raise ValueError(
-            "at must be YYYY-MM-DD HH:MM or HH:MM"
-        ) from None
+        raise ValueError("at must be YYYY-MM-DD HH:MM or HH:MM") from None
 
-    result = now.replace(
-        hour=parsed.hour,
-        minute=parsed.minute,
-        second=0,
-        microsecond=0,
-    )
-
+    result = now.replace(hour=parsed.hour, minute=parsed.minute, second=0, microsecond=0)
     if result <= now:
         result += timedelta(days=1)
-
     return result.timestamp()
 
 
@@ -119,6 +38,22 @@ def _minutes(task: dict) -> str:
     used = float(task.get("used", {}).get("seconds", 0))
     budget = task.get("budget", {}).get("minutes", 0)
     return f"{used / 60:.1f}/{budget} min"
+
+
+def _format_progress(summary: dict) -> str:
+    parts = [f"stage={summary['stage']}", f"status={summary['status']}"]
+    if summary.get("subtopics_total"):
+        parts.append(f"subtopics={summary['subtopics_done']}/{summary['subtopics_total']}")
+    if summary.get("sources_total"):
+        parts.append(f"sources={summary['sources_read']}/{summary['sources_total']}read ({summary['unique_domains']} domains)")
+    parts.append(f"elapsed={summary['elapsed_seconds'] / 60:.1f}/{summary['budget_minutes']}min")
+    if summary.get("stale"):
+        parts.append("stale=true")
+    if summary.get("document"):
+        parts.append(f"document={summary['document']}")
+    if summary.get("last_update"):
+        parts.append(f'latest="{summary["last_update"][:160]}"')
+    return " ".join(parts)
 
 
 def background_tasks(parameters: dict, player=None) -> str:
@@ -136,10 +71,7 @@ def background_tasks(parameters: dict, player=None) -> str:
     if action == "start":
         task_text = str(args.get("task") or "").strip()
         if not task_text:
-            return outcome.failed(
-                "background_tasks",
-                "start requires a task description",
-            )
+            return outcome.failed("background_tasks", "start requires a task description")
 
         start_at = 0.0
         if args.get("at"):
@@ -148,6 +80,12 @@ def background_tasks(parameters: dict, player=None) -> str:
             except ValueError as exc:
                 return outcome.failed("background_tasks", str(exc))
 
+        research_options = {}
+        for key in ("depth", "citation_style", "editor", "output_format", "open_editor", "output_dir"):
+            if args.get(key) is not None and str(args.get(key)).strip() != "":
+                research_options[key] = args[key]
+
+        extra = {"research_options": research_options} if research_options else None
         try:
             task = engine.start(
                 task=task_text,
@@ -155,6 +93,8 @@ def background_tasks(parameters: dict, player=None) -> str:
                 minutes=args.get("minutes"),
                 deliver=str(args.get("deliver") or "voice"),
                 not_before=start_at,
+                priority=str(args.get("priority") or "background"),
+                extra=extra,
             )
         except (TypeError, ValueError, OSError) as exc:
             return outcome.failed("background_tasks", str(exc))
@@ -164,7 +104,8 @@ def background_tasks(parameters: dict, player=None) -> str:
             task_id=task["id"],
             agent=task["agent"],
             minutes=task["budget"]["minutes"],
-            note="The task is running in the background.",
+            stage=task.get("stage", "CREATED"),
+            note="Running in the background; conversation and other tasks remain available.",
         )
 
     tasks = engine.list(50)
@@ -176,43 +117,70 @@ def background_tasks(parameters: dict, player=None) -> str:
         running = [item for item in tasks if item["status"] in ACTIVE]
         task = running[0] if running else (tasks[0] if tasks else None)
 
-    if task is None:
-        return outcome.failed(
-            "background_tasks",
-            "no background task was found",
-        )
-
     if action == "list":
-        return "\n".join(
-            f"{item['id']} [{item['status']}] "
-            f"{item['agent']} — {item['title']} — {_minutes(item)}"
-            for item in tasks[:10]
-        ) or "No background tasks."
+        if not tasks:
+            return "No background tasks."
+        lines = []
+        for item in tasks[:10]:
+            stage = item.get("stage") or item["status"]
+            lines.append(
+                f"{item['id']} [{item['status']}/{stage}] "
+                f"{item['agent']} — {item['title']} — {_minutes(item)}"
+            )
+        return "\n".join(lines)
 
-    if action == "status":
+    if task is None:
+        return outcome.failed("background_tasks", "no background task was found")
+
+    if action == "status" or action == "progress":
+        summary = engine.progress_summary(task["id"])
         return outcome.done(
             "background_tasks",
             task_id=task["id"],
-            status=task["status"],
-            agent=task["agent"],
             title=task["title"],
-            time=_minutes(task),
+            progress=_format_progress(summary) if summary else task["status"],
         )
 
     if action == "result":
         if task["status"] != "done":
+            summary = engine.progress_summary(task["id"])
             return outcome.done(
                 "background_tasks",
                 task_id=task["id"],
                 status=task["status"],
+                stage=summary["stage"] if summary else task.get("stage", ""),
                 note="The task is not finished yet.",
             )
-
         return outcome.done(
             "background_tasks",
             task_id=task["id"],
-            report=task.get("report"),
-            result=task.get("result"),
+            document=task.get("document") or "",
+            report=task.get("report") or "",
+            result=task.get("result") or "",
+        )
+
+    if action == "open_document":
+        doc_path = str(task.get("document") or task.get("report") or "").strip()
+        if not doc_path or not Path(doc_path).is_file():
+            return outcome.failed("background_tasks", "no completed document file is available for this task")
+        from core.tasks.document import open_in_editor
+        res = open_in_editor(Path(doc_path), str(args.get("editor") or "default"))
+        if res.get("opened"):
+            return outcome.done("background_tasks", task_id=task["id"], opened=doc_path, editor=res.get("editor", "default"))
+        return outcome.failed("background_tasks", res.get("error") or "could not open document")
+
+    if action == "pause":
+        return (
+            outcome.done("background_tasks", task_id=task["id"], paused=True)
+            if engine.pause(task["id"])
+            else outcome.failed("background_tasks", "task cannot be paused in its current state")
+        )
+
+    if action == "resume":
+        return (
+            outcome.done("background_tasks", task_id=task["id"], resumed=True)
+            if engine.resume(task["id"])
+            else outcome.failed("background_tasks", "task is not paused or waiting")
         )
 
     if action == "finish":
@@ -228,11 +196,7 @@ def background_tasks(parameters: dict, player=None) -> str:
 
     if action == "cancel":
         return (
-            outcome.done(
-                "background_tasks",
-                task_id=task["id"],
-                cancelled=True,
-            )
+            outcome.done("background_tasks", task_id=task["id"], cancelled=True)
             if engine.cancel(task["id"])
             else outcome.failed("background_tasks", "task is not running")
         )
@@ -240,31 +204,23 @@ def background_tasks(parameters: dict, player=None) -> str:
     if action == "steer":
         note = str(args.get("note") or "").strip()
         return (
-            outcome.done(
-                "background_tasks",
-                task_id=task["id"],
-                note_added=True,
-            )
+            outcome.done("background_tasks", task_id=task["id"], note_added=True)
             if note and engine.steer(task["id"], note)
-            else outcome.failed(
-                "background_tasks",
-                "a running task and a note are required",
-            )
+            else outcome.failed("background_tasks", "a running task and a note are required")
         )
 
-    return outcome.failed(
-        "background_tasks",
-        f"unknown action: {action}",
-    )
+    return outcome.failed("background_tasks", f"unknown action: {action}")
 
 
 TOOL = {
     "name": "background_tasks",
     "description": (
-        "Run long research, drafting, or file-processing work in the background. "
-        "Use action=start to begin, agents to list profiles, list/status/result "
-        "to inspect work, finish to write up early, cancel to stop, and steer "
-        "to add an instruction."
+        "Run deep multi-source research, structured research papers, drafting, or "
+        "long file-processing work in the background while staying available for "
+        "normal conversation and other computer tasks. Use agent='researcher' for "
+        "research papers/reports (supports depth, citation_style, editor, "
+        "output_format, open_editor). Actions: start, agents, list, status, "
+        "progress, result, open_document, pause, resume, finish, cancel, steer."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -272,23 +228,32 @@ TOOL = {
             "action": {
                 "type": "STRING",
                 "enum": [
-                    "start",
-                    "agents",
-                    "list",
-                    "status",
-                    "result",
-                    "finish",
-                    "cancel",
-                    "steer",
+                    "start", "agents", "list", "status", "progress",
+                    "result", "open_document", "pause", "resume",
+                    "finish", "cancel", "steer",
                 ],
             },
             "task": {"type": "STRING"},
             "agent": {"type": "STRING"},
             "minutes": {"type": "INTEGER"},
-            "deliver": {
+            "deliver": {"type": "STRING", "enum": ["voice", "panel", "silent"]},
+            "priority": {"type": "STRING", "enum": ["high", "normal", "background"]},
+            "depth": {
                 "type": "STRING",
-                "enum": ["voice", "panel", "silent"],
+                "enum": [
+                    "brief_report", "executive_report", "detailed_report",
+                    "comparative_study", "comprehensive_research",
+                    "literature_review", "technical_paper", "academic_paper",
+                ],
             },
+            "citation_style": {
+                "type": "STRING",
+                "enum": ["apa", "ieee", "mla", "chicago", "numbered"],
+            },
+            "editor": {"type": "STRING"},
+            "output_format": {"type": "STRING", "enum": ["docx", "odt", "txt", "md"]},
+            "open_editor": {"type": "BOOLEAN"},
+            "output_dir": {"type": "STRING"},
             "at": {"type": "STRING"},
             "task_id": {"type": "STRING"},
             "note": {"type": "STRING"},

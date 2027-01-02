@@ -138,6 +138,165 @@ def vision_computer_use(parameters: dict, player=None, speak=None) -> str:
     return result.to_outcome()
 
 
+def vision_scan(parameters: dict, player=None, speak=None) -> str:
+    """Activate or control the real-time A.U.R.A. Vision Scan visor and object analyzer."""
+    from core.vision.object_scan import get_scan_session
+
+    params = parameters if isinstance(parameters, dict) else {}
+    action = str(params.get("action") or "start").strip().lower()
+    session = get_scan_session()
+    if player is not None:
+        session.attach_ui(player)
+
+    def _say(msg: str) -> None:
+        if callable(speak) and msg:
+            try:
+                speak(msg)
+            except Exception:
+                pass
+
+    # Prefer the UI visor controller when attached so the GUI overlay opens on the Qt thread
+    ui_cmd = getattr(player, "vision_scan_command", None) if player is not None else None
+    if callable(ui_cmd) and action in {"start", "refresh", "open", "close"}:
+        if action in {"start", "open"} and not session.camera.is_running:
+            try:
+                from memory.config_manager import get_vision_config
+                if not get_vision_config().get("camera_enabled", True):
+                    msg = "Camera access is disabled in Vision Settings. Enable camera access to scan."
+                    _say(msg)
+                    return msg
+            except Exception:
+                pass
+            try:
+                from core.camera import is_camera_paused
+                if is_camera_paused():
+                    msg = "Camera access is currently paused via Pause Listening."
+                    _say(msg)
+                    return msg
+            except Exception:
+                pass
+            try:
+                from core.vision.object_scan.camera_manager import detect_available_cameras
+                if not detect_available_cameras(max_probe=2):
+                    msg = "Camera unavailable. Please check the camera connection."
+                    ui_cmd(action)
+                    _say(msg)
+                    return msg
+            except Exception:
+                pass
+        ui_cmd(action)
+        if action == "close":
+            msg = "Vision scan visor closed."
+            _say(msg)
+            return msg
+        if action in {"start", "open"}:
+            msg = "Vision scan initiated. Analyzing the environment."
+            _say(msg)
+            return msg
+        msg = "Refreshing object analysis on the active camera view."
+        _say(msg)
+        return msg
+
+    if action in {"start", "open"}:
+        ok, msg = session.start()
+        _say(msg)
+        return msg
+    if action == "refresh":
+        msg = session.refresh_scan()
+        _say(msg)
+        return msg
+    if action == "pause":
+        msg = session.pause()
+        _say(msg)
+        return msg
+    if action == "resume":
+        msg = session.resume()
+        _say(msg)
+        return msg
+    if action == "stop":
+        msg = session.stop()
+        _say(msg)
+        return msg
+    if action == "close":
+        session.stop()
+        if callable(getattr(player, "close_vision_scan", None)):
+            player.close_vision_scan()
+        msg = "Vision scan visor closed."
+        _say(msg)
+        return msg
+    if action in {"detail", "detail_component"}:
+        msg = session.analyze_selected(str(params.get("component_id") or ""))
+        _say(msg)
+        return msg
+    if action == "explain":
+        msg = session.answer_engineering_question("explain this component")
+        _say(msg)
+        return msg
+    if action == "capture_view":
+        _ok, msg = session.capture_viewpoint(force=True)
+        _say(msg)
+        return msg
+    if action == "generate_cad":
+        msg = session.generate_universal_cad(async_run=True)
+        if callable(ui_cmd):
+            ui_cmd("show_internal")
+        _say(msg)
+        return msg
+    if action == "explode":
+        if callable(ui_cmd):
+            ui_cmd("explode")
+        msg = "Toggled exploded 3D CAD assembly view."
+        _say(msg)
+        return msg
+    if action == "highlight":
+        target = str(params.get("target_hint") or params.get("component_id") or "").strip()
+        msg = session.highlight_component_by_name(target)
+        _say(msg)
+        return msg
+    if action == "power_flow":
+        msg = session.set_power_flow_active(True)
+        if callable(ui_cmd):
+            ui_cmd("show_internal")
+        _say(msg)
+        return msg
+    if action in {"connections", "connected_to"}:
+        session.set_connections_visible(True)
+        msg = session.answer_engineering_question(
+            "what is connected to this component" if action == "connected_to" else "explain the connections"
+        )
+        _say(msg)
+        return msg
+    if action == "inferred_list":
+        msg = session.list_inferred_components()
+        _say(msg)
+        return msg
+    if action in {"specs", "show_specs"}:
+        msg = session.get_specifications_summary()
+        _say(msg)
+        return msg
+    if action in {"internal", "show_internal"}:
+        guide = session.request_internal_structure()
+        msg = (
+            f"The internal assembly is not directly visible. Showing an illustrative "
+            f"educational representation of a typical {guide.object_name}."
+        )
+        _say(msg)
+        return f"{msg}\n{guide.summary}"
+    if action == "next_object":
+        msg = session.cycle_next_object()
+        _say(msg)
+        return msg
+    if action == "status":
+        snap = session.snapshot()
+        return (
+            f"state={snap.state.value} mode={snap.mode.value} "
+            f"camera={snap.camera_status} analyzing={snap.analyzing} "
+            f"tracks={len(snap.tracks)} status={snap.status_message}"
+        )
+
+    return f"Unknown vision_scan action '{action}'."
+
+
 TOOLS = [
     {
         "name": "analyze_vision",
@@ -238,5 +397,33 @@ TOOLS = [
             },
         },
         "handler": vision_computer_use,
+    },
+    {
+        "name": "vision_scan",
+        "description": (
+            "Activate or control A.U.R.A. Vision Scan — the real-time camera-based "
+            "object recognition, component analysis, electrical specification reading, "
+            "and futuristic visor HUD. Invoke when the user says 'Scan This', "
+            "'activate vision scan', 'identify this component', 'analyse this', "
+            "'show internal structure', 'pause/resume/stop scanning', or 'close visor'."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": (
+                        "One of: start, refresh, detail, explain, show_specs, "
+                        "show_internal, next_object, pause, resume, stop, close, status."
+                    ),
+                },
+                "component_id": {
+                    "type": "STRING",
+                    "description": "Optional component ID for detailed analysis.",
+                },
+            },
+            "required": ["action"],
+        },
+        "handler": vision_scan,
     },
 ]
