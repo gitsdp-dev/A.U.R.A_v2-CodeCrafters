@@ -105,6 +105,9 @@ dist/
 *.egg-info/
 .eggs/
 
+# ── Rust build artifacts ─────────────────────────────────────────────────────
+native/*/target/
+
 # ── Virtual environments ─────────────────────────────────────────────────────
 .venv/
 venv/
